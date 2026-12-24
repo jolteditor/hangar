@@ -1,2 +1,5 @@
 Hangar
 Copyright 2026 The Hangar authors
+
+crates/hangar-agent/proto has files from containerd (https://github.com/containerd/containerd).
+Copyright The containerd Authors, licensed under the Apache License 2.0.

@@ -6,7 +6,8 @@
 //! ```
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,39 @@ impl TestBox {
         let output = self.hangar(arguments).output().unwrap();
         assert!(output.status.success(), "{arguments:?}: {}", text(&output.stderr));
         text(&output.stdout)
+    }
+
+    /// `hangar` itself, for environments.
+    fn environments(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(&self.program);
+        command.env("HANGAR_HOME", self.home.path()).args(arguments).stdin(Stdio::null());
+        command
+    }
+
+    fn change(&self, arguments: &[&str]) {
+        let output = self.environments(arguments).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {}", text(&output.stderr));
+    }
+
+    fn run_in(&self, environment: &str, script: &str) -> Output {
+        self.environments(&["run", environment, "--", "bash", "-c", script]).output().unwrap()
+    }
+
+    /// What the script writes, which has to succeed.
+    fn read_in(&self, environment: &str, script: &str) -> String {
+        let output = self.run_in(environment, script);
+        assert!(output.status.success(), "{environment}: {script}: {}{}", text(&output.stdout), text(&output.stderr));
+        text(&output.stdout).trim_end().to_owned()
+    }
+
+    /// The environments as `NAME STATUS`.
+    fn list(&self) -> Vec<String> {
+        let output = self.environments(&["list", "--json"]).output().unwrap();
+        let list: serde_json::Value = serde_json::from_str(&text(&output.stdout)).unwrap();
+        let name = |environment: &serde_json::Value| {
+            format!("{} {}", environment["name"].as_str().unwrap(), environment["status"].as_str().unwrap())
+        };
+        list.as_array().unwrap().iter().map(name).collect()
     }
 
     fn status(&self) -> String {
@@ -340,6 +374,8 @@ fn an_update_ends_nothing() {
     before.expect("$ ");
     before.enter("export KEPT=yes; echo ready-$((1+1))");
     before.expect("ready-2");
+    made.change(&["create", "old"]);
+    made.read_in("old", "echo kept > /tmp/file");
 
     made.update();
     assert_eq!(made.read("ls /run/hangar | grep -c agent-"), "2");
@@ -350,6 +386,10 @@ fn an_update_ends_nothing() {
     after.expect("kept-yes");
     after.lose();
     before.lose();
+    assert_eq!(made.read_in("old", "cat /tmp/file; docker ps -q | wc -l"), "kept\n0");
+    made.change(&["create", "new"]);
+    assert_eq!(made.read_in("new", "docker ps -q | wc -l"), "0");
+    made.change(&["remove", "old", "--yes"]);
 
     made.read("echo mine > ~/file");
     made.succeed(&["stop", &made.name]);
@@ -366,9 +406,198 @@ fn an_image_that_cannot_start_is_refused() {
     let name = format!("test-{}-refused", std::process::id());
     let output = hangar(&["create", &name, "--from", "ubuntu:26.04"]);
     assert!(!output.status.success());
-    assert!(text(&output.stderr).contains("it has no /sbin/init"), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("it has no "), "{}", text(&output.stderr));
     assert_eq!(text(&hangar(&["list", "--json"]).stdout).trim(), "[]");
     assert_eq!(volumes(&name), "");
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn environments_keep_apart() {
+    let made = TestBox::create("ubuntu");
+    made.change(&["create", "one", "--dir", "src/one"]);
+    made.change(&["create", "number-two"]);
+    assert_eq!(made.list(), ["number-two running", "one running"]);
+
+    // Files are shared, but for `/tmp`.
+    let home = made.read("echo ~");
+    assert_eq!(made.read_in("one", "pwd; hostname; echo $HANGAR_ENVIRONMENT; umask"), format!("{home}/src/one\none\none\n0022"));
+    assert_eq!(made.read_in("number-two", "pwd; sudo id -un"), format!("{home}\nroot"));
+    made.read_in("one", "echo shared > ~/file; echo own > /tmp/file");
+    assert_eq!(made.read_in("number-two", "cat ~/file; ls /tmp"), "shared");
+
+    // Both use the same port, and neither sees the other's processes.
+    let serve = r#"exec perl -MIO::Socket::INET -e '
+        $server = IO::Socket::INET->new(Listen => 5, LocalPort => 3000) or die;
+        while ($client = $server->accept) {
+            <$client>;
+            print $client "HTTP/1.0 200 OK\r\n\r\n$ENV{HANGAR_ENVIRONMENT}"; close $client;
+        }'"#;
+    let mut servers = ["one", "number-two"].map(|name| {
+        let command = &["run", name, "--", "bash", "-c", serve];
+        made.environments(command).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    });
+    for name in ["one", "number-two"] {
+        wait_until("the server's start", || text(&made.run_in(name, "curl -sm 5 localhost:3000").stdout).trim() == name);
+    }
+    assert!(!made.run("curl -sm 5 localhost:3000").status.success());
+    assert_eq!(made.read_in("one", "pgrep -c perl"), "1");
+    assert_eq!(made.read_in("one", "curl -sI http://deb.debian.org | head -1 | tr -d '\\r'"), "HTTP/1.1 200 OK");
+
+    // Freezing one does nothing to the other.
+    made.change(&["freeze", "one"]);
+    assert_eq!(made.list(), ["number-two running", "one frozen"]);
+    assert_eq!(made.read_in("number-two", "curl -sm 5 localhost:3000"), "number-two");
+    made.change(&["thaw", "one"]);
+    assert_eq!(made.read_in("one", "curl -sm 5 localhost:3000"), "one");
+    made.change(&["freeze", "one"]);
+    // Whoever uses it wants it to run.
+    assert_eq!(made.read_in("one", "curl -sm 5 localhost:3000"), "one");
+
+    made.change(&["stop", "one"]);
+    assert_eq!(made.list(), ["number-two running", "one stopped"]);
+    assert_ne!(servers[0].wait().unwrap().code(), Some(0));
+    assert_eq!(made.read_in("number-two", "curl -sm 5 localhost:3000"), "number-two");
+    assert_eq!(made.read_in("one", "ls /tmp; pgrep -c perl || true"), "0");
+
+    // What is frozen doesn't hold up the box.
+    made.change(&["freeze", "one"]);
+    let start = Instant::now();
+    made.succeed(&["stop", &made.name]);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(made.list(), ["number-two stopped", "one stopped"]);
+    servers[1].wait().unwrap();
+    assert_eq!(made.read_in("one", "cat ~/file"), "shared");
+    made.change(&["remove", "one", "--yes"]);
+    assert_eq!(made.list(), ["number-two stopped"]);
+    assert_eq!(made.read("ls -d ~/src/one; grep -c one /etc/hosts || true"), format!("{home}/src/one\n0"));
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn environments_have_limits_terminals_and_reachable_ports() {
+    let made = TestBox::create("rocky");
+    made.change(&["create", "api"]);
+    let hog = "head -c 200M /dev/zero | tail | wc -c";
+    assert_eq!(made.read_in("api", hog), "209715200");
+    made.change(&["limit", "api", "--memory", "100M"]);
+    assert_eq!(made.read_in("api", hog), "0");
+    made.change(&["stop", "api"]);
+    assert_eq!(made.read_in("api", hog), "0");
+    made.change(&["limit", "api", "--memory", "none", "--cpus", "0.5"]);
+    assert_eq!(made.read_in("api", hog), "209715200");
+
+    let shell = || Window::open(made.environments(&["shell", "api", "--terminal", "work"]), 24, 80);
+    let mut first = shell();
+    first.expect("$ ");
+    first.enter("echo $HANGAR_ENVIRONMENT-$((1+1)); export KEPT=yes");
+    first.expect("api-2");
+    first.lose();
+    let mut second = shell();
+    second.enter("echo kept-$KEPT");
+    second.expect("kept-yes");
+    let terminals = made.environments(&["terminals", "api", "--json"]).output().unwrap();
+    assert!(text(&terminals.stdout).contains("\"work\""), "{}", text(&terminals.stdout));
+    assert_eq!(made.succeed(&["terminals", &made.name, "--json"]).trim(), "[]");
+    // It ends with the environment, and another can have its name.
+    made.change(&["stop", "api"]);
+    second.exit_code();
+    let mut third = shell();
+    third.expect("$ ");
+    made.change(&["close", "api", "work"]);
+    third.exit_code();
+
+    // Answers with what it gets, and an end with an end.
+    let echo = "import socketserver as s, shutil
+class Echo(s.StreamRequestHandler):
+    def handle(self): shutil.copyfileobj(self.rfile, self.wfile)
+s.ThreadingTCPServer.request_queue_size = 128
+s.ThreadingTCPServer(('127.0.0.1', 4000), Echo).serve_forever()";
+    made.read("command -v python3 || sudo dnf install -y -q python3");
+    let mut server = made.environments(&["run", "api", "--", "python3", "-c", echo]).spawn().unwrap();
+    wait_until("the server's start", || made.run_in("api", "echo > /dev/tcp/127.0.0.1/4000").status.success());
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let ports = [format!("{port}:4000"), format!("{}:4001", port ^ 1)];
+    let mut forward = made.environments(&["forward", "api", &ports[0], &ports[1]]).stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(forward.stderr.take().unwrap()).lines().map(Result::unwrap);
+    assert_eq!(said.next().unwrap(), format!("localhost:{port} leads to port 4000 of api"));
+    said.next();
+    // One that reads nothing doesn't hold up the others.
+    let connect = |port| TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let stuck = connect(port);
+    let mut to_stuck = stuck.try_clone().unwrap();
+    thread::spawn(move || to_stuck.write_all(&vec![1; 100_000_000]));
+    let sent: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    let echoed: Vec<_> = (0..20)
+        .map(|_| {
+            let (mut to, sent) = (connect(port), sent.clone());
+            thread::spawn(move || {
+                let mut from = to.try_clone().unwrap();
+                let expected = sent.clone();
+                let writer = thread::spawn(move || {
+                    to.write_all(&sent).unwrap();
+                    to.shutdown(Shutdown::Write).unwrap();
+                });
+                let mut got = vec![];
+                from.read_to_end(&mut got).unwrap();
+                writer.join().unwrap();
+                assert!(got == expected, "{} bytes came back", got.len());
+            })
+        })
+        .collect();
+    echoed.into_iter().for_each(|thread| thread.join().unwrap());
+    let mut nothing = vec![];
+    assert_eq!(connect(port ^ 1).read_to_end(&mut nothing).unwrap_or(0), 0);
+    assert!(said.next().unwrap().contains("Nothing answers at port 4001 of the environment api"));
+    forward.kill().unwrap();
+    forward.wait().unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn environments_have_dockers_that_store_images_once() {
+    let made = TestBox::create("ubuntu");
+    for name in ["one", "two"] {
+        made.change(&["create", name]);
+    }
+    let stored = || made.read("sudo du -sk /var/lib/hangar/images | cut -f1").parse::<u32>().unwrap();
+    let image = "busybox:1.37";
+    made.read_in("one", &format!("docker pull -q {image}"));
+    let once = stored();
+    assert!(once > 1000);
+    made.read_in("two", &format!("docker pull -q {image}"));
+    made.read_in("two", &format!("mkdir -p build; printf 'FROM {image}\\nRUN echo made > /made' > build/Dockerfile"));
+    made.read_in("two", "docker build -q -t made build");
+    assert!(stored() <= once + 200, "{} KB rather than {once}", stored());
+    assert_eq!(made.read_in("one", "docker images -q | wc -l"), "1");
+
+    // The same name and port in both, with a folder of the environment's own.
+    let run = "echo $HANGAR_ENVIRONMENT > /tmp/index.html; docker run -d --init --name web -v /tmp:/web -p 3000:3000 --restart always";
+    made.read_in("one", &format!("{run} {image} httpd -f -p 3000 -h /web"));
+    made.read_in("two", &format!("{run} made httpd -f -p 3000 -h /web"));
+    let answers = |name: &str| text(&made.run_in(name, "curl -sm 5 localhost:3000").stdout).trim() == name;
+    wait_until("the containers' start", || answers("one") && answers("two"));
+    assert_eq!(made.read_in("two", "docker exec web cat /made"), "made");
+    assert_eq!(made.read_in("one", "docker compose version > /dev/null; docker ps -q | wc -l"), "1");
+
+    // What one removes, the other keeps.
+    made.read_in("one", "docker rm -f web; docker system prune -af");
+    assert_eq!(made.read_in("one", "docker images -q | wc -l"), "0");
+    assert!(answers("two"));
+    assert_eq!(made.read_in("two", &format!("docker run --rm {image} expr 6 \\* 7")), "42");
+
+    // Containers go on when the store is started anew, and come back with their environment.
+    made.read("sudo systemctl kill -s KILL hangar-images; sleep 1; systemctl is-active hangar-images");
+    assert!(answers("two"));
+    assert_eq!(made.read_in("two", "docker run --rm made cat /made"), "made");
+    made.change(&["stop", "two"]);
+    made.change(&["start", "two"]);
+    wait_until("the container's return", || text(&made.run_in("two", "docker ps -q | wc -l").stdout).trim() == "1");
+
+    made.change(&["remove", "two", "--yes"]);
+    assert_eq!(made.read("sudo find /var/lib/hangar/images -type f | wc -l"), "0");
 }
 
 #[test]

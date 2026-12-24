@@ -1,13 +1,14 @@
 //! Connects a program in a box to this process's own streams, or to the terminal it runs in.
 
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::net::TcpListener;
 use std::process::ExitCode;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 use hangar_box::Connection;
-use hangar_proto::{INPUT_WINDOW, Message, Reply, Request, Run, Signal, Size, Terminal};
+use hangar_proto::{INPUT_WINDOW, Links, Message, Reply, Request, Run, Signal, Size, Terminal, Window};
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
@@ -54,14 +55,38 @@ pub fn run(connection: Connection, run: Run) -> Result<ExitCode> {
 }
 
 /// Attaches to a terminal. `hint` is the command to attach to it again.
-pub fn shell(connection: Connection, name: Option<String>, folder: Option<String>, hint: impl Fn(&str) -> String) -> Result<ExitCode> {
-    let size = terminal_size().context("This needs a terminal. To run a program without one, use: hangar box run")?;
-    let request = Terminal { name, folder, variables: variables(true), size };
+pub fn shell(
+    connection: Connection,
+    environment: Option<String>,
+    name: Option<String>,
+    folder: Option<String>,
+    hint: impl Fn(&str) -> String,
+) -> Result<ExitCode> {
+    let size = terminal_size().context("This needs a terminal. To run a program without one, use `run`")?;
+    let request = Terminal { environment, name, folder, variables: variables(true), size };
     let (terminal, end) = serve(connection, Request::Terminal(request), true, false)?;
     match end {
         End::Exited(code) => Ok(code),
         End::Lost => bail!("The connection was lost. The terminal is still there: {}", hint(&terminal.unwrap_or_default())),
     }
+}
+
+/// Carries connections to these ports of this computer to the ports of the environment, until interrupted.
+pub fn forward(mut connection: Connection, environment: String, listeners: Vec<(TcpListener, u16)>) -> Result<()> {
+    Message::Request(Request::Forward { environment }).write(&mut connection.writer)?;
+    match Message::read(&mut connection.reader)? {
+        Some(Message::Reply(Reply::Started { .. })) => {}
+        Some(Message::Reply(Reply::Failed(error))) => bail!(error),
+        _ => bail!("The connection to the box was lost"),
+    }
+    let links = Links::new(std::mem::replace(&mut connection.writer, Box::new(io::sink())));
+    for (listener, port) in listeners {
+        let links = links.clone();
+        thread::spawn(move || listener.incoming().flatten().for_each(|stream| links.carry(stream, port)));
+    }
+    let nothing = |_| Err("The box can't connect to this computer".to_owned());
+    links.serve(&mut connection.reader, nothing, |error| eprintln!("hangar: {error}"));
+    bail!("The connection to the box was lost")
 }
 
 enum End {
@@ -81,7 +106,7 @@ fn serve(mut connection: Connection, request: Request, in_terminal: bool, passes
     };
 
     let raw = in_terminal.then(RawTerminal::enter).transpose()?;
-    let window = Arc::new(Window::default());
+    let window = Arc::new(Window::new(INPUT_WINDOW));
     let (to, room) = (writer.clone(), window.clone());
     thread::spawn(move || send_input(&to, &room));
     let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH])?;
@@ -154,27 +179,6 @@ fn send_input(writer: &Writer, window: &Window) {
         if message.write(&mut *writer.lock().unwrap()).is_err() || is_last {
             return;
         }
-    }
-}
-
-/// How much input is on its way to the program.
-#[derive(Default)]
-struct Window {
-    used: Mutex<usize>,
-    freed: Condvar,
-}
-
-impl Window {
-    /// Waits until there is room for it.
-    fn take(&self, count: usize) {
-        let used = self.used.lock().unwrap();
-        *self.freed.wait_while(used, |used| *used + count > INPUT_WINDOW).unwrap() += count;
-    }
-
-    fn free(&self, count: usize) {
-        let mut used = self.used.lock().unwrap();
-        *used = used.saturating_sub(count);
-        self.freed.notify_one();
     }
 }
 

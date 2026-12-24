@@ -3,8 +3,8 @@
 Hangar gives coding agents environments that keep out of each other's way, on this computer or one
 reached over SSH. It is a command-line tool, for people and for programs such as editors.
 
-**Built**, **decided** and **proposed** mark where each part stands. So far there are container boxes,
-with programs and terminals in them, on this computer.
+**Built**, **decided** and **proposed** mark where each part stands. So far there are container boxes and
+their environments, on this computer.
 
 ## In short
 
@@ -28,7 +28,7 @@ What had to be separate was small: ports, containers and processes.
 
 ## Using it
 
-**Proposed.** Environments are what people use daily, so they get the short commands:
+Environments are what people use daily, so they get the short commands:
 
 ```sh
 hangar create api --dir ~/src/api   # an environment; offers to make a box if there is none
@@ -36,7 +36,8 @@ hangar shell api                    # a terminal in it, which outlives the conne
 hangar run api -- npm test
 hangar forward api 3000             # its port 3000, on this computer
 hangar list
-hangar freeze api                   # also: thaw, stop, start, remove
+hangar limit api --memory 8G --cpus 4
+hangar freeze api                   # also: thaw, stop, start, remove, terminals, close
 
 hangar box create work --from ubuntu --type vm
 hangar box list                     # also: start, stop, rebuild, remove
@@ -45,8 +46,8 @@ hangar box shell work               # a terminal in the box itself; also: run, t
 hangar --host devbox list           # any command, on another computer
 ```
 
-Someone with one box never has to name it. **Built:** `hangar box`, without `rebuild` and VMs. Any command
-that needs a box starts it.
+Someone with one box never has to name it. A command that needs a box or an environment starts it, and thaws
+one that is frozen. **Built:** all but `rebuild`, VMs and `--host`.
 
 ## Boxes
 
@@ -74,9 +75,9 @@ that needs a box starts it.
 
 | Part | Holds | Replaced by |
 |---|---|---|
-| Hangar's, read-only | Kernel, agent, containerd, Docker | A new Hangar, at the box's next start |
+| Hangar's | Kernel, agent | A new Hangar, at the box's next start |
 | System | The distribution, installed packages, `/etc` | `hangar box rebuild`, for a new release or a broken system |
-| Data | `/home`, environments, Docker's images and volumes | Never |
+| Data | `/home`; in `/var/lib/hangar` environments, Docker's images and volumes, Docker itself | Never |
 
 System and data are Docker volumes for a container and disks for a VM. The host keeps only a box's
 settings. Environments are recorded in the box, so a box is complete by itself.
@@ -106,18 +107,43 @@ Nothing a person installs may end up in Hangar's part. That was v1's mistake.
 | Process IDs, `/tmp` | Go, npm, Cargo and other caches |
 | Limits on memory and processors | Services started by `systemctl` |
 
-**Proposed:**
+**Built:**
 
-- **An environment is a systemd slice** with its Docker and its terminals inside, so freezing, stopping
-  and limiting are systemd's work.
-- **Its Docker starts at first use.** One nobody uses costs nothing.
+- **An environment is a systemd slice** (`hangar-env-NAME.slice`) with its programs, terminals and Docker
+  inside, so freezing, stopping and limiting take in all of them. A service in it holds the namespaces:
+  network, mounts, process IDs, host name.
 - **It doesn't own files.** It has a folder to start in. Two agents on one repository use two git
   worktrees, which Hangar doesn't manage.
-- **Docker's layers are kept once** by one containerd for the box. Each environment keeps its own list
-  of images, so a build or a prune in one doesn't affect another.
+- **Its network** is a pair of addresses from `10.213.0.0/16`, joined to the box's by NAT. It reaches
+  the internet and the box, and is reached by `hangar forward`.
+- **Freezing** pauses programs where they are. Whatever uses the environment next thaws it.
 
 A tool that finds another environment's lock file may think it stale, as the process it names isn't
 visible. That is the price of `pkill node` staying inside.
+
+### Docker
+
+**Built.** Each environment has a whole Docker of its own: `dockerd` and `containerd`, in its namespaces and
+its slice. So one can't list, stop or break another's containers, and `docker run -v /tmp/x:/x` means the
+environment's own `/tmp`. systemd starts it at the first use of its socket, or with the environment if that
+has containers, as some may be set to always run.
+
+What would cost space is kept once, below all of them:
+
+```text
+environment api    dockerd ── containerd ──┐
+environment web    dockerd ── containerd ──┤
+                                           └── hangar-agent images    layers and downloads, each once
+```
+
+- `hangar-images.service` is a storage plugin for containerd, of the two kinds it knows: for unpacked layers
+  and for downloads. It has a socket for each environment, at which that sees only its own images.
+- A layer is known by its content and that of the layers below it, a download by its hash. An environment
+  that wants what another has gets it without a download. What the last one removes is deleted.
+- Built images share the layers that they start from. A build cache belongs to one environment.
+
+Docker, buildx and compose are the official builds, of versions that Hangar pins by hash. A box downloads
+them when its first environment is made (about 170 MB).
 
 ## The agent
 
@@ -134,6 +160,8 @@ and ends.
   the agent it was started with. So what is said to one may only gain optional fields. It follows what is on
   the screen and draws it for a client that attaches. Sending old output again would not do: a terminal would
   answer the questions in it, into the shell.
+- **Environments outlive an update too**, with the agent that they were started with. So the commands to the
+  image store, and what is in `/run/hangar/environments`, may only gain optional parts.
 - **Programs start through a login shell**, as many tools add themselves to the `PATH` in its startup files.
   What those print is kept out of the program's output.
 
@@ -155,16 +183,17 @@ hangar ── ssh HOST hangar ── the box's agent  another one
 
 - The user's own `ssh` brings its configuration, keys and jump hosts. If the other computer has no
   matching Hangar, the command offers to install it.
-- `hangar forward` needs many connections at once, for which starting an agent each is slow. It is to
-  carry them all over one.
+
+**Built:** `hangar forward` carries all its connections over one, as starting an agent for each would be slow.
+Each has a limit on what may be on its way, so one that isn't read doesn't hold up the others.
 
 ### Editors and other programs
 
 **Decided:** Hangar has no editor and no UI, and its plan doesn't depend on any editor. In Jolt, a plugin
 is to offer environments as places to work in. That is Jolt's work.
 
-**Proposed.** Such a program runs the `hangar` command, and needs three things of it. For boxes, the first
-and last are built.
+**Proposed.** Such a program runs the `hangar` command, and needs three things of it. The first and last are
+built.
 
 - `hangar list --json`, and `--json` on every command that reports something. Its format is stable.
 - `hangar list --json --watch`, which keeps running and writes a line for each change, so that nobody has
@@ -184,7 +213,7 @@ box, the agent and the protocol stay the same; the server is another way to reac
 
 | Crate | Purpose |
 |---|---|
-| `hangar-proto` | The protocol's types and encoding. No I/O |
+| `hangar-proto` | The protocol, and carrying many connections over one |
 | `hangar-box` | Boxes on this host: settings, storage, templates, and the two kinds |
 | `hangar-agent` | Runs in a box and holds its environments. Linux only |
 | `hangar` | The command, and reaching other computers over SSH |
@@ -211,19 +240,17 @@ died under fast downloads and for one slow reader that held up all connections. 
 Each step ends with something usable:
 
 1. **A box and a shell.** Built.
-2. **Environments.** Network, processes, Docker with shared layers, `forward`, freezing, limits.
+2. **Environments.** Built.
 3. **VM boxes.** libkrun on a Mac, then Linux. They become the default.
 4. **Other computers.** `--host`, and installing Hangar there.
 5. **Windows.**
 
-Left out for now: the GPU, a Linux desktop, suspending to disk, saving a box as a template.
+Left out for now: the GPU, a Linux desktop, suspending to disk, saving a box as a template, keeping unused
+image layers for a while, removing old versions of Docker.
 
 ## To try early
 
-- **Sharing Docker's layers** needs a storage plugin for containerd, which skips unpacking a layer the
-  plugin says it has. If it doesn't work out, layers are stored once per environment.
 - **A box under libkrun**, as upstream has it.
-- **An environment as a slice** with its own process IDs, and Docker started at first use.
 - **libkrun on Windows**, new in 2.0 and still called "in development".
 
 ## What has been tried
@@ -234,14 +261,19 @@ In December 2026, by hand, in containers under OrbStack:
   environments ran a container named `web` on port 3000. Freezing or stopping one took its containers
   with it and left the other's running. Replacing the outer container kept files, images and
   containers.
+- **Environments, as built:** making one took 0.15 s, freezing 0.17 s, and the first use of its Docker 0.6 s.
 - **Docker's storage**, with `postgres:17` in two environments:
 
   | | Download | Unpacked | Interference |
   |---|---|---|---|
   | One containerd, a list of images each | Once, 165 MB | Twice, 995 MB | None |
   | One containerd, one list | Once | Once | One ran the other's build, and its prune removed the other's images |
+  | **As built:** a containerd each, on a shared store | Once | Once, 498 MB | None |
 
-- **Cost:** an environment's Docker answered in about 0.2 s and used about 60 MB.
+  The second environment had the image after 1.1 s. When both pulled at once, both downloaded it, and one copy
+  was kept.
+- **`hangar forward`** carried 285 MB/s each way over 20 connections, and opened 300 in 0.06 s.
+- **Cost:** an environment used 0.5 MB of memory, and its Docker about 60 MB once started.
 
 v1 measured shared folders over virtiofs at 2-7 times slower than a disk for creating and deleting many
 files, and a home over NFS at 4-25 times slower. So projects belong in the box.

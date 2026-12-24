@@ -8,12 +8,18 @@
 //! a terminal, which keeps the agent that it was started with: what is sent to one
 //! ([`Request::Terminal`] and everything after it) may only gain optional fields.
 //!
-//! Types and their encoding only, no connections. Internal to Hangar: other programs run the command.
+//! Internal to Hangar: other programs run the command.
+
+mod links;
+mod window;
 
 use std::io::{self, Read, Write};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+pub use links::Links;
+pub use window::Window;
 
 /// How many bytes of input may be on their way, sent and not yet [`Message::Taken`]. A program that
 /// doesn't read its input thus never holds up the messages behind it. Docker takes milliseconds to carry an
@@ -53,17 +59,83 @@ pub enum Request {
     Run(Run),
     /// Attaches to a terminal, which is started if there is none of that name.
     Terminal(Terminal),
-    /// Lists the terminals.
-    Terminals,
+    /// Lists the terminals of an environment, or of the box itself.
+    Terminals {
+        environment: Option<String>,
+    },
     /// Ends a terminal and what runs in it.
-    CloseTerminal(String),
+    CloseTerminal {
+        environment: Option<String>,
+        name: String,
+    },
+    /// Connects to ports of the environment, for the [`Message::Link`]s that follow.
+    Forward {
+        environment: String,
+    },
+    Environments,
+    CreateEnvironment {
+        name: String,
+        folder: String,
+    },
+    ChangeEnvironment {
+        name: String,
+        change: Change,
+    },
+    /// Changes the limits that are given. Zero lifts one.
+    LimitEnvironment {
+        name: String,
+        limits: Limits,
+    },
+}
+
+/// What all that runs in an environment may use together. None is no limit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Limits {
+    /// In bytes.
+    pub memory: Option<u64>,
+    /// How many processors' time.
+    pub processors: Option<f64>,
+}
+
+/// What can be done with an environment.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Start,
+    Stop,
+    /// Pauses all that runs in it.
+    Freeze,
+    Thaw,
+    /// Stops it, and deletes its Docker's containers, volumes and images.
+    Remove,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct EnvironmentInfo {
+    pub name: String,
+    /// Where its programs and terminals start, unless told otherwise.
+    pub folder: String,
+    pub status: EnvironmentStatus,
+    /// When it was made, in seconds since 1970.
+    pub created: u64,
+    pub limits: Limits,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentStatus {
+    Running,
+    Frozen,
+    Stopped,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Run {
+    /// The environment to run it in, which is started if it is stopped, or none for the box itself.
+    pub environment: Option<String>,
     /// The program and its arguments.
     pub command: Vec<String>,
-    /// The folder it starts in, the user's home if none.
+    /// The folder it starts in. If none, it is the environment's, or the user's home in the box itself.
     pub folder: Option<String>,
     /// Added to the program's environment.
     pub variables: Vec<(String, String)>,
@@ -73,6 +145,9 @@ pub struct Run {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Terminal {
+    /// As for [`Run`].
+    #[serde(default)]
+    pub environment: Option<String>,
     /// A name of its own is found for a terminal without one.
     pub name: Option<String>,
     /// For a terminal that is started, as for [`Run`].
@@ -91,6 +166,9 @@ pub enum Reply {
         terminal: Option<String>,
     },
     Terminals(Vec<TerminalInfo>),
+    Environments(Vec<EnvironmentInfo>),
+    /// Not the answer yet: what is being done, for the person who waits.
+    Progress(String),
     Done,
     Failed(String),
 }
@@ -132,6 +210,21 @@ pub enum Message {
     ErrorOutput(Vec<u8>),
     /// The program ended, with this exit code: the connection's last message.
     Exit(i32),
+    /// About one of the connections that are carried over this one, which the number names.
+    Link(u32, Link),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    /// Opens it, to this port.
+    Open(u16),
+    Data(Vec<u8>),
+    /// This many bytes have arrived.
+    Taken(u32),
+    /// No more data comes from this side.
+    End,
+    /// It is gone for both sides. Says why, if there is something to say.
+    Closed(String),
 }
 
 impl Message {
@@ -149,6 +242,11 @@ impl Message {
             Self::Output(bytes) => write(to, b'o', bytes),
             Self::ErrorOutput(bytes) => write(to, b'e', bytes),
             Self::Exit(code) => write(to, b'x', &code.to_be_bytes()),
+            Self::Link(id, Link::Open(port)) => write_link(to, b'O', *id, &port.to_be_bytes()),
+            Self::Link(id, Link::Data(bytes)) => write_link(to, b'D', *id, bytes),
+            Self::Link(id, Link::Taken(count)) => write_link(to, b'T', *id, &count.to_be_bytes()),
+            Self::Link(id, Link::End) => write_link(to, b'E', *id, &[]),
+            Self::Link(id, Link::Closed(error)) => write_link(to, b'C', *id, error.as_bytes()),
         }
     }
 
@@ -183,6 +281,17 @@ impl Message {
             b'o' => Self::Output(payload),
             b'e' => Self::ErrorOutput(payload),
             b'x' => Self::Exit(i32::from_be_bytes(number(&payload)?)),
+            kind @ (b'O' | b'D' | b'T' | b'E' | b'C') => {
+                let (id, rest) = payload.split_at_checked(4).ok_or_else(|| invalid("a link without a number".into()))?;
+                let link = match kind {
+                    b'O' => Link::Open(u16::from_be_bytes(number(rest)?)),
+                    b'D' => Link::Data(rest.to_vec()),
+                    b'T' => Link::Taken(u32::from_be_bytes(number(rest)?)),
+                    b'E' => Link::End,
+                    _ => Link::Closed(String::from_utf8_lossy(rest).into_owned()),
+                };
+                Self::Link(u32::from_be_bytes(number(id)?), link)
+            }
             other => return Err(invalid(format!("a message of unknown kind {other}"))),
         }))
     }
@@ -190,6 +299,10 @@ impl Message {
 
 fn write_json(to: &mut impl Write, kind: u8, value: &impl Serialize) -> io::Result<()> {
     write(to, kind, &serde_json::to_vec(value)?)
+}
+
+fn write_link(to: &mut impl Write, kind: u8, id: u32, rest: &[u8]) -> io::Result<()> {
+    write(to, kind, &[&id.to_be_bytes(), rest].concat())
 }
 
 /// Writes it at once: a pipe's reader then rarely wakes for part of a message.
@@ -209,7 +322,7 @@ fn json<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
     serde_json::from_slice(payload).map_err(|error| invalid(error.to_string()))
 }
 
-fn number(payload: &[u8]) -> io::Result<[u8; 4]> {
+fn number<const SIZE: usize>(payload: &[u8]) -> io::Result<[u8; SIZE]> {
     payload.try_into().map_err(|_| invalid(format!("a number of {} bytes", payload.len())))
 }
 

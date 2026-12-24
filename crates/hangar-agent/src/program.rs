@@ -1,9 +1,11 @@
-//! Starting programs, each in a systemd unit of its own, and reading what they write.
+//! Starting programs, each in a control group of its own, and reading what they write.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, PipeReader, Read};
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,8 +20,9 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
 use crate::enter::Launch;
+use crate::environment;
 
-/// The unit that all programs run in, outside environments.
+/// Holds all programs outside environments.
 pub const SLICE: &str = "hangar-box.slice";
 
 /// A name for a systemd unit that no other has.
@@ -29,37 +32,83 @@ pub fn unit_name(kind: &str) -> String {
     format!("hangar-{kind}-{time}-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The command that becomes the program (`enter`), in a unit of its own if it is to have one. Without a
-/// description, systemd would write the program's arguments to its log, which may hold secrets.
-pub fn command(launch: &Launch, unit: Option<&str>) -> Result<Command> {
-    let agent = std::env::current_exe()?;
-    let mut command = match unit {
-        Some(unit) => {
-            let mut command = Command::new("systemd-run");
-            command
-                .args([
-                    "--scope",
-                    "--quiet",
-                    "--collect",
-                    "--expand-environment=no",
-                    "--description=Hangar program",
-                    "--slice",
-                    SLICE,
-                    "--unit",
-                    unit,
-                    "--",
-                ])
-                .arg(agent);
-            command
+/// A program and all that it started: a control group.
+#[derive(Clone)]
+pub struct Group(PathBuf);
+
+impl Group {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn signal(&self, signal: i32) {
+        signal_group(&self.0, signal);
+    }
+
+    pub fn kill(&self) {
+        let _ = fs::write(self.0.join("cgroup.kill"), "1");
+    }
+
+    pub fn is_empty(&self) -> bool {
+        fs::read_to_string(self.0.join("cgroup.events")).map_or(true, |events| events.lines().any(|line| line == "populated 0"))
+    }
+
+    /// Unless something is left running in it.
+    pub fn remove(&self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn signal_group(group: &Path, signal: i32) {
+    for process in fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default().lines() {
+        if let Ok(process) = process.parse() {
+            // SAFETY: only a system call.
+            unsafe { libc::kill(process, signal) };
         }
-        None => Command::new(agent),
-    };
+    }
+    for entry in fs::read_dir(group).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            signal_group(&entry.path(), signal);
+        }
+    }
+}
+
+/// What becomes the program (`enter`), with a control group of its own. In an environment, the group is
+/// in the one that the environment has. In the box itself, systemd makes it: a scope. Without a
+/// description, systemd would write the program's arguments to its log, which may hold secrets.
+pub fn command(launch: &Launch) -> Result<(Command, Group)> {
+    if let Some(environment) = &launch.environment {
+        return Ok((enter(launch)?, environment::group(environment)?));
+    }
+    let unit = format!("{}.scope", unit_name("run"));
+    let mut command = Command::new("systemd-run");
+    command.args(["--scope", "--quiet", "--collect", "--expand-environment=no", "--description=Hangar program"]);
+    command.args(["--slice", SLICE, "--unit", &unit, "--"]);
+    command.arg(std::env::current_exe()?).arg("enter").arg(serde_json::to_string(launch)?);
+    Ok((command, Group(Path::new("/sys/fs/cgroup/hangar.slice").join(SLICE).join(unit))))
+}
+
+/// What becomes the program, in the control group of whoever starts it.
+pub fn enter(launch: &Launch) -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
     command.arg("enter").arg(serde_json::to_string(launch)?);
     Ok(command)
 }
 
+/// Starts what [`command`] made.
+pub fn spawn(mut command: Command, launch: &Launch, group: Option<&Group>) -> Result<Child> {
+    match &launch.environment {
+        Some(environment) => environment::spawn(environment, command, group),
+        None => command.spawn().context("Couldn't start the program"),
+    }
+}
+
 /// Starts it with a new terminal, and returns the terminal's controlling side.
-pub fn spawn_in_terminal(mut command: Command, size: Size) -> Result<(Child, File)> {
+pub fn spawn_in_terminal(mut command: Command, launch: &Launch, group: Option<&Group>, size: Size) -> Result<(Child, File)> {
     let pty = openpty(&window(size), None).context("Couldn't open a terminal")?;
     command.stdin(Stdio::from(pty.slave.try_clone()?)).stdout(Stdio::from(pty.slave.try_clone()?)).stderr(Stdio::from(pty.slave));
     // SAFETY: `setsid` and `ioctl` may be called between fork and exec.
@@ -70,7 +119,7 @@ pub fn spawn_in_terminal(mut command: Command, size: Size) -> Result<(Child, Fil
             Ok(())
         });
     }
-    let child = command.spawn().context("Couldn't start the program")?;
+    let child = spawn(command, launch, group)?;
     Ok((child, File::from(pty.master)))
 }
 
@@ -81,6 +130,14 @@ pub fn resize(terminal: &File, size: Size) {
 
 fn window(size: Size) -> Winsize {
     Winsize { ws_row: size.rows, ws_col: size.columns, ws_xpixel: 0, ws_ypixel: 0 }
+}
+
+/// Tells systemd that this service can be used.
+pub fn notify_ready() -> Result<()> {
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
+        UnixDatagram::unbound()?.send_to(b"READY=1", path)?;
+    }
+    Ok(())
 }
 
 /// Signals the program and what it started, unless they left its process group.

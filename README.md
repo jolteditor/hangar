@@ -3,7 +3,8 @@
 A hangar for your coding agents: isolated environments on your own machine, or on one you reach over
 SSH.
 
-> **Status:** early. Boxes work, as containers on this computer. The environments in them don't exist yet.
+> **Status:** early. Environments work, in boxes that are containers on this computer. VMs and other computers
+> are to come.
 
 Several agents working at once get in each other's way: they fight over ports, containers and
 databases. Hangar gives each piece of work an environment with its own network and its own Docker,
@@ -22,10 +23,17 @@ computer with an Intel or AMD processor, replace `aarch64` with `x86_64`.
 ```sh
 rustup target add aarch64-unknown-linux-musl
 cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # Hangar's part inside a box
-cargo run -p hangar -- box create work                           # Ubuntu; or --from rocky
-cargo run -p hangar -- box shell                                 # a terminal, which outlives its window
-cargo run -p hangar -- box run -- uname -a
-cargo run -p hangar -- box remove work                           # with all files in it
+cargo build
+alias hangar="$PWD/target/debug/hangar"
+
+hangar box create work                    # a Linux system for environments: Ubuntu, or --from rocky
+hangar create api --dir src/api           # an environment in it, for this folder in the box
+hangar shell api                          # a terminal, which outlives its window
+hangar run api -- docker run -d -p 3000:80 nginx
+hangar forward api 3000                   # http://localhost:3000, until interrupted
+hangar list
+hangar remove api                         # with its containers; the box's files stay
+hangar box remove work                    # with all files in it
 ```
 
 ## Building

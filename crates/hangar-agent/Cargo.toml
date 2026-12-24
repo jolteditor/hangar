@@ -10,7 +10,18 @@ publish.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 hangar-proto.workspace = true
-nix = { workspace = true, features = ["fs", "ioctl", "mount", "poll", "process", "signal", "term", "user"] }
+nix = { workspace = true, features = ["fs", "hostname", "ioctl", "mount", "poll", "process", "sched", "signal", "term", "user"] }
+prost.workspace = true
+prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
 vt100.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true

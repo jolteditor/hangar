@@ -15,7 +15,7 @@ use std::process::Child;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::User;
+use hangar_proto::{EnvironmentInfo, EnvironmentStatus, Message, Reply, Request, User};
 use serde::{Deserialize, Serialize};
 
 /// What a box is made of.
@@ -69,9 +69,26 @@ impl Drop for Connection {
     }
 }
 
+impl Connection {
+    /// The answer to a request that is not for a program.
+    pub fn ask(mut self, request: Request, progress: Progress) -> Result<Reply> {
+        Message::Request(request).write(&mut self.writer)?;
+        loop {
+            match Message::read(&mut self.reader)? {
+                Some(Message::Reply(Reply::Progress(text))) => progress(&text),
+                Some(Message::Reply(Reply::Failed(error))) => bail!(error),
+                Some(Message::Reply(reply)) => return Ok(reply),
+                _ => bail!("The box closed the connection"),
+            }
+        }
+    }
+}
+
 pub struct Boxes {
     /// Holds a file for each box.
     folder: PathBuf,
+    /// Holds a file for each box with the environments that it last had.
+    environments: PathBuf,
 }
 
 impl Boxes {
@@ -82,7 +99,7 @@ impl Boxes {
             .or_else(|| set("XDG_DATA_HOME").map(|folder| folder.join("hangar")))
             .or_else(|| set("HOME").map(|folder| folder.join(".local/share/hangar")))
             .context("There is no home folder: HOME is not set")?;
-        Ok(Self { folder: home.join("boxes") })
+        Ok(Self { folder: home.join("boxes"), environments: home.join("environments") })
     }
 
     /// Makes a box from a template, and starts it.
@@ -152,6 +169,7 @@ impl Boxes {
         match settings.box_type {
             Type::Container => container::remove(name)?,
         }
+        let _ = fs::remove_file(self.environments.join(format!("{name}.json")));
         fs::remove_file(self.path(name)).context("Couldn't remove the box's settings")
     }
 
@@ -161,6 +179,29 @@ impl Boxes {
         match settings.box_type {
             Type::Container => container::connect(&settings, progress),
         }
+    }
+
+    /// The box's environments. A box that is stopped isn't started for it: they are those that it last had.
+    pub fn environments(&self, name: &str, status: Status) -> Result<Vec<EnvironmentInfo>> {
+        let file = self.environments.join(format!("{name}.json"));
+        if status == Status::Running {
+            let Reply::Environments(environments) = self.connect(name, &mut |_| ())?.ask(Request::Environments, &mut |_| ())? else {
+                bail!("Unexpected answer from the box {name}");
+            };
+            fs::create_dir_all(&self.environments)?;
+            let new = file.with_extension(format!("{}.new", std::process::id()));
+            fs::write(&new, serde_json::to_vec(&environments)?)?;
+            fs::rename(new, file)?;
+            return Ok(environments);
+        }
+        let mut environments: Vec<EnvironmentInfo> = match fs::read(file) {
+            Err(error) if error.kind() == ErrorKind::NotFound => vec![],
+            text => serde_json::from_slice(&text?)?,
+        };
+        for environment in &mut environments {
+            environment.status = EnvironmentStatus::Stopped;
+        }
+        Ok(environments)
     }
 
     fn all(&self) -> Result<Vec<Settings>> {

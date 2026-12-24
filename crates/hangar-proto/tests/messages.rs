@@ -1,6 +1,9 @@
 use std::io::ErrorKind;
 
-use hangar_proto::{MAX_PAYLOAD, Message, Reply, Request, Run, Signal, Size, Terminal, TerminalInfo};
+use hangar_proto::{
+    Change, EnvironmentInfo, EnvironmentStatus, Limits, Link, MAX_PAYLOAD, Message, Reply, Request, Run, Signal, Size, Terminal,
+    TerminalInfo,
+};
 
 #[test]
 fn every_message_is_read_as_it_was_written() {
@@ -8,16 +11,40 @@ fn every_message_is_read_as_it_was_written() {
     let messages = [
         Message::Ready,
         Message::Request(Request::Run(Run {
+            environment: Some("api".into()),
             command: vec!["echo".into(), "two words".into()],
             folder: Some("/src".into()),
             variables: vec![("TERM".into(), "xterm-256color".into())],
             size: Some(size),
         })),
-        Message::Request(Request::Terminal(Terminal { name: Some("build".into()), folder: None, variables: vec![], size })),
-        Message::Request(Request::Terminals),
-        Message::Request(Request::CloseTerminal("build".into())),
+        Message::Request(Request::Terminal(Terminal {
+            environment: None,
+            name: Some("build".into()),
+            folder: None,
+            variables: vec![],
+            size,
+        })),
+        Message::Request(Request::Terminals { environment: None }),
+        Message::Request(Request::CloseTerminal { environment: Some("api".into()), name: "build".into() }),
+        Message::Request(Request::Forward { environment: "api".into() }),
+        Message::Link(7, Link::Open(3000)),
+        Message::Link(7, Link::Data(vec![0, 255])),
+        Message::Link(u32::MAX, Link::Taken(70_000)),
+        Message::Link(7, Link::End),
+        Message::Link(7, Link::Closed("Nothing answers".into())),
+        Message::Request(Request::Environments),
+        Message::Request(Request::CreateEnvironment { name: "api".into(), folder: "src/api".into() }),
+        Message::Request(Request::ChangeEnvironment { name: "api".into(), change: Change::Freeze }),
         Message::Reply(Reply::Started { terminal: None }),
         Message::Reply(Reply::Terminals(vec![TerminalInfo { name: "1".into(), title: "vim".into(), started: 1_800_000_000, clients: 2 }])),
+        Message::Reply(Reply::Environments(vec![EnvironmentInfo {
+            name: "api".into(),
+            folder: "/home/dev/src/api".into(),
+            status: EnvironmentStatus::Frozen,
+            created: 1_800_000_000,
+            limits: Limits { memory: Some(1 << 33), processors: Some(1.5) },
+        }])),
+        Message::Reply(Reply::Progress("Downloading Docker".into())),
         Message::Reply(Reply::Done),
         Message::Reply(Reply::Failed("No".into())),
         Message::Input(vec![0, 255, 10]),

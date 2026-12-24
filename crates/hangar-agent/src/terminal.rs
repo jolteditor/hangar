@@ -1,6 +1,6 @@
 //! Terminals that outlive the connections to them.
 //!
-//! Each is held by a process of its own, a systemd service with a socket in [`FOLDER`]. It serves any
+//! Each is held by a process of its own, a systemd service with a socket. It serves any
 //! number of clients, who see the same screen and may all type. The terminal has the size of the client
 //! that last typed or changed its own.
 //!
@@ -14,7 +14,7 @@ use std::net::Shutdown;
 use std::num::NonZeroU16;
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,8 +31,10 @@ use serde::{Deserialize, Serialize};
 use vt100::{Callbacks, Parser, Screen};
 
 use crate::enter::Launch;
-use crate::program::{self, SLICE, exit_code, read_output, resize, spawn_in_terminal, unit_name};
+use crate::environment;
+use crate::program::{self, SLICE, exit_code, notify_ready, read_output, resize, spawn_in_terminal, unit_name};
 
+/// Has the sockets of the box's own terminals.
 const FOLDER: &str = "/run/hangar/terminals";
 
 /// How many lines above the screen a client that attaches is sent.
@@ -50,6 +52,7 @@ const TIME_TO_END: Duration = Duration::from_secs(2);
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Hold {
     name: String,
+    socket: PathBuf,
     launch: Launch,
     size: Size,
 }
@@ -83,28 +86,36 @@ fn relay(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 }
 
 fn find_or_start(request: &mut Terminal) -> Result<UnixStream> {
-    fs::create_dir_all(FOLDER)?;
+    let environment = request.environment.as_deref();
+    if let Some(environment) = environment {
+        environment::start(environment)?;
+    }
+    let sockets = sockets(environment);
+    fs::create_dir_all(&sockets)?;
     // Held until the terminal is there, so that two clients don't both start it.
-    let lock = File::create(Path::new(FOLDER).join("lock"))?;
+    let lock = File::create(sockets.join("lock"))?;
     lock.lock()?;
     let name = match &request.name {
         Some(name) => {
-            if let Some(holder) = connect(&socket(name)?)? {
+            if let Some(holder) = connect(&socket(&sockets, name)?)? {
                 return Ok(holder);
             }
             name.clone()
         }
         None => {
             let mut numbers = (1..).map(|number: u32| number.to_string());
-            numbers.find(|name| socket(name).is_ok_and(|socket| !socket.exists())).context("No name is free")?
+            numbers.find(|name| socket(&sockets, name).is_ok_and(|socket| !socket.exists())).context("No name is free")?
         }
     };
-    let launch = Launch { command: vec![], folder: request.folder.clone(), variables: request.variables.clone(), terminal: true };
-    let hold = Hold { name: name.clone(), launch, size: request.size };
+    let (command, folder, variables) = (vec![], request.folder.clone(), request.variables.clone());
+    let launch = Launch { environment: request.environment.clone(), command, folder, variables, terminal: true };
+    let socket = socket(&sockets, &name)?;
+    let hold = Hold { name: name.clone(), socket: socket.clone(), launch, size: request.size };
+    let slice = environment.map_or(SLICE.to_owned(), environment::slice);
     let started = Command::new("systemd-run")
         // Programs that the person left running stay, as they would without Hangar.
         .args(["--quiet", "--collect", "--service-type=notify", "--property=KillMode=process", "--expand-environment=no"])
-        .args(["--slice", SLICE, "--unit", &unit_name("terminal"), "--description", &format!("Hangar terminal {name}"), "--"])
+        .args(["--slice", &slice, "--unit", &unit_name("terminal"), "--description", &format!("Hangar terminal {name}"), "--"])
         .arg(std::env::current_exe()?)
         .args(["hold", &serde_json::to_string(&hold)?])
         .stdin(Stdio::null())
@@ -112,19 +123,19 @@ fn find_or_start(request: &mut Terminal) -> Result<UnixStream> {
     if !started.status.success() {
         bail!("Couldn't start the terminal: {}", String::from_utf8_lossy(&started.stderr).trim());
     }
-    let holder = connect(&socket(&name)?)?.context("The terminal ended at once")?;
+    let holder = connect(&socket)?.context("The terminal ended at once")?;
     request.name = Some(name);
     Ok(holder)
 }
 
-pub fn list() -> Result<Vec<TerminalInfo>> {
+pub fn list(environment: Option<&str>) -> Result<Vec<TerminalInfo>> {
     let mut terminals = vec![];
-    for entry in fs::read_dir(FOLDER).into_iter().flatten() {
+    for entry in fs::read_dir(sockets(environment)).into_iter().flatten() {
         let path = entry?.path();
         if path.extension().is_some_and(|extension| extension == "sock")
             && let Some(mut holder) = connect(&path)?
         {
-            Message::Request(Request::Terminals).write(&mut holder)?;
+            Message::Request(Request::Terminals { environment: None }).write(&mut holder)?;
             // It may end just now.
             if let Ok(Some(Message::Reply(Reply::Terminals(found)))) = Message::read(&mut holder) {
                 terminals.extend(found);
@@ -135,20 +146,24 @@ pub fn list() -> Result<Vec<TerminalInfo>> {
     Ok(terminals)
 }
 
-pub fn close(name: &str) -> Result<()> {
-    let mut holder = connect(&socket(name)?)?.with_context(|| format!("There is no terminal {name}"))?;
-    Message::Request(Request::CloseTerminal(name.to_owned())).write(&mut holder)?;
+pub fn close(environment: Option<&str>, name: &str) -> Result<()> {
+    let mut holder = connect(&socket(&sockets(environment), name)?)?.with_context(|| format!("There is no terminal {name}"))?;
+    Message::Request(Request::CloseTerminal { environment: None, name: name.to_owned() }).write(&mut holder)?;
     // It ends with its holder.
     io::copy(&mut holder, &mut io::sink())?;
     Ok(())
 }
 
-fn socket(name: &str) -> Result<PathBuf> {
+fn sockets(environment: Option<&str>) -> PathBuf {
+    environment.map_or(PathBuf::from(FOLDER), environment::terminals)
+}
+
+fn socket(folder: &Path, name: &str) -> Result<PathBuf> {
     let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
     if name.is_empty() || name.len() > 64 || name.starts_with('.') || !name.bytes().all(is_plain) {
         bail!("A terminal's name has up to 64 letters, digits, '-', '_' and '.', and doesn't start with '.'");
     }
-    Ok(Path::new(FOLDER).join(format!("{name}.sock")))
+    Ok(folder.join(format!("{name}.sock")))
 }
 
 fn connect(socket: &Path) -> Result<Option<UnixStream>> {
@@ -189,10 +204,12 @@ struct Client {
 /// Holds a terminal until its shell ends.
 pub fn hold(hold: Hold) -> Result<()> {
     let size = at_least_one(hold.size);
-    let path = socket(&hold.name)?;
+    let path = hold.socket;
     let listener = UnixListener::bind(&path).context("Couldn't make the terminal's socket")?;
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-    let (mut child, terminal) = spawn_in_terminal(program::command(&hold.launch, None)?, size)?;
+    // In the box itself, the service's own will do.
+    let group = hold.launch.environment.as_deref().map(environment::group).transpose()?;
+    let (mut child, terminal) = spawn_in_terminal(program::enter(&hold.launch)?, &hold.launch, group.as_ref(), size)?;
     let holder = Arc::new(Holder {
         name: hold.name,
         started: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -220,7 +237,11 @@ pub fn hold(hold: Hold) -> Result<()> {
     let status = child.wait()?;
     drop(ending);
     let _ = reader.join();
-    fs::remove_file(&path)?;
+    if let Some(group) = group {
+        group.remove();
+    }
+    // It is gone already if the environment was stopped.
+    let _ = fs::remove_file(&path);
     let clients: Vec<_> = holder.state().clients.drain().map(|(_, client)| client).collect();
     for client in &clients {
         pass(client, Message::Exit(exit_code(status)));
@@ -230,14 +251,6 @@ pub fn hold(hold: Hold) -> Result<()> {
     for mut stream in streams {
         stream.set_read_timeout(Some(TIME_TO_END))?;
         let _ = io::copy(&mut stream, &mut io::sink());
-    }
-    Ok(())
-}
-
-/// Tells systemd that the terminal can be attached to.
-fn notify_ready() -> Result<()> {
-    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
-        UnixDatagram::unbound()?.send_to(b"READY=1", path)?;
     }
     Ok(())
 }
@@ -254,8 +267,8 @@ impl Holder {
                 let _ = self.serve_client(stream, at_least_one(request.size));
                 return;
             }
-            Ok(Some(Message::Request(Request::Terminals))) => Reply::Terminals(vec![self.describe()]),
-            Ok(Some(Message::Request(Request::CloseTerminal(_)))) => {
+            Ok(Some(Message::Request(Request::Terminals { .. }))) => Reply::Terminals(vec![self.describe()]),
+            Ok(Some(Message::Request(Request::CloseTerminal { .. }))) => {
                 program::signal(self.program, Signal::SIGHUP);
                 thread::sleep(TIME_TO_END);
                 program::signal(self.program, Signal::SIGKILL);

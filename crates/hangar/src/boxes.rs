@@ -1,12 +1,13 @@
 //! The commands for boxes: `hangar box`.
 
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use hangar_box::{Boxes, Connection, Settings, Status, Type};
-use hangar_proto::{Message, Reply, Request, Run, TerminalInfo};
+use hangar_proto::{Reply, Request, Run, TerminalInfo};
 use serde::Serialize;
 
 use crate::session;
@@ -101,57 +102,60 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::Remove { name, yes } => {
             let name = boxes.find(Some(&name))?;
             if !yes {
-                confirm_removal(&name)?;
+                confirm("the box and all files in it, its home included", &name)?;
             }
             boxes.remove(&name)?;
         }
         Command::Run { name, dir, command } => {
             let connection = connect(&boxes, name.as_deref())?.1;
             let size = session::terminal_size();
-            let run = Run { command, folder: dir, variables: session::variables(size.is_some()), size };
+            let run = Run { environment: None, command, folder: dir.map(folder), variables: session::variables(size.is_some()), size };
             return session::run(connection, run);
         }
         Command::Shell { name, terminal, dir } => {
             let (name, connection) = connect(&boxes, name.as_deref())?;
             let hint = |terminal: &str| format!("hangar box shell {name} --terminal {terminal}");
-            return session::shell(connection, terminal, dir, hint);
+            return session::shell(connection, None, terminal, dir.map(folder), hint);
         }
-        Command::Terminals { name, json } => match ask(connect(&boxes, name.as_deref())?.1, Request::Terminals)? {
-            Reply::Terminals(terminals) => list_terminals(&terminals, json)?,
-            _ => bail!("Unexpected answer from the box"),
-        },
+        Command::Terminals { name, json } => {
+            match connect(&boxes, name.as_deref())?.1.ask(Request::Terminals { environment: None }, &mut progress)? {
+                Reply::Terminals(terminals) => list_terminals(&terminals, json)?,
+                _ => bail!("Unexpected answer from the box"),
+            }
+        }
         Command::Close { name, terminal } => {
-            ask(connect(&boxes, Some(&name))?.1, Request::CloseTerminal(terminal))?;
+            connect(&boxes, Some(&name))?.1.ask(Request::CloseTerminal { environment: None, name: terminal }, &mut progress)?;
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn progress(text: &str) {
+pub fn progress(text: &str) {
     eprintln!("{text}...");
 }
 
-fn connect(boxes: &Boxes, name: Option<&str>) -> Result<(String, Connection)> {
+pub fn connect(boxes: &Boxes, name: Option<&str>) -> Result<(String, Connection)> {
     let name = boxes.find(name)?;
     let connection = boxes.connect(&name, &mut progress)?;
     Ok((name, connection))
 }
 
-/// The answer to a request that is not for a program.
-fn ask(mut connection: Connection, request: Request) -> Result<Reply> {
-    Message::Request(request).write(&mut connection.writer)?;
-    match Message::read(&mut connection.reader)? {
-        Some(Message::Reply(Reply::Failed(error))) => bail!(error),
-        Some(Message::Reply(reply)) => Ok(reply),
-        _ => bail!("The box closed the connection"),
+/// The folder in the box that the person means. Shells replace `~` by the home on this computer, for which
+/// the box has the person's home there.
+pub fn folder(folder: String) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match Path::new(&folder).strip_prefix(&home) {
+        Ok(rest) if !home.is_empty() => format!("~/{}", rest.display()),
+        _ => folder,
     }
 }
 
-fn confirm_removal(name: &str) -> Result<()> {
+/// Asks the person to type the name of what is about to be deleted.
+pub fn confirm(what: &str, name: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        bail!("This deletes the box and all files in it. Add --yes to go ahead");
+        bail!("This deletes {what}. Add --yes to go ahead");
     }
-    eprint!("This deletes the box and all files in it, its home included. Type {name} to go ahead: ");
+    eprint!("This deletes {what}. Type {name} to go ahead: ");
     std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
@@ -185,7 +189,7 @@ fn list(boxes: Vec<(Settings, Status)>, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn list_terminals(terminals: &[TerminalInfo], json: bool) -> Result<()> {
+pub fn list_terminals(terminals: &[TerminalInfo], json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string(terminals)?);
         return Ok(());
@@ -199,7 +203,7 @@ fn list_terminals(terminals: &[TerminalInfo], json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_table<const N: usize>(head: [&str; N], rows: Vec<[String; N]>) {
+pub fn print_table<const N: usize>(head: [&str; N], rows: Vec<[String; N]>) {
     let rows: Vec<_> = std::iter::once(head.map(str::to_owned)).chain(rows).collect();
     let widths: [usize; N] = std::array::from_fn(|i| rows.iter().map(|row| row[i].chars().count()).max().unwrap_or(0));
     for row in rows {

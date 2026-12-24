@@ -15,11 +15,14 @@ use nix::unistd::{self, User};
 use serde::{Deserialize, Serialize};
 
 use crate::boot::USER_FILE;
+use crate::environment;
 
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Launch {
+    /// The environment that it is started in, which it is told.
+    pub environment: Option<String>,
     /// The program and its arguments, or none for the user's shell.
     pub command: Vec<String>,
     pub folder: Option<String>,
@@ -35,7 +38,11 @@ pub fn enter(launch: &Launch) -> Result<Infallible> {
     unistd::initgroups(&CString::new(name)?, user.gid)?;
     unistd::setgid(user.gid)?;
     unistd::setuid(user.uid)?;
-    let folder = launch.folder.as_ref().map_or(user.dir.clone(), PathBuf::from);
+    let base = match &launch.environment {
+        Some(environment) => PathBuf::from(environment::folder(environment)?),
+        None => user.dir.clone(),
+    };
+    let folder = environment::resolve(launch.folder.as_deref().unwrap_or_default(), &base, &user.dir);
     std::env::set_current_dir(&folder).with_context(|| format!("Couldn't open the folder {}", folder.display()))?;
 
     let shell = if user.shell.as_os_str().is_empty() { PathBuf::from("/bin/sh") } else { user.shell.clone() };
@@ -89,6 +96,9 @@ fn variables(user: &User, shell: &Path, launch: &Launch) -> BTreeMap<String, Str
     if Path::new(&runtime).is_dir() {
         set("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime}/bus"));
         set("XDG_RUNTIME_DIR", runtime);
+    }
+    if let Some(environment) = &launch.environment {
+        variables.insert("HANGAR_ENVIRONMENT".to_owned(), environment.clone());
     }
     variables.extend(launch.variables.iter().cloned());
     if let Some(terminal) = variables.get_mut("TERM")

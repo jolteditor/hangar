@@ -25,6 +25,7 @@ pub const USER_FILE: &str = "/run/hangar/user";
 
 /// Never returns: the process becomes the system's `init`.
 pub fn boot(boot: &Boot) -> Result<Infallible> {
+    hand_out_controllers()?;
     enter_system(boot)?;
     name_host(&boot.host_name)?;
     add_user(&boot.user)?;
@@ -37,12 +38,32 @@ pub fn boot(boot: &Boot) -> Result<Infallible> {
     Err(error).context("Couldn't start /sbin/init")
 }
 
+/// Lets control groups limit memory and processors. Only a group without processes can hand that on, and
+/// the box's top one gets those of `docker exec`, unless it has done so before.
+fn hand_out_controllers() -> Result<()> {
+    let top = Path::new("/sys/fs/cgroup");
+    let Ok(controllers) = fs::read_to_string(top.join("cgroup.controllers")) else { return Ok(()) };
+    // Where systemd would put itself.
+    let own = top.join("init.scope");
+    fs::create_dir_all(&own)?;
+    fs::write(own.join("cgroup.procs"), "0")?;
+    for controller in controllers.split_whitespace() {
+        // Some can't be handed on everywhere.
+        let _ = fs::write(top.join("cgroup.subtree_control"), format!("+{controller}"));
+    }
+    Ok(())
+}
+
 /// Makes the volume the root of the file system, with the container's devices and Hangar's files in it.
 fn enter_system(boot: &Boot) -> Result<()> {
     let within = |path: &str| format!("{SYSTEM}{path}");
     bind("/", "/", MsFlags::MS_PRIVATE | MsFlags::MS_REC)?;
     bind(SYSTEM, SYSTEM, MsFlags::MS_BIND)?;
-    bind("/data/home", &within("/home"), MsFlags::MS_BIND)?;
+    for (data, path) in [("/data/home", "/home"), ("/data/hangar", "/var/lib/hangar")] {
+        fs::create_dir_all(data)?;
+        fs::create_dir_all(within(path))?;
+        bind(data, &within(path), MsFlags::MS_BIND)?;
+    }
     fs::create_dir_all(within("/run"))?;
     mount(Some("tmpfs"), within("/run").as_str(), Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some("mode=755"))
         .context("Couldn't mount /run")?;
@@ -76,6 +97,11 @@ fn bind(from: &str, to: &str, flags: MsFlags) -> Result<()> {
 
 fn name_host(name: &str) -> Result<()> {
     fs::write("/etc/hostname", format!("{name}\n"))?;
+    add_host(name)
+}
+
+/// Has the name lead to the computer that asks. `sudo` looks up the name of its own.
+pub fn add_host(name: &str) -> Result<()> {
     let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
     let named = |line: &str| line.split('#').next().unwrap_or_default().split_whitespace().skip(1).any(|other| other == name);
     if !hosts.lines().any(named) {
@@ -83,6 +109,12 @@ fn name_host(name: &str) -> Result<()> {
         fs::write("/etc/hosts", format!("{}\n127.0.1.1 {name}\n", start.trim_end()))?;
     }
     Ok(())
+}
+
+pub fn remove_host(name: &str) -> Result<()> {
+    let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
+    let others: Vec<_> = hosts.lines().filter(|line| *line != format!("127.0.1.1 {name}")).collect();
+    Ok(fs::write("/etc/hosts", others.join("\n") + "\n")?)
 }
 
 /// Adds the person's user, who may use `sudo` without a password, if the system has none of that name. A

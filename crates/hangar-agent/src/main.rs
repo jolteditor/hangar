@@ -4,12 +4,18 @@
 //! - `serve` serves one connection of the `hangar` command, over its standard streams. Nothing of the
 //!   agent keeps running between connections, so there is nothing to update in a running box.
 //! - `hold` holds a terminal, so that it outlives connections.
+//! - `environment` holds an environment, and `docker` runs its Docker.
+//! - `images` keeps Docker's images, for all environments.
 //! - `enter` turns into the program to run, as the person's user.
 
 #[cfg(target_os = "linux")]
 mod boot;
 #[cfg(target_os = "linux")]
 mod enter;
+#[cfg(target_os = "linux")]
+mod environment;
+#[cfg(target_os = "linux")]
+mod images;
 #[cfg(target_os = "linux")]
 mod program;
 #[cfg(target_os = "linux")]
@@ -26,12 +32,17 @@ fn main() -> std::process::ExitCode {
         serde_json::from_str(text.context("An argument is missing")?).context("The argument can't be read")
     }
 
+    // Docker starts programs without one, which would let everyone write to every new file.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let run = || -> Result<ExitCode> {
         match arguments.first().map(String::as_str) {
             Some("boot") => match boot::boot(&argument(arguments.get(1))?)? {},
             Some("serve") => serve::serve().map(|()| ExitCode::SUCCESS),
             Some("hold") => terminal::hold(argument(arguments.get(1))?).map(|()| ExitCode::SUCCESS),
+            Some("environment") => environment::hold(&argument(arguments.get(1))?).map(|()| ExitCode::SUCCESS),
+            Some("docker") => environment::serve_docker(arguments.get(1).context("An argument is missing")?).map(|()| ExitCode::SUCCESS),
+            Some("images") => images::serve().map(|()| ExitCode::SUCCESS),
             Some("enter") => match enter::enter(&argument(arguments.get(1))?)? {},
             _ => bail!("hangar-agent is started by the hangar command"),
         }

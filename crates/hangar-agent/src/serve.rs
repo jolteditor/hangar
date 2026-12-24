@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, PipeReader, Read, Stdin, Write};
+use std::net::TcpStream;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -11,12 +12,12 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::{Message, Reply, Request, Run, Signal};
+use hangar_proto::{Links, Message, Reply, Request, Run, Signal};
 use nix::sys::signal::Signal as SystemSignal;
 
 use crate::enter::Launch;
-use crate::program::{self, exit_code, read_output, unit_name};
-use crate::terminal;
+use crate::program::{self, exit_code, read_output};
+use crate::{environment, terminal};
 
 /// How long a program has to end by itself once the connection is gone.
 const TIME_TO_END: Duration = Duration::from_secs(5);
@@ -39,18 +40,39 @@ pub fn serve() -> Result<()> {
     let result = wait_for_boot().and_then(|()| match request {
         Request::Run(run) => serve_program(run, input, &output),
         Request::Terminal(request) => terminal::attach(request, input, &output),
-        Request::Terminals => send(&output, &Message::Reply(Reply::Terminals(terminal::list()?))),
-        Request::CloseTerminal(name) => terminal::close(&name).and_then(|()| send(&output, &Message::Reply(Reply::Done))),
+        Request::Terminals { environment } => reply(&output, Reply::Terminals(terminal::list(environment.as_deref())?)),
+        Request::CloseTerminal { environment, name } => {
+            terminal::close(environment.as_deref(), &name)?;
+            reply(&output, Reply::Done)
+        }
+        Request::Forward { environment } => forward(environment, input, &output),
+        Request::Environments => reply(&output, Reply::Environments(environment::list()?)),
+        Request::CreateEnvironment { name, folder } => {
+            environment::create(&name, &folder, &mut |text| reply(&output, Reply::Progress(text.to_owned())))?;
+            reply(&output, Reply::Done)
+        }
+        Request::ChangeEnvironment { name, change } => {
+            environment::change(&name, change)?;
+            reply(&output, Reply::Done)
+        }
+        Request::LimitEnvironment { name, limits } => {
+            environment::limit(&name, limits)?;
+            reply(&output, Reply::Done)
+        }
     });
     if let Err(error) = result {
         // Lost if the connection is.
-        let _ = send(&output, &Message::Reply(Reply::Failed(format!("{error:#}"))));
+        let _ = reply(&output, Reply::Failed(format!("{error:#}")));
     }
     Ok(())
 }
 
 pub fn send(output: &Mutex<File>, message: &Message) -> Result<()> {
     Ok(message.write(&mut *output.lock().unwrap())?)
+}
+
+fn reply(output: &Mutex<File>, reply: Reply) -> Result<()> {
+    send(output, &Message::Reply(reply))
 }
 
 /// Waits until the box's services have started, as someone who logs in to a computer would.
@@ -74,20 +96,23 @@ fn wait_for_boot() -> Result<()> {
 }
 
 fn serve_program(run: Run, input: BufReader<Stdin>, output: &Output) -> Result<()> {
-    let unit = format!("{}.scope", unit_name("run"));
-    let launch = Launch { command: run.command, folder: run.folder, variables: run.variables, terminal: run.size.is_some() };
-    let mut command = program::command(&launch, Some(&unit))?;
+    if let Some(environment) = &run.environment {
+        environment::start(environment)?;
+    }
+    let Run { environment, command, folder, variables, size } = run;
+    let launch = Launch { environment, command, folder, variables, terminal: size.is_some() };
+    let (mut command, group) = program::command(&launch)?;
 
     let (mut child, to_program, from_program, terminal);
-    if let Some(size) = run.size {
-        let (started, controller) = program::spawn_in_terminal(command, size)?;
+    if let Some(size) = size {
+        let (started, controller) = program::spawn_in_terminal(command, &launch, Some(&group), size)?;
         child = started;
         to_program = controller.try_clone()?;
         from_program = vec![(controller.try_clone()?, Message::Output as fn(Vec<u8>) -> Message)];
         terminal = Some(controller);
     } else {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-        child = command.spawn().context("Couldn't start the program")?;
+        child = program::spawn(command, &launch, Some(&group))?;
         to_program = File::from(OwnedFd::from(child.stdin.take().context("No input")?));
         from_program = vec![
             (File::from(OwnedFd::from(child.stdout.take().context("No output")?)), Message::Output as fn(Vec<u8>) -> Message),
@@ -95,13 +120,17 @@ fn serve_program(run: Run, input: BufReader<Stdin>, output: &Output) -> Result<(
         ];
         terminal = None;
     }
-    send(output, &Message::Reply(Reply::Started { terminal: None }))?;
+    reply(output, Reply::Started { terminal: None })?;
 
     let id = child.id();
     let to_program = pass_input(to_program, output.clone());
+    let ending_group = group.clone();
     thread::spawn(move || {
         serve_messages(input, id, to_program, terminal);
-        end(&unit);
+        // Nobody is connected to it any more.
+        ending_group.signal(SystemSignal::SIGTERM as i32);
+        thread::sleep(TIME_TO_END);
+        ending_group.kill();
     });
 
     let (ended, ending) = io::pipe()?;
@@ -120,7 +149,24 @@ fn serve_program(run: Run, input: BufReader<Stdin>, output: &Output) -> Result<(
     for reader in readers {
         let _ = reader.join();
     }
+    group.remove();
     send(output, &Message::Exit(exit_code(status)))
+}
+
+/// Carries connections to ports of the environment.
+fn forward(environment: String, input: BufReader<Stdin>, output: &Output) -> Result<()> {
+    environment::start(&environment)?;
+    reply(output, Reply::Started { terminal: None })?;
+    let links = Links::new(Box::new(output.lock().unwrap().try_clone()?));
+    // Runs in a thread for each. The environment may have been started anew since the last.
+    let connect = move |port| -> std::result::Result<TcpStream, String> {
+        environment::enter_network(&environment).map_err(|error| format!("{error:#}"))?;
+        TcpStream::connect(("127.0.0.1", port))
+            .or_else(|_| TcpStream::connect(("::1", port)))
+            .map_err(|_| format!("Nothing answers at port {port} of the environment {environment}"))
+    };
+    links.serve(input, connect, |_| ());
+    Ok(())
 }
 
 /// Passes what it is sent on to the program, without making the sender wait.
@@ -161,14 +207,4 @@ fn system_signal(signal: Signal) -> SystemSignal {
         Signal::Quit => SystemSignal::SIGQUIT,
         Signal::Terminate => SystemSignal::SIGTERM,
     }
-}
-
-/// Ends the program and all that it started, as nobody is connected to it anymore.
-fn end(unit: &str) {
-    let kill = |signal: &str| {
-        let _ = Command::new("systemctl").args(["kill", "--signal", signal, unit]).stderr(Stdio::null()).status();
-    };
-    kill("SIGTERM");
-    thread::sleep(TIME_TO_END);
-    kill("SIGKILL");
 }

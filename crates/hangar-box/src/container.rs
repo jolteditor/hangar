@@ -28,8 +28,9 @@ const TIME_TO_START: Duration = Duration::from_secs(30);
 /// Copies the image that it runs in to the box's volumes. The arguments are the image's variables.
 const COPY: &str = r#"
 set -e
-for program in /sbin/init /usr/bin/systemd-run /usr/sbin/useradd /bin/bash; do
-    [ -x $program ] || { echo "The image can't start a box: it has no $program" >&2; exit 1; }
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+for program in /sbin/init systemd-run useradd bash curl gzip ip iptables tar; do
+    command -v $program > /dev/null || { echo "The image can't start a box: it has no $program" >&2; exit 1; }
 done
 cp -a --one-file-system / /.hangar/system/
 cd /.hangar/system
