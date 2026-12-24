@@ -55,6 +55,7 @@ for_both_types! {
     changes_are_told_as_they_happen
     people_can_use_the_same_names
     a_vm_can_have_another_size
+    a_vm_can_have_a_limit_for_its_files
     a_rebuilt_bay_has_a_new_system_and_its_data
     a_bay_keeps_its_system_if_there_is_no_new_one
     stats_tell_what_is_used
@@ -846,6 +847,40 @@ fn a_vm_can_have_another_size(bay_type: &'static str) {
 
     assert!(text(&resize(&["--memory", "100M"]).stderr).contains("at least 512 MB"));
     assert!(text(&resize(&["--memory", "9999G"]).stderr).contains("This computer has only"));
+}
+
+fn a_vm_can_have_a_limit_for_its_files(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    let resize = |disk: &str| made.hangar(&["resize", &made.name, "--disk", disk]).output().unwrap();
+    if bay_type == "container" {
+        assert!(text(&resize("3G").stderr).contains("Only a VM has a size"));
+        return;
+    }
+    // In MiB.
+    let free = |path: &str| made.read(&format!("df --output=avail --block-size=1M {path} | tail -1")).trim().parse::<u64>().unwrap();
+    assert!(free("/") > 100_000 && free("/home") > 100_000);
+    assert!(text(&resize("1G").stderr).contains("at least 2 GB"));
+    assert!(resize("3G").status.success());
+    made.succeed(&["stop", &made.name]);
+    let at_first = free("/home");
+    assert!((2000..3000).contains(&at_first) && free("/").abs_diff(at_first) < 50, "{at_first}");
+
+    // What is written to one disk, the other no longer has.
+    made.read("sudo dd if=/dev/zero of=/usr/file bs=1M count=1000 conv=fsync status=none");
+    wait_until("the other disk having less space", || free("/home") < at_first - 900);
+    let output = made.run("dd if=/dev/zero of=file bs=1M count=3000 status=none");
+    assert!(!output.status.success() && text(&output.stderr).contains("No space left"), "{}", text(&output.stderr));
+    let files = fs::read_dir(made.home.path().join("machines").join(&made.name)).unwrap().map(|file| file.unwrap());
+    let taken: u64 = files.filter(|file| file.path().extension().is_some_and(|end| end == "img")).map(taken).sum();
+    assert!(taken < 3300 << 20, "{} MiB", taken >> 20);
+
+    made.read("sudo rm /usr/file file; sync");
+    wait_until("both having the space back", || free("/home") > at_first - 100);
+}
+
+/// How much space a file takes, in bytes.
+fn taken(file: fs::DirEntry) -> u64 {
+    file.metadata().unwrap().blocks() * 512
 }
 
 fn a_rebuilt_bay_has_a_new_system_and_its_data(bay_type: &'static str) {

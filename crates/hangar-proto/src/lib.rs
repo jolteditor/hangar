@@ -73,6 +73,9 @@ pub struct Boot {
     pub shared: Vec<Shared>,
     /// The person's ID on the computer, whose files in shared folders are to be the user's in the bay.
     pub owner: u32,
+    /// The most bytes that a VM's disks may take together. As much as there is if none is given.
+    #[serde(default)]
+    pub disk: Option<u64>,
 }
 
 /// Where a container finds the folders that are shared with it.

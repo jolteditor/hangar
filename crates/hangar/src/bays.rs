@@ -35,6 +35,9 @@ pub enum Command {
         /// How many processors a VM has. As many as this computer if left out
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
         cpus: Option<u8>,
+        /// The most that a VM's files take on the disk, as in `100G`. As much as there is if left out
+        #[arg(long, value_parser = memory)]
+        disk: Option<u64>,
         /// A folder of this computer that the bay has too, at the same place in its home. Can be given several times
         #[arg(long, value_name = "FOLDER")]
         share: Vec<PathBuf>,
@@ -55,11 +58,14 @@ pub enum Command {
     Resize {
         name: String,
         /// The most memory that it takes, as in `8G`
-        #[arg(long, value_parser = memory, required_unless_present = "cpus")]
+        #[arg(long, value_parser = memory, required_unless_present_any = ["cpus", "disk"])]
         memory: Option<u64>,
         /// How many processors it has
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
         cpus: Option<u8>,
+        /// The most that its files take on the disk, as in `100G`
+        #[arg(long, value_parser = memory)]
+        disk: Option<u64>,
     },
     /// Have a folder of this computer in a bay too, from its next start on
     ///
@@ -138,23 +144,25 @@ pub enum BayType {
 
 pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
     match command {
-        Command::Create { name, from, bay_type, memory, cpus, share, share_read_only } => {
+        Command::Create { name, from, bay_type, memory, cpus, disk, share, share_read_only } => {
             let bay_type = match bay_type {
                 BayType::Vm => Type::Vm,
-                BayType::Container if memory.is_some() || cpus.is_some() => bail!("Only a VM has a size. A container uses what there is"),
+                BayType::Container if memory.is_some() || cpus.is_some() || disk.is_some() => {
+                    bail!("Only a VM has a size. A container uses what there is")
+                }
                 BayType::Container => Type::Container,
             };
             let share = share.into_iter().map(|folder| (folder, false));
             let folders: Vec<_> = share.chain(share_read_only.into_iter().map(|folder| (folder, true))).collect();
-            let size = Size { memory, processors: cpus };
+            let size = Size { memory, processors: cpus, disk };
             location.create(New { name: &name, bay_type, template: &from, size, folders: &folders, user: None, files: None })?;
         }
         Command::List { watch: true, .. } => {
             watch(location, Follow::Bays, |found| found.into_iter().map(|found| found.bay).collect::<Vec<_>>())?;
         }
         Command::List { json, .. } => list(&location.bays()?, json)?,
-        Command::Resize { name, memory, cpus } => {
-            if location.resize(&name, Size { memory, processors: cpus })? == Status::Running {
+        Command::Resize { name, memory, cpus, disk } => {
+            if location.resize(&name, Size { memory, processors: cpus, disk })? == Status::Running {
                 eprintln!("The bay {name} keeps its old size until it is stopped and started again");
             }
         }

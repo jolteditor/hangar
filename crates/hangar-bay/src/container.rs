@@ -305,6 +305,7 @@ fn make(settings: &Settings, agent: &Agent, shared: Vec<Shared>, named: &str) ->
     let image = docker::run_with_input(["import", "-"], &archive(&agent.program)?)?;
     let mounts: Vec<_> = shared.iter().enumerate().map(|(number, shared)| mount(number, shared)).collect();
     let boot = Boot {
+        disk: None,
         host_name: settings.name.clone(),
         agent_path: agent.path(),
         user: settings.user.clone(),

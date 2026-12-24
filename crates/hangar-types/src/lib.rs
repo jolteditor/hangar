@@ -51,6 +51,9 @@ pub struct Size {
     /// In bytes.
     pub memory: u64,
     pub processors: u8,
+    /// How much its files may take, in bytes. None for as much as there is.
+    #[serde(default)]
+    pub disk: Option<u64>,
 }
 
 /// A folder of the computer that a bay has too.

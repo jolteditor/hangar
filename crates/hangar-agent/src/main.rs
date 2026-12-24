@@ -1,7 +1,8 @@
 //! Hangar's part inside a bay. Linux only.
 //!
 //! - `boot` is a container bay's first process, and `init` a virtual machine's. They start the bay's system.
-//! - `connect` gives a connection to a VM bay to the agent that it wants, and `clock` keeps such a bay's time.
+//! - `connect` gives a connection to a VM bay to the agent that it wants, `clock` keeps such a bay's time, and `space`
+//!   the space that it takes.
 //! - `serve` serves one connection of the `hangar` command, over its standard streams. Nothing of the
 //!   agent keeps running between connections, so there is nothing to update in a running bay.
 //! - `hold` holds a terminal, so that it outlives connections.
@@ -28,6 +29,8 @@ mod serve;
 #[cfg(target_os = "linux")]
 mod shared;
 #[cfg(target_os = "linux")]
+mod space;
+#[cfg(target_os = "linux")]
 mod terminal;
 #[cfg(target_os = "linux")]
 mod usage;
@@ -52,6 +55,7 @@ fn main() -> std::process::ExitCode {
             Some("boot") => match boot::boot_container(&argument(arguments.get(1))?)? {},
             Some("connect") => match machine::connect()? {},
             Some("clock") => match machine::keep_time()? {},
+            Some("space") => match space::keep(argument(arguments.get(1))?)? {},
             Some("serve") => serve::serve().map(|()| ExitCode::SUCCESS),
             Some("hold") => terminal::hold(argument(arguments.get(1))?).map(|()| ExitCode::SUCCESS),
             Some("environment") => environment::hold(&argument(arguments.get(1))?).map(|()| ExitCode::SUCCESS),

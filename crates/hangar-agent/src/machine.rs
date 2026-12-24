@@ -21,7 +21,7 @@ use nix::time::{ClockId, clock_settime};
 use nix::unistd;
 
 use crate::boot::{SYSTEM, UNITS, become_init, bind, prepare_system};
-use crate::install;
+use crate::{install, space};
 
 /// What the kernel starts, with nothing but this, [`START`] and `/dev/null` in its file system.
 pub const INIT: &str = "/init";
@@ -94,6 +94,9 @@ nix::ioctl_write_ptr!(resize, b'f', 16, u64);
 
 /// Never returns: the process becomes the system's `init`.
 fn boot_machine(boot: &Boot) -> Result<Infallible> {
+    if let Some(limit) = boot.disk {
+        space::hold_back(limit, space::AT_FIRST)?;
+    }
     prepare_system(boot)?;
     // They take memory until the bay stops.
     for file in [INIT, START] {
@@ -104,12 +107,13 @@ fn boot_machine(boot: &Boot) -> Result<Infallible> {
     bind(".", "/", MsFlags::MS_MOVE)?;
     unistd::chroot(".")?;
     unistd::chdir("/")?;
-    add_services(&boot.agent_path)?;
+    add_services(boot)?;
     become_init(boot, &[])
 }
 
-fn add_services(agent: &str) -> Result<()> {
+fn add_services(boot: &Boot) -> Result<()> {
     let units = Path::new(UNITS);
+    let agent = &boot.agent_path;
     let socket = format!(
         "[Unit]\nDescription=Connections of the hangar command\n\
          [Socket]\nListenStream=vsock::{AGENT_PORT}\nAccept=yes\nMaxConnections=4096\nTriggerLimitIntervalSec=0\nPollLimitIntervalSec=0\n"
@@ -121,11 +125,17 @@ fn add_services(agent: &str) -> Result<()> {
          LogLevelMax=notice\nTasksMax=infinity\nLimitNOFILE=infinity\n"
     );
     let clock = format!("[Unit]\nDescription=Hangar's clock\n[Service]\nExecStart={agent} clock\nRestart=on-failure\n");
-    for (name, text, wanted_by) in [
+    let mut all = vec![
         ("hangar-connect.socket", socket, Some("sockets.target.wants")),
         ("hangar-connect@.service", service, None),
         ("hangar-clock.service", clock, Some("multi-user.target.wants")),
-    ] {
+    ];
+    if let Some(limit) = boot.disk {
+        let space =
+            format!("[Unit]\nDescription=Hangar's limit for disks\n[Service]\nExecStart={agent} space {limit}\nRestart=on-failure\n");
+        all.push(("hangar-space.service", space, Some("sysinit.target.wants")));
+    }
+    for (name, text, wanted_by) in all {
         fs::create_dir_all(units)?;
         fs::write(units.join(name), text)?;
         if let Some(target) = wanted_by {

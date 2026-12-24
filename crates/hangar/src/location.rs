@@ -66,7 +66,7 @@ impl Location {
                 if !new.folders.is_empty() {
                     self.here()?;
                 }
-                let size = NewSize { memory: new.size.memory, processors: new.size.processors };
+                let size = NewSize { memory: new.size.memory, processors: new.size.processors, disk: new.size.disk };
                 let new = NewBay { name: new.name.to_owned(), bay_type: new.bay_type, template: new.template.to_owned(), size };
                 remote.follow("/bays", &new)
             }
@@ -85,7 +85,7 @@ impl Location {
         match self {
             Self::Here(bays) => bays.resize(name, size),
             Self::Server(remote) => {
-                let size = NewSize { memory: size.memory, processors: size.processors };
+                let size = NewSize { memory: size.memory, processors: size.processors, disk: size.disk };
                 Ok(remote.ask::<Bay>("PUT", &format!("/bays/{name}/size"), &size)?.status)
             }
         }

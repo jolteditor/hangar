@@ -657,7 +657,10 @@ mod bays {
         let host = Host::join(&server, &admin, "box");
         let error = admin.fail(&["bay", "create", "work", "--type", "vm", "--from", "localhost:1/no/image"]);
         assert!(error.contains("localhost:1"), "{error}");
-        assert!(admin.fail(&["bay", "create", "work", "--type", "vm", "--memory", "9000G"]).contains("can have only"));
+        for (what, amount) in [("--memory", "9000G"), ("--disk", "9000000G"), ("--disk", "1G")] {
+            let said = admin.fail(&["bay", "create", "work", "--type", "vm", what, amount]);
+            assert!(said.contains(if amount == "1G" { "at least" } else { "can have only" }), "{said}");
+        }
         assert_eq!((admin.names(&["bay", "list", "--json"]).len(), host.bays()), (0, 0));
         // Its name can be used again.
         create(&admin, "work");
@@ -866,7 +869,7 @@ mod cluster {
         admin.redeem(&code(&cluster.kubectl(&["logs", "deployment/test"])), PASSWORD);
         let run = |person: &Person, script: &str| person.succeed(&["bay", "run", "work", "--", "sh", "-c", script]);
 
-        admin.succeed(&["bay", "create", "work", "--type", "vm", "--memory", "1G", "--cpus", "1"]);
+        admin.succeed(&["bay", "create", "work", "--type", "vm", "--memory", "1G", "--cpus", "1", "--disk", "10G"]);
         run(&admin, "echo mine > file; sudo systemd-run --quiet --unit counting sleep 1000");
         assert_eq!(cluster.of_bays("pods").lines().count(), 1);
 
@@ -892,6 +895,9 @@ mod cluster {
         wait_until("the pod has ended", || cluster.of_bays("pods").is_empty());
         assert_eq!(admin.json(&["bay", "list", "--json"])[0]["status"], "stopped");
         assert_eq!(run(&admin, "cat file; nproc"), "mine\n2\n");
+        // The volume has 10 GiB, of which it needs some itself.
+        let free: u64 = run(&admin, "df --output=avail --block-size=1M . | tail -1").trim().parse().unwrap();
+        assert!((7500..9000).contains(&free), "{free}");
 
         // It gets another system from the template, which is prepared once for all bays, and not by them.
         let output = admin.command(&["bay", "rebuild", "work", "--yes"]).output().unwrap();

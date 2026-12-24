@@ -35,7 +35,7 @@ const PROGRAM: &str = "/opt/hangar/hangar-host";
 const TEMPLATES: &str = "hangar-templates";
 
 /// What it may use, as the VM in which it prepares them has 2 GB.
-const FOR_TEMPLATES: Size = Size { memory: 2 << 30, processors: 4 };
+const FOR_TEMPLATES: Size = Size { memory: 2 << 30, processors: 4, disk: None };
 
 /// Has the server's own certificate and its key.
 const IDENTITY: &str = "hangar-server-identity";
@@ -59,9 +59,11 @@ pub struct Settings {
     device: String,
     #[serde(default)]
     storage_class: Option<String>,
-    /// How large each bay's volume is.
+    /// How large the volume of a bay is if nobody says.
     #[serde(deserialize_with = "bytes")]
-    disk: u64,
+    pub disk: u64,
+    #[serde(deserialize_with = "bytes")]
+    pub most_disk: u64,
     /// And the one with the templates.
     #[serde(deserialize_with = "bytes")]
     templates_disk: u64,
@@ -171,8 +173,18 @@ impl Cluster {
 
     /// Makes all that a new bay needs.
     pub async fn add(&self, bay: &Wanted<'_>, token: &str) -> Result<()> {
-        self.keep(&name(bay.id), &labels(bay.id), token, self.settings.disk).await?;
+        self.keep(&name(bay.id), &labels(bay.id), token, self.disk(bay)).await?;
         self.wake(bay).await
+    }
+
+    fn disk(&self, bay: &Wanted<'_>) -> u64 {
+        bay.size.disk.unwrap_or(self.settings.disk)
+    }
+
+    /// Has the bay's volume get larger, if its storage class can do that.
+    pub async fn grow(&self, bay: &Wanted<'_>) -> Result<()> {
+        let change = json!({ "spec": { "resources": { "requests": { "storage": self.disk(bay).to_string() } } } });
+        self.client.change(Kind::Volume, &name(bay.id), change).await
     }
 
     /// Makes what outlives a pod: the token and a volume.
@@ -250,8 +262,12 @@ impl Cluster {
             "memory": requested(most_memory(bay.size) as f64, settings.requested_memory).to_string(),
             "cpu": format!("{}m", requested(f64::from(bay.size.processors) * 1000.0, settings.requested_processors).max(1)),
         });
-        let Size { memory, processors } = bay.size;
-        let arguments = vec!["--common=/data".into(), format!("--memory={memory}"), format!("--processors={processors}")];
+        let arguments = vec![
+            "--common=/data".to_owned(),
+            format!("--memory={}", bay.size.memory),
+            format!("--processors={}", bay.size.processors),
+            format!("--disk={}", self.disk(bay)),
+        ];
         let spec = self.pod(&name(bay.id), "bay", arguments, bay.size, requests);
         let mut labels = labels(bay.id);
         labels[REVISION] = hash(&spec).into();

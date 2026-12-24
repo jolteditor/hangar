@@ -10,6 +10,7 @@ use anyhow::{Context as _, Result, bail};
 use hangar_types::Size;
 use hangar_types::api::Event;
 use nix::sys::signal::{Signal, kill};
+use nix::sys::statvfs::statvfs;
 use nix::unistd::Pid;
 
 use crate::confine::Confinement;
@@ -122,4 +123,10 @@ impl Place {
             }
         }
     }
+}
+
+/// How large the disk with this folder is, in bytes.
+pub fn disk(folder: &Path) -> Result<u64> {
+    let space = statvfs(folder).with_context(|| format!("Couldn't look at the disk with {}", folder.display()))?;
+    Ok(space.blocks() as u64 * space.fragment_size() as u64)
 }

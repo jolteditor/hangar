@@ -110,7 +110,7 @@ impl Machines {
         scripts.push(("Finishing".to_owned(), [CHECK, "cd /", FINISH, &keep_variables(&variables)].concat()));
 
         let disks = [machine::SYSTEM, machine::DATA, LAYERS].map(str::to_owned);
-        let size = Size { memory: Some(MEMORY.min(machine::computer()?.0 / 2)), processors: None };
+        let size = Size { memory: Some(MEMORY.min(machine::computer()?.0 / 2)), processors: None, disk: None };
         self.start(folder, &Start::Install, &Agent::find(std::env::consts::ARCH)?, size, &disks)?;
         let request = Install { layers, scripts, variables, name_server: machine::GATEWAY.to_owned() };
         wait_for_connection(folder)?.ask(Request::Install(request), progress)?;

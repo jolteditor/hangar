@@ -26,7 +26,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::spawn_blocking;
 
 use crate::asked::{self, Answer, Told};
-use crate::probe;
+use crate::{place, probe};
 
 /// How a host of a bay is told what it is for: a file in the bay's folder.
 pub const SETTINGS: &str = "host.json";
@@ -54,7 +54,7 @@ pub struct Options {
 
 /// What a pod is told by its arguments, as others make its folder.
 #[derive(Args)]
-#[group(requires_all = ["server", "token", "memory", "processors"])]
+#[group(requires_all = ["server", "token", "memory", "processors", "disk"])]
 struct Pod {
     /// The server's address
     #[arg(long, required = false)]
@@ -70,6 +70,18 @@ struct Pod {
     memory: u64,
     #[arg(long, required = false)]
     processors: u8,
+    /// How large the volume is meant to be with all of the bay's files
+    #[arg(long, required = false)]
+    disk: u64,
+}
+
+impl Pod {
+    /// The VM's disks get a bit less than the volume has, which needs some of it itself, and has two systems while the bay is rebuilt.
+    fn size(&self, folder: &Path) -> Result<Size> {
+        let volume = place::disk(folder)?.min(self.disk);
+        let disk = (volume - volume / 20).saturating_sub(1 << 30);
+        Ok(Size { memory: Some(self.memory), processors: Some(self.processors), disk: Some(disk) })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -84,6 +96,8 @@ struct Host {
     bays: Bays,
     server: Server,
     told: Told,
+    /// What a pod's VM is to have.
+    size: Option<Size>,
     /// The environments as they were last heard of.
     environments: Arc<Mutex<Vec<Environment>>>,
     /// The process of the bay that answered last.
@@ -102,7 +116,7 @@ pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
         None => serde_json::from_slice(&fs::read(folder.join(SETTINGS)).context("Couldn't read the bay's settings")?)?,
     };
     let (certificate, size) = match pod {
-        Some(pod) => (pod.certificate, Some(Size { memory: Some(pod.memory), processors: Some(pod.processors) })),
+        Some(pod) => (pod.certificate.clone(), Some(pod.size(&folder)?)),
         None => (None, None),
     };
     let lock = fs::File::create(folder.join(LOCK))?;
@@ -112,6 +126,7 @@ pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
         bays: Bays::open_in(&folder, &common)?,
         server: Server::new(&settings.address, Some(settings.token))?.through(through).trusting(certificate),
         told: Told(sender),
+        size,
         environments: Arc::default(),
         known: Arc::default(),
         busy: Arc::default(),
@@ -239,12 +254,15 @@ impl Host {
                 if only(&self.bays)?.is_some() {
                     bail!("The bay is there already");
                 }
-                let size = Size { memory: Some(size.memory), processors: Some(size.processors) };
+                let told = Size { memory: Some(size.memory), processors: Some(size.processors), disk: size.disk };
+                let size = self.size.unwrap_or(told);
                 let user = Some(User { name: user, id: USER });
                 self.bays.create(New { name: &name, bay_type: Type::Vm, template: &template, size, folders: &[], user, files }, progress)
             }
             BayTask::Rebuild { template, .. } => self.bays.rebuild(&self.name()?, template.as_deref(), files, progress),
-            BayTask::Resize(size) => self.bays.resize(&self.name()?, Size { memory: size.memory, processors: size.processors }).map(drop),
+            BayTask::Resize(size) => {
+                self.bays.resize(&self.name()?, Size { memory: size.memory, processors: size.processors, disk: size.disk }).map(drop)
+            }
             BayTask::Start => self.bays.start(&self.name()?, progress),
             BayTask::Stop => self.bays.stop(&self.name()?),
             BayTask::Report | BayTask::Connect { .. } => Ok(()),

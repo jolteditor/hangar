@@ -162,6 +162,7 @@ impl Machines {
             name_server: Some(machine::GATEWAY.to_owned()),
             shared: settings.shared_now()?,
             owner: getuid().as_raw(),
+            disk: settings.size.disk,
         };
         self.start(&folder, &Start::Boot(boot), &agent, settings.size, &disks)?;
         wait_for_connection(settings, &folder, &agent)?.with_context(|| no_start(settings, &folder))

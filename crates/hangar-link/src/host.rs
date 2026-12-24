@@ -55,6 +55,9 @@ pub struct Machine {
     /// In bytes.
     pub memory: u64,
     pub processors: u32,
+    /// How large the disk is that bays are on, in bytes.
+    #[serde(default)]
+    pub disk: Option<u64>,
 }
 
 /// How much memory the process of a bay needs whose VM has this size: that of the VM, and what the programs need that run it.

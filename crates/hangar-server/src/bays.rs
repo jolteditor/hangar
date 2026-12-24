@@ -14,7 +14,7 @@ use sqlx::types::Json;
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::{sleep, timeout};
 
-use crate::cluster::{Cluster, State, Wanted};
+use crate::cluster::{Cluster, Settings, State, Wanted};
 use crate::db::Db;
 use crate::error::{Result, refuse};
 use crate::hub::{Peer, Peers, join};
@@ -22,8 +22,9 @@ use crate::people::Caller;
 use crate::secrets;
 
 /// What a VM gets if nobody says, unless its host has less. It takes only as much memory as it uses.
-const USUAL_SIZE: Size = Size { memory: 4 << 30, processors: 4 };
+const USUAL_SIZE: Size = Size { memory: 4 << 30, processors: 4, disk: Some(100 << 30) };
 const LEAST_MEMORY: u64 = 512 << 20;
+const LEAST_DISK: u64 = 5 << 30;
 
 /// How long the host of a new bay may take to dial.
 const TIME_TO_DIAL: Duration = Duration::from_secs(60);
@@ -84,6 +85,7 @@ pub struct Row {
     report: Option<Json<Report>>,
     memory: i64,
     processors: i16,
+    disk: Option<i64>,
     /// Whether it is in the cluster, and if so, has no pod.
     is_cluster: bool,
     is_parked: bool,
@@ -91,7 +93,7 @@ pub struct Row {
 
 impl Row {
     fn wanted(&self) -> Wanted<'_> {
-        let size = Size { memory: self.memory as u64, processors: self.processors as u8 };
+        let size = Size { memory: self.memory as u64, processors: self.processors as u8, disk: self.disk.map(|disk| disk as u64) };
         Wanted { id: &self.id, name: &self.name, owner: &self.owner_name, size }
     }
 
@@ -102,7 +104,7 @@ impl Row {
 }
 
 const SELECT: &str = "select bays.id, host, hosts.name as host_name, owner, people.name as owner_name, bays.name, report,
-        memory, processors, is_cluster, is_parked
+        memory, processors, disk, is_cluster, is_parked
     from bays join people on people.id = owner join hosts on hosts.id = host where state = 'made'";
 
 /// A bay that is being made. Its name is taken.
@@ -418,9 +420,9 @@ impl Bays {
         let Some(host) = self.cluster.as_ref().map(|(id, _)| *id).or_else(|| self.roomiest(&promised)) else {
             refuse!(SERVICE_UNAVAILABLE, "No host is connected that could have the bay");
         };
-        let size = size(new.size, self.most(host).context("The host was connected")?)?;
+        let size = size(self.usual(host, new.size), self.most(host).context("The host was connected")?)?;
         let added = sqlx::query(
-            "insert into bays (id, owner, host, name, state, token, memory, processors) values ($1, $2, $3, $4, 'creating', $5, $6, $7)
+            "insert into bays (id, owner, host, name, state, token, memory, processors, disk) values ($1, $2, $3, $4, 'creating', $5, $6, $7, $8)
              on conflict do nothing",
         )
         .bind(&id)
@@ -430,6 +432,7 @@ impl Bays {
         .bind(secrets::hash(&token))
         .bind(size.memory as i64)
         .bind(i16::from(size.processors))
+        .bind(size.disk.map(|disk| disk as i64))
         .execute(&mut *tx)
         .await?;
         if added.rows_affected() == 0 {
@@ -446,13 +449,19 @@ impl Bays {
         hosts.max_by_key(|(id, memory)| *memory as i64 - promised.get(id).unwrap_or(&0)).map(|(id, _)| id)
     }
 
+    /// What is wanted, with what a cluster's bays get unless someone says otherwise.
+    fn usual(&self, host: i64, size: NewSize) -> NewSize {
+        NewSize { disk: size.disk.or_else(|| Some(self.cluster_of(host)?.settings.disk)), ..size }
+    }
+
     /// The most that a bay on this host can have.
     fn most(&self, host: i64) -> Option<Size> {
         if let Some(cluster) = self.cluster_of(host) {
-            return Some(Size { memory: cluster.settings.most_memory, processors: cluster.settings.most_processors });
+            let Settings { most_memory, most_processors, most_disk, .. } = cluster.settings;
+            return Some(Size { memory: most_memory, processors: most_processors, disk: Some(most_disk) });
         }
         let machine = self.machines.lock().unwrap().get(&host)?.clone();
-        Some(Size { memory: machine.memory, processors: u8::try_from(machine.processors).unwrap_or(u8::MAX) })
+        Some(Size { memory: machine.memory, processors: u8::try_from(machine.processors).unwrap_or(u8::MAX), disk: machine.disk })
     }
 
     /// Makes the bay, or leaves nothing of it.
@@ -595,17 +604,29 @@ impl Bays {
             refuse!(SERVICE_UNAVAILABLE, "The bay's host {} isn't connected", row.host_name);
         };
         let now = row.wanted().size;
-        let new = NewSize { memory: Some(new.memory.unwrap_or(now.memory)), processors: Some(new.processors.unwrap_or(now.processors)) };
+        let new = NewSize {
+            memory: Some(new.memory.unwrap_or(now.memory)),
+            processors: Some(new.processors.unwrap_or(now.processors)),
+            disk: new.disk.or(now.disk),
+        };
         let size = size(new, most)?;
-        if self.cluster_of(row.host).is_none() {
+        if let Some(cluster) = self.cluster_of(row.host) {
+            if size.disk < now.disk {
+                refuse!(BAD_REQUEST, "The bay's volume can't get smaller");
+            }
+            if size.disk > now.disk {
+                cluster.grow(&Wanted { size, ..row.wanted() }).await?;
+            }
+        } else {
             let bay = self.host(row)?;
             self.machine(row)?.ask(&HostTask::Resize { id: row.id.clone(), size })?.done(|_| ()).await?;
             bay.ask(&BayTask::Resize(new))?.done(|_| ()).await?;
         }
         let mut tx = self.db.begin().await?;
-        sqlx::query("update bays set memory = $1, processors = $2 where id = $3")
+        sqlx::query("update bays set memory = $1, processors = $2, disk = $3 where id = $4")
             .bind(size.memory as i64)
             .bind(i16::from(size.processors))
+            .bind(size.disk.map(|disk| disk as i64))
             .bind(&row.id)
             .execute(&mut *tx)
             .await?;
@@ -665,7 +686,14 @@ fn size(wanted: NewSize, most: Size) -> Result<Size> {
     if processors == 0 || processors > most.processors {
         refuse!(BAD_REQUEST, "A VM can have 1 to {} processors there", most.processors);
     }
-    Ok(Size { memory, processors })
+    let disk = wanted.disk.or(USUAL_SIZE.disk.min(most.disk.map(|most| most / 2)));
+    if let Some((wanted, most)) = disk.zip(most.disk).filter(|(wanted, most)| wanted > most) {
+        refuse!(BAD_REQUEST, "A bay can have only {} GB of disk there, not {}", most >> 30, wanted >> 30);
+    }
+    if disk.is_some_and(|disk| disk < LEAST_DISK) {
+        refuse!(BAD_REQUEST, "A bay needs at least {} GB of disk", LEAST_DISK >> 30);
+    }
+    Ok(Size { memory, processors, disk })
 }
 
 /// A bay's name is its host name too.

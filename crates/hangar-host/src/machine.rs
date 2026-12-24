@@ -22,7 +22,7 @@ use tokio::time::sleep;
 
 use crate::asked::{self, Answer, Told};
 use crate::bay;
-use crate::place::Place;
+use crate::place::{self, Place};
 
 /// How often it is looked whether all bays have their hosts.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -147,7 +147,8 @@ pub fn run(data: &Path, unconfined: bool, allow: Vec<String>) -> Result<()> {
 
     let host = Host { folders, address: settings.address, place: Arc::new(place), turn: Arc::default() };
     let (memory, processors) = hangar_bay::computer()?;
-    let machine = Machine { architecture: std::env::consts::ARCH.to_owned(), memory, processors: processors.into() };
+    let disk = Some(place::disk(&host.folders.bays)?);
+    let machine = Machine { architecture: std::env::consts::ARCH.to_owned(), memory, processors: processors.into(), disk };
     Runtime::new()?.block_on(async move {
         let (sender, messages) = unbounded_channel();
         let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);

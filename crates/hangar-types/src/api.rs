@@ -114,6 +114,9 @@ pub struct NewSize {
     /// In bytes.
     pub memory: Option<u64>,
     pub processors: Option<u8>,
+    /// In bytes.
+    #[serde(default)]
+    pub disk: Option<u64>,
 }
 
 /// `POST /bays/{name}/rebuild`. Answers with events.

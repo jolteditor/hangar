@@ -70,7 +70,10 @@ impl Settings {
     /// What programs are told of the bay.
     fn told(&self, status: Status) -> Result<Bay> {
         let size = match self.bay_type {
-            Type::Vm => self.size.resolve().map(|(memory, processors)| Some(hangar_types::Size { memory, processors }))?,
+            Type::Vm => {
+                let (memory, processors) = self.size.resolve()?;
+                Some(hangar_types::Size { memory, processors, disk: self.size.disk })
+            }
             Type::Container => None,
         };
         Ok(Bay {
@@ -93,6 +96,9 @@ pub struct Size {
     pub memory: Option<u64>,
     /// All of this computer's if none is given.
     pub processors: Option<u8>,
+    /// How much its files may take, in bytes. As much as there is if none is given.
+    #[serde(default)]
+    pub disk: Option<u64>,
 }
 
 impl Size {
@@ -112,6 +118,9 @@ impl Size {
         }
         if self.processors.is_some_and(|wanted| wanted > processors) {
             bail!("A VM can have only {processors} processors on this computer");
+        }
+        if self.disk.is_some_and(|wanted| wanted < LEAST_DISK) {
+            bail!("A VM needs at least {} GB of disk", LEAST_DISK >> 30);
         }
         Ok(())
     }
@@ -136,6 +145,9 @@ pub type Files<'a> = Option<&'a mut dyn Read>;
 
 /// With half of it, a VM starts, but Docker in it has too little.
 const LEAST_MEMORY: u64 = 512 << 20;
+
+/// Enough for the system and what an environment needs to start.
+const LEAST_DISK: u64 = 2 << 30;
 
 /// Told what is being done, for the person who waits.
 pub type Progress<'a> = &'a mut dyn FnMut(&str);
@@ -334,7 +346,11 @@ impl Bays {
             bail!("Only a VM has a size. A container uses what there is");
         }
         size.check()?;
-        settings.size = Size { memory: size.memory.or(settings.size.memory), processors: size.processors.or(settings.size.processors) };
+        settings.size = Size {
+            memory: size.memory.or(settings.size.memory),
+            processors: size.processors.or(settings.size.processors),
+            disk: size.disk.or(settings.size.disk),
+        };
         self.keep(&settings)?;
         Ok(self.status(&settings, None))
     }

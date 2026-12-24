@@ -35,12 +35,13 @@ service:
 
 # What bays get.
 bays:
-  # The volume of each bay
+  # The volume of a bay, unless its owner wants another. It can grow if its storage class allows that
   disk: 50Gi
   storageClass: ""
   # The most that a person can ask for
   mostMemory: 16Gi
   mostProcessors: 8
+  mostDisk: 200Gi
   # What part of a bay's memory and processors is kept free for it on its node. With less, more bays fit on a node, but when they all
   # need their memory at once, Kubernetes ends some.
   requestedMemory: 0.25
