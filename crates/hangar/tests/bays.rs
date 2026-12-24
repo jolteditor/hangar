@@ -174,8 +174,8 @@ impl TestBay {
 
 /// A new place for bays, which shares what takes long to make with all others.
 fn home() -> TempDir {
-    // Longer than the paths of sockets may be.
-    let home = tempfile::Builder::new().prefix(&"long-".repeat(20)).tempdir().unwrap();
+    // Longer than the paths of sockets may be. The usual folder for such files is often in memory, which VMs' disks would fill.
+    let home = tempfile::Builder::new().prefix(&"long-".repeat(20)).tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     for name in ["templates", "programs"] {
         let shared = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir_all(&shared).unwrap();
@@ -285,7 +285,11 @@ fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
 fn a_bay_is_a_whole_system(bay_type: &'static str) {
     for template in ["ubuntu", "rocky"] {
         let made = TestBay::create(bay_type, template);
-        assert_eq!(made.read("systemctl is-system-running"), "running", "{template}");
+        assert_eq!(
+            made.read("systemctl is-system-running || (systemctl --failed; sudo journalctl -b -p warning)"),
+            "running",
+            "{template}"
+        );
         assert_eq!(made.read("systemctl --user is-system-running"), "running", "{template}");
         assert_eq!(made.read("hostname"), made.name);
         assert_eq!(made.read("sudo id -un"), "root");
@@ -307,6 +311,12 @@ fn files_stay_when_a_bay_stops_and_go_when_it_is_removed(bay_type: &'static str)
     assert_eq!(made.read("cat ~/file /usr/local/bin/tool /etc/setting"), "mine\ntool\nset");
     assert_eq!(made.read("cat /etc/machine-id"), id);
     assert_eq!(made.status(), "running");
+
+    // Nor does it take long to restart when a program doesn't want to end.
+    made.read("(trap '' TERM; while :; do sleep 1; done) > /dev/null 2>&1 &");
+    made.run("sudo reboot");
+    wait_until("the bay's end", || made.status() == "stopped");
+    assert_eq!(made.read("cat ~/file; pgrep -c sleep || true"), "mine\n0");
 
     let refused = made.hangar(&["remove", &made.name]).output().unwrap();
     assert!(!refused.status.success());
@@ -519,11 +529,17 @@ fn environments_have_limits_terminals_and_reachable_ports(bay_type: &'static str
     let made = TestBay::create(bay_type, "rocky");
     made.change(&["create", "api"]);
     let hog = "head -c 200M /dev/zero | tail | wc -c";
+    // Only what takes too much ends, each time.
+    let hogs = "for i in 1 2 3 4 5 6 7 8; do tail /dev/zero; echo $?; done; sleep 1; echo rest";
+    let ended = format!("{}rest", "137\n".repeat(8));
     assert_eq!(made.read_in("api", hog), "209715200");
     made.change(&["limit", "api", "--memory", "100M"]);
-    assert_eq!(made.read_in("api", hog), "0");
+    assert_eq!(made.read_in("api", hogs), ended);
     made.change(&["stop", "api"]);
-    assert_eq!(made.read_in("api", hog), "0");
+    assert_eq!(made.read_in("api", hogs), ended);
+    made.read("sudo systemctl set-property --runtime hangar-bay.slice MemoryMax=100M MemorySwapMax=0");
+    assert_eq!(made.read(hogs), ended);
+    made.read("sudo systemctl set-property --runtime hangar-bay.slice MemoryMax=infinity MemorySwapMax=infinity");
     made.change(&["limit", "api", "--memory", "none", "--cpus", "0.5"]);
     assert_eq!(made.read_in("api", hog), "209715200");
 

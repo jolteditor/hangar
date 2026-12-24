@@ -35,6 +35,8 @@ pub struct Launch {
 pub fn enter(launch: &Launch) -> Result<Infallible> {
     let name = fs::read_to_string(USER_FILE).context("The bay has no user")?;
     let user = User::from_name(&name)?.with_context(|| format!("The bay has no user {name}"))?;
+    // What holds a terminal is never ended when memory runs out. Its programs may be.
+    fs::write("/proc/self/oom_score_adj", "0")?;
     unistd::initgroups(&CString::new(name)?, user.gid)?;
     unistd::setgid(user.gid)?;
     unistd::setuid(user.uid)?;

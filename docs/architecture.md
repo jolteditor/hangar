@@ -4,7 +4,7 @@ Hangar gives coding agents environments that keep out of each other's way, on th
 reached over SSH. It is a command-line tool, for people and for programs such as editors.
 
 **Built**, **decided** and **proposed** mark where each part stands. So far there are bays of both types and
-their environments, on this computer. VM bays have been tried only on a Mac.
+their environments, on this computer. VM bays have been tried on a Mac and on arm64 Linux, but not yet on x86-64.
 
 ## In short
 
@@ -116,7 +116,7 @@ no daemon. Its files are in a folder, and whether it runs is told by a lock that
 - **Way in:** a socket on the computer that leads to one in the bay (vsock), where systemd starts an agent for each
   connection.
 - **Clock:** the bay's stands still while the computer sleeps, so a small service follows the computer's.
-- **Reboot:** a bay that is rebooted from inside stops, and starts at its next use.
+- **Reboot:** a bay that is rebooted from inside stops, and starts at its next use. Programs get 5 s to end.
 
 macOS lets only signed programs use its hypervisor. Hangar signs its copy of `hangar-krun` itself, for this
 computer only, which needs no account with Apple.
@@ -142,6 +142,8 @@ computer only, which needs no account with Apple.
 - **Its network** is a pair of addresses from `10.213.0.0/16`, joined to the bay's by NAT. It reaches
   the internet and the bay, and is reached by `hangar forward`.
 - **Freezing** pauses programs where they are. Whatever uses the environment next thaws it.
+- **When memory runs out**, in an environment with a limit or in the whole bay, the kernel ends the program that takes
+  the most. Hangar's own processes are the last to go, so the environment and its terminals stay.
 
 A tool that finds another environment's lock file may think it stale, as the process it names isn't
 visible. That is the price of `pkill node` staying inside.
@@ -266,7 +268,7 @@ Each step ends with something usable:
 
 1. **A bay and a shell.** Built.
 2. **Environments.** Built.
-3. **VM bays.** Built, and tried on a Mac. Next: Linux, on arm64 and x86-64.
+3. **VM bays.** Built. Still to be tried on x86-64.
 4. **Other computers.** `--host`, and installing Hangar there.
 5. **Windows.**
 
@@ -297,7 +299,7 @@ In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
   The second environment had the image after 1.1 s. When both pulled at once, both downloaded it, and one copy
   was kept.
 - **`hangar forward`** carried 285 MB/s each way over 20 connections, and opened 300 in 0.06 s.
-- **VM bays:** the first took 14 s to make, its template included. Later ones start in 0.5 s and stop in 0.6 s, and a
+- **VM bays**, on a Mac: the first took 12 s to make, its template included. Later ones start in 0.5 s and stop in 0.6 s, and a
   command takes 0.03 s. A bay that does nothing took 0.5% of one processor and 100 to 200 MB of memory. After
   work on 170,000 files, 1.7 GB were back to about 0.5 GB within 10 s. Of 1.7 GB of files that were read once, nearly half
   had been given back after seven minutes.

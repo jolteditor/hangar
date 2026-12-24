@@ -115,6 +115,8 @@ fn find_or_start(request: &mut Terminal) -> Result<UnixStream> {
     let started = Command::new("systemd-run")
         // Programs that the person left running stay, as they would without Hangar.
         .args(["--quiet", "--collect", "--service-type=notify", "--property=KillMode=process", "--expand-environment=no"])
+        // When memory runs out, a program in the terminal is to end, and not the terminal.
+        .arg("--property=OOMScoreAdjust=-1000")
         .args(["--slice", &slice, "--unit", &unit_name("terminal"), "--description", &format!("Hangar terminal {name}"), "--"])
         .arg(std::env::current_exe()?)
         .args(["hold", &serde_json::to_string(&hold)?])

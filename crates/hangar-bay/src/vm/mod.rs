@@ -99,8 +99,11 @@ impl Machines {
         if !folder.join(machine::DISKS[0]).exists() {
             bail!("The bay's files are gone: there is no folder {}", folder.display());
         }
-        if machine::process(&folder).is_some() {
-            return wait_for_connection(settings, &folder, &agent);
+        // One that is shutting down doesn't answer any more, and is started again once it has ended.
+        if machine::process(&folder).is_some()
+            && let Some(connection) = wait_for_connection(settings, &folder, &agent)?
+        {
+            return Ok(connection);
         }
         // Of several commands at once, one starts it.
         let turn = File::create(folder.join("starting"))?;
@@ -115,7 +118,7 @@ impl Machines {
             };
             self.start(&folder, &Start::Boot(boot), &agent, settings.size)?;
         }
-        wait_for_connection(settings, &folder, &agent)
+        wait_for_connection(settings, &folder, &agent)?.with_context(|| no_start(settings, &folder))
     }
 }
 
@@ -136,17 +139,23 @@ fn check_computer() -> Result<()> {
     Ok(())
 }
 
-fn wait_for_connection(settings: &Settings, folder: &Path, agent: &Agent) -> Result<Connection> {
+/// None if the machine ends before it answers.
+fn wait_for_connection(settings: &Settings, folder: &Path, agent: &Agent) -> Result<Option<Connection>> {
     let start = Instant::now();
-    loop {
+    while machine::process(folder).is_some() {
         if let Some(connection) = try_connect(folder, agent) {
-            return Ok(connection);
+            return Ok(Some(connection));
         }
-        if machine::process(folder).is_none() || start.elapsed() > TIME_TO_START {
-            bail!("The bay {} didn't start. {}", settings.name, machine::problem(folder));
+        if start.elapsed() > TIME_TO_START {
+            bail!(no_start(settings, folder));
         }
         thread::sleep(Duration::from_millis(10));
     }
+    Ok(None)
+}
+
+fn no_start(settings: &Settings, folder: &Path) -> String {
+    format!("The bay {} didn't start. {}", settings.name, machine::problem(folder))
 }
 
 /// None if the bay doesn't answer, as while it starts.

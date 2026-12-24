@@ -4,7 +4,7 @@ A hangar for your coding agents: isolated environments on your own machine, or o
 SSH.
 
 > **Status:** early. Environments work on this computer, in bays that are VMs or containers. VMs have been tried
-> only on a Mac with Apple silicon. Other computers are to come.
+> on a Mac with Apple silicon and on arm64 Linux, but not yet on x86-64. Other computers are to come.
 
 Several agents working at once get in each other's way: they fight over ports, containers and
 databases. Hangar gives each piece of work an environment with its own network and its own Docker,

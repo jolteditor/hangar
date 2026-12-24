@@ -47,9 +47,17 @@ pub fn become_init(boot: &Boot, variables: &[(&str, &str)]) -> Result<Infallible
     name_host(&boot.host_name)?;
     add_user(&boot.user)?;
     fs::write(USER_FILE, &boot.user.name)?;
-    // The kernel is not the system's own, which so has no modules for it.
     fs::create_dir_all(UNITS)?;
-    symlink("/dev/null", Path::new(UNITS).join("systemd-modules-load.service"))?;
+    // The kernel is not the system's own, which so has no modules for it. And a container sees the computer's own screen, where
+    // it isn't to offer a sign-in.
+    for unit in ["systemd-modules-load.service", "getty@.service", "autovt@.service"] {
+        symlink("/dev/null", Path::new(UNITS).join(unit))?;
+    }
+    // When memory runs out, the kernel ends a program. By default, systemd then ends all that was started with it.
+    let scopes = Path::new(UNITS).join("hangar-run-.scope.d");
+    fs::create_dir_all(&scopes)?;
+    // One that doesn't end when asked to would hold up the bay's stop for 90 s.
+    fs::write(scopes.join("hangar.conf"), "[Scope]\nOOMPolicy=continue\nTimeoutStopSec=5\n")?;
     let error = Command::new("/sbin/init").env_clear().envs(variables.iter().copied()).env("PATH", PATH).exec();
     Err(error).context("Couldn't start /sbin/init")
 }

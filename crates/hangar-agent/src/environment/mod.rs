@@ -158,7 +158,8 @@ pub fn start(name: &str) -> Result<()> {
         &format!("Hangar environment {name}"),
         &slice(name),
         &["environment", &serde_json::to_string(&settings)?],
-        &["Delegate=yes"],
+        // The environment would end with it.
+        &["Delegate=yes", "OOMScoreAdjust=-1000"],
     )?;
 
     let user = person()?;
@@ -176,11 +177,10 @@ pub fn start(name: &str) -> Result<()> {
     let mut command = systemd_run(&docker, &format!("Docker of the environment {name}"), &slice(name));
     command.args(socket);
     // Its containers end with it, but only once it had the time to stop them.
-    for property in
-        ["Delegate=yes", "DelegateSubgroup=daemon", "NotifyAccess=all", "KillMode=mixed", "TimeoutStopSec=30", "Restart=on-failure"]
-    {
-        command.arg(format!("--property={property}"));
-    }
+    command.args(["--property=Delegate=yes", "--property=DelegateSubgroup=daemon", "--property=NotifyAccess=all"]);
+    command.args(["--property=KillMode=mixed", "--property=TimeoutStopSec=30", "--property=Restart=on-failure"]);
+    // As Docker's own unit has it. Containers get the usual score.
+    command.arg("--property=OOMScoreAdjust=-500");
     command.arg(format!("--property=BindsTo={holder}")).arg(format!("--property=After={holder}"));
     complete(command.arg("--").arg(std::env::current_exe()?).args(["docker", name]))?;
     // Otherwise containers that are to run always would wait for someone to use Docker.
