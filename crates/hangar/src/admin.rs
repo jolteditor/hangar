@@ -5,8 +5,11 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
 use hangar_types::BayStatus;
-use hangar_types::api::{ChangePerson, Code, Host, NewHost, NewPerson, OwnedBay, Person};
+use hangar_types::api::{ChangePerson, Code, Entry, Host, NewHost, NewPerson, OwnedBay, Person, Search};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::bays::{confirm, print_table};
 use crate::location::Remote;
@@ -23,6 +26,26 @@ pub enum Command {
     /// Manage everyone's bays
     #[command(subcommand)]
     Bay(Bay),
+    /// List what people did, the newest last
+    Record {
+        /// Only what this person did
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+        /// Only what was done to a person or host with this name, or a bay as in `ana/work`
+        #[arg(long, value_name = "NAME")]
+        about: Option<String>,
+        /// Only this, such as `bay.connect`
+        #[arg(long)]
+        action: Option<String>,
+        /// The most to list, up to 1000
+        #[arg(long, default_value = "50")]
+        limit: u32,
+        /// Only what was done before the entry with this ID, which JSON has
+        #[arg(long, value_name = "ID")]
+        before: Option<u64>,
+        #[command(flatten)]
+        format: Format,
+    },
 }
 
 #[derive(Subcommand)]
@@ -99,6 +122,9 @@ pub fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
         Command::User(command) => users(command, &remote)?,
         Command::Host(command) => hosts(command, &remote)?,
         Command::Bay(command) => bays(command, &remote)?,
+        Command::Record { by, about, action, limit, before, format } => {
+            record(&Search { who: by, about, action, before, limit: Some(limit) }, &format, &remote)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -187,6 +213,31 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn record(search: &Search, format: &Format, remote: &Remote) -> Result<()> {
+    let Value::Object(fields) = serde_json::to_value(search)? else { unreachable!("It is a structure") };
+    let given = fields.iter().filter(|(_, value)| !value.is_null());
+    let query: Vec<_> = given.map(|(name, value)| format!("{name}={}", encode(value.as_str().unwrap_or(&value.to_string())))).collect();
+    let mut entries: Vec<Entry> = remote.ask("GET", &format!("/record?{}", query.join("&")), &())?;
+    entries.reverse();
+    write(format, &entries, ["TIME", "BY", "FROM", "ACTION", "ABOUT", "DETAILS"], |entry| {
+        let text = |text: &Option<String>| text.clone().unwrap_or_else(|| "-".into());
+        let details = entry.details.clone().unwrap_or_default();
+        [time(entry.time), text(&entry.who), text(&entry.address), entry.action.clone(), text(&entry.about), details]
+    })
+}
+
+/// As the person's own clock shows it.
+fn time(seconds: u64) -> String {
+    let time = Timestamp::from_second(seconds as i64).unwrap_or_default().to_zoned(TimeZone::system());
+    time.strftime("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// For a part of an address.
+fn encode(text: &str) -> String {
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte);
+    text.bytes().map(|byte| if is_plain(byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") }).collect()
 }
 
 fn write<T: Serialize, const N: usize>(format: &Format, all: &[T], head: [&str; N], row: impl Fn(&T) -> [String; N]) -> Result<()> {

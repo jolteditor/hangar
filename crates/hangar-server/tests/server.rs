@@ -222,6 +222,14 @@ impl Person {
     }
 }
 
+/// What the record says, as `who action about`.
+fn record(admin: &Person, arguments: &[&str]) -> Vec<String> {
+    let entries = admin.json(&[&["admin", "record", "--json"], arguments].concat());
+    let text = |value: &Value| value.as_str().unwrap_or("-").to_owned();
+    let entry = |entry: &Value| [&entry["who"], &entry["action"], &entry["about"]].map(text).join(" ");
+    entries.as_array().unwrap().iter().map(entry).collect()
+}
+
 /// A machine that runs bays for the server, and ends with the test.
 struct Host {
     data: TempDir,
@@ -378,6 +386,41 @@ mod people {
 
         ana.succeed(&["admin", "user", "remove", "ben"]);
         assert_eq!(ana.names(&["admin", "user", "list", "--json"]), ["admin", "ana"]);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn what_people_do_is_recorded() {
+        let server = Server::start();
+        let admin = server.admin();
+        let ana = server.person(&admin, "ana");
+        ana.sign_in("ana", "not the right password");
+        // What nobody is called may be a password that was typed at the wrong time.
+        ana.sign_in(PASSWORD, "ana");
+        let code = code(&admin.succeed(&["admin", "user", "code", "ana"]));
+        server.nobody().redeem(&code, "seven purple umbrellas dancing");
+        admin.succeed(&["admin", "user", "disable", "ana"]);
+        admin.fail(&["admin", "user", "disable", "admin"]);
+        let all = [
+            "- user.recover admin",
+            "admin user.redeem-code admin",
+            "admin user.add ana",
+            "ana user.redeem-code ana",
+            "- user.sign-in-failed ana",
+            "- user.sign-in-failed -",
+            "admin user.make-code ana",
+            "ana user.redeem-code ana",
+            "admin user.disable ana",
+        ];
+        assert_eq!(record(&admin, &[]), all);
+        assert!(!server.log().contains(PASSWORD));
+        assert_eq!(record(&admin, &["--limit", "2"]), all[7..]);
+        assert_eq!(record(&admin, &["--by", "ana", "--about", "ana"]), ["ana user.redeem-code ana"; 2]);
+        assert_eq!(record(&admin, &["--action", "user.disable"]), all[8..]);
+        let last = admin.json(&["admin", "record", "--json", "--limit", "1"]);
+        assert_eq!(last[0]["address"], "127.0.0.1");
+        assert_eq!(record(&admin, &["--before", &last[0]["id"].to_string()]), all[..8]);
+        assert!(admin.succeed(&["admin", "record"]).lines().last().unwrap().contains("user.disable"));
     }
 
     #[test]
@@ -601,6 +644,10 @@ mod bays {
         admin.succeed(&["admin", "bay", "remove", "ben/work", "--yes"]);
         admin.succeed(&["admin", "user", "remove", "ben"]);
         assert_eq!(host.bays(), 1);
+        // Who used a bay is recorded once, and not for each command.
+        assert_eq!(record(&admin, &["--about", "ana/work"]), ["ana bay.create ana/work", "ana bay.connect ana/work"]);
+        let about_ben = ["ben bay.create", "ben bay.connect", "admin bay.stop", "admin bay.remove"];
+        assert_eq!(record(&admin, &["--about", "ben/work"]), about_ben.map(|entry| format!("{entry} ben/work")));
 
         // What someone runs ends with their account.
         let mut running = ana.command(&["bay", "run", "work", "--", "sleep", "1000"]).spawn().unwrap();

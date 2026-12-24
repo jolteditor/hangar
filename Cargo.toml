@@ -17,13 +17,14 @@ hangar-types = { path = "crates/hangar-types" }
 
 anyhow = "1"
 argon2 = "0.6"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 env_logger = { version = "0.11", default-features = false }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
+jiff = "0.2"
 libkrun = { version = "2.0.0", features = ["blk", "net"] }
 log = "0.4"
 nix = "0.32"

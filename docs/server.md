@@ -221,8 +221,8 @@ What both kinds share, of which teams and the right to connect to someone's bay 
 - **A bay belongs to one person.** All in it can become `root` and see everything, so sharing a bay is trusting someone with all
   of it. Sharing with named people can come later.
 - **Administrators** see all bays, and can stop and remove them. Connecting to someone's bay is to be a separate right, off by
-  default, and recorded. Until there is such a record, nothing tells who used a code for a new password: an administrator could use one
-  themselves, and get into that person's bays. The person would notice only that their own password doesn't work.
+  default. An administrator could use a code for a new password themselves, and get into that person's bays. The person's own password
+  doesn't work then, and [the record](#the-record) has who made the code, and from where it was used.
 - **An account that has bays** can be turned off, but not removed before someone decides about the bays.
 
 ### Hangar's own accounts
@@ -262,13 +262,20 @@ What both kinds share, of which teams and the right to connect to someone's bay 
 which the server reads again every hour, or by a proxy before the server, such as Caddy. The command and hosts trust what their system trusts, so a company or a home lab can use an
 authority of its own. Without HTTPS, `hangar login` refuses unless told otherwise, as for a network that is encrypted already.
 
+## The record
+
+**Built.** The server records who did what, when and from where: signing in and failing to, every change to people, hosts and bays, and
+who connected to which bay, once an hour for each session. `hangar admin record` lists it, and `--json` is for passing it on.
+
+- **What someone did in a bay** isn't in it. The person is `root` there, so no record made inside could be relied on.
+- **Each entry is written together with the change** that it tells of, so there is none without the other.
+- **It is kept for a year,** or for as many days as `HANGAR_KEEP_RECORD` says. Nobody can change it with Hangar, but who has the database can.
+
 ## What larger set-ups need besides
 
 - **Limits:** for a person and a team, on the number of bays, processors, memory and disk; and which types, templates and sizes
   there are.
 - **Stopping what nobody uses,** after some hours that the administrator sets. A bay starts again when someone connects, as today.
-- **A record** of sign-ins, changes, and who connected to which bay when. Not of what they did in it: the person is `root` there, so
-  no record made inside could be relied on.
 - **Backups** of bays, to storage like S3 for plain machines, and as volume snapshots in Kubernetes.
 - **Templates** of the company's own. They are prepared once for each server rather than for each person.
 - **Measurements** for its own monitoring, from what `hangar stats` uses.

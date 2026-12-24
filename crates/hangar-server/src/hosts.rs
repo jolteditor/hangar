@@ -6,6 +6,7 @@ use sqlx::types::Json;
 
 use crate::db::Db;
 use crate::error::{Result, refuse};
+use crate::record::{Actor, note};
 use crate::secrets;
 
 pub struct Hosts {
@@ -48,7 +49,7 @@ impl Hosts {
     }
 
     /// Lets a machine join under this name. If one has already, another code lets it do so again, as after it was set up anew.
-    pub async fn add(&self, name: &str) -> Result<Code> {
+    pub async fn add(&self, by: &Actor, name: &str) -> Result<Code> {
         let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
         if name.is_empty() || name.len() > 60 || !name.bytes().all(is_plain) {
             refuse!(BAD_REQUEST, "A host's name has up to 60 letters, digits, '-', '_' and '.'");
@@ -65,11 +66,12 @@ impl Hosts {
         .fetch_optional(&mut *tx)
         .await?;
         let Some((expires,)) = added else { refuse!(CONFLICT, "The name {name} is taken by the cluster that the server runs in") };
+        note(&mut tx, by, "host.add", name, "").await?;
         tx.commit().await?;
         Ok(Code { code, expires: expires as u64 })
     }
 
-    pub async fn join(&self, code: &str) -> Result<Joined> {
+    pub async fn join(&self, code: &str, address: &str) -> Result<Joined> {
         let token = secrets::token("host")?;
         let mut tx = self.db.begin().await?;
         let joined: Option<(String,)> = sqlx::query_as(
@@ -82,8 +84,8 @@ impl Hosts {
         let Some((name,)) = joined else {
             refuse!(UNAUTHORIZED, "The code is wrong, or was used already, or is too old. Make another with: hangar admin host add NAME")
         };
+        note(&mut tx, &Actor::unknown(address), "host.join", &name, "").await?;
         tx.commit().await?;
-        log::info!("A machine joined as the host {name}");
         Ok(Joined { name, token })
     }
 
@@ -103,7 +105,7 @@ impl Hosts {
     }
 
     /// The host's ID, once it is gone.
-    pub async fn remove(&self, name: &str) -> Result<i64> {
+    pub async fn remove(&self, by: &Actor, name: &str) -> Result<i64> {
         let mut tx = self.db.begin().await?;
         let found: Option<(i64, bool)> =
             sqlx::query_as("select id, is_cluster from hosts where name = $1 for update").bind(name).fetch_optional(&mut *tx).await?;
@@ -119,6 +121,7 @@ impl Hosts {
         // Those that it was to remove.
         sqlx::query("delete from bays where host = $1").bind(id).execute(&mut *tx).await?;
         sqlx::query("delete from hosts where id = $1").bind(id).execute(&mut *tx).await?;
+        note(&mut tx, by, "host.remove", name, "").await?;
         tx.commit().await?;
         Ok(id)
     }

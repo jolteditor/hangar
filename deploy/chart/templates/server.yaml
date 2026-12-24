@@ -51,6 +51,8 @@ spec:
                   key: address
             - name: HANGAR_KUBERNETES
               value: /settings/kubernetes.json
+            - name: HANGAR_KEEP_RECORD
+              value: {{ .Values.keepRecord | quote }}
             {{- if .Values.ingress.enabled }}
             - name: HANGAR_PROXY
               value: "true"

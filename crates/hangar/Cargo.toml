@@ -14,6 +14,7 @@ hangar-bay.workspace = true
 hangar-link.workspace = true
 hangar-proto.workspace = true
 hangar-types.workspace = true
+jiff.workspace = true
 nix = { workspace = true, features = ["hostname", "poll", "term"] }
 serde.workspace = true
 serde_json.workspace = true

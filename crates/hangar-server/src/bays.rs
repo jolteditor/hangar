@@ -19,6 +19,7 @@ use crate::db::Db;
 use crate::error::{Result, refuse};
 use crate::hub::{Peer, Peers, join};
 use crate::people::Caller;
+use crate::record::{Actor, note};
 use crate::secrets;
 
 /// What a bay gets if nobody says, unless its host has less. It takes only as much memory as it uses.
@@ -47,6 +48,9 @@ const TIME_TO_LOOK: Duration = Duration::from_millis(500);
 /// How long a bay may be stopped before its pod ends. It starts sooner with one.
 const TIME_TO_PARK: Duration = Duration::from_secs(5 * 60);
 
+/// How often it is recorded that someone uses a bay, as each command connects anew.
+const TIME_TO_NOTE: Duration = Duration::from_secs(60 * 60);
+
 /// How long a list waits for bays that don't answer.
 const TIME_TO_REPORT: Duration = Duration::from_secs(2);
 
@@ -67,6 +71,8 @@ pub struct Bays {
     pub templates: Peers<BayType>,
     /// Has those who start and end the pod of a bay take turns.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// When it was last recorded that someone uses a bay, by their session and the bay.
+    noted: Mutex<HashMap<(i64, String), Instant>>,
 }
 
 /// The cluster that the server runs in.
@@ -121,6 +127,11 @@ impl Row {
         if self.is_container { BayType::Container } else { BayType::Vm }
     }
 
+    /// What it is called among everyone's.
+    fn full_name(&self) -> String {
+        format!("{}/{}", self.owner_name, self.name)
+    }
+
     fn is_running(&self) -> bool {
         let bay = self.report.as_ref().and_then(|report| report.bay.as_ref());
         bay.is_some_and(|bay| bay.status == BayStatus::Running)
@@ -137,8 +148,7 @@ pub struct Creation {
     token: String,
     host: i64,
     size: Size,
-    owner: i64,
-    user: String,
+    by: Caller,
     new: NewBay,
 }
 
@@ -154,6 +164,7 @@ impl Bays {
             cluster,
             templates: Peers::default(),
             turns: Mutex::default(),
+            noted: Mutex::default(),
         }
     }
 
@@ -476,7 +487,7 @@ impl Bays {
             refuse!(CONFLICT, "There is already a bay named {}", new.name);
         }
         tx.commit().await?;
-        Ok(Creation { id, token, host, size, owner: caller.id, user: caller.name.clone(), new })
+        Ok(Creation { id, token, host, size, by: caller.clone(), new })
     }
 
     /// The connected host with the most memory that isn't promised to bays.
@@ -507,16 +518,23 @@ impl Bays {
         let state = if result.is_ok() { "made" } else { "removing" };
         let mut tx = self.db.begin().await?;
         sqlx::query("update bays set state = $1 where id = $2").bind(state).bind(&creation.id).execute(&mut *tx).await?;
+        if result.is_ok() {
+            let Creation { by, new, .. } = &creation;
+            let kind = if new.bay_type == BayType::Vm { "A VM" } else { "A container" };
+            note(&mut tx, &by.actor(), "bay.create", &format!("{}/{}", by.name, new.name), &format!("{kind} from {}", new.template))
+                .await?;
+        }
         tx.commit().await?;
         if result.is_err() {
             self.clear(&creation.id, creation.host).await?;
         }
-        self.changed(creation.owner);
+        self.changed(creation.by.id);
         result
     }
 
     async fn make(&self, creation: &Creation, progress: &mut (impl FnMut(String) + Send)) -> Result<()> {
-        let Creation { id, token, host, size, user, new, .. } = creation;
+        let Creation { id, token, host, size, by, new } = creation;
+        let user = &by.name;
         let mut files = None;
         let bay = if let Some(cluster) = self.cluster_of(*host) {
             let wanted = Wanted { id, name: &new.name, owner: user, bay_type: new.bay_type, size: *size };
@@ -600,19 +618,32 @@ impl Bays {
         Ok(())
     }
 
-    pub async fn remove(&self, row: &Row) -> Result<()> {
+    async fn note(&self, by: &Actor, action: &str, row: &Row, details: &str) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        note(&mut tx, by, action, &row.full_name(), details).await?;
+        Ok(tx.commit().await?)
+    }
+
+    pub async fn remove(&self, by: &Actor, row: &Row) -> Result<()> {
         let mut tx = self.db.begin().await?;
         sqlx::query("update bays set state = 'removing' where id = $1").bind(&row.id).execute(&mut *tx).await?;
+        note(&mut tx, by, "bay.remove", &row.full_name(), "").await?;
         tx.commit().await?;
         self.changed(row.owner);
         self.clear(&row.id, row.host).await
     }
 
-    pub async fn start(&self, row: &Row, mut progress: impl FnMut(String) + Send) -> Result<()> {
-        self.reach(row, &mut progress).await?.ask(&BayTask::Start)?.done(progress).await
+    pub async fn start(&self, by: &Actor, row: &Row, mut progress: impl FnMut(String) + Send) -> Result<()> {
+        self.reach(row, &mut progress).await?.ask(&BayTask::Start)?.done(progress).await?;
+        self.note(by, "bay.start", row, "").await
     }
 
-    pub async fn stop(&self, row: &Row) -> Result<()> {
+    pub async fn stop(&self, by: &Actor, row: &Row) -> Result<()> {
+        self.stop_now(row).await?;
+        self.note(by, "bay.stop", row, "").await
+    }
+
+    async fn stop_now(&self, row: &Row) -> Result<()> {
         let Some(cluster) = self.cluster_of(row.host) else { return self.host(row)?.ask(&BayTask::Stop)?.done(|_| ()).await };
         let turn = self.turn(&row.id);
         let _turn = turn.lock().await;
@@ -627,7 +658,7 @@ impl Bays {
         self.park(cluster, &row).await
     }
 
-    pub async fn rebuild(&self, row: &Row, template: Option<String>, mut progress: impl FnMut(String) + Send) -> Result<()> {
+    pub async fn rebuild(&self, by: &Actor, row: &Row, template: Option<String>, mut progress: impl FnMut(String) + Send) -> Result<()> {
         let bay = self.reach(row, &mut progress).await?;
         let mut files = None;
         if let Some(template) = template.clone().or_else(|| Some(self.bay(row)?.template)) {
@@ -637,11 +668,13 @@ impl Bays {
                 files = Some(self.send_template(&host, row.bay_type(), &template, &row.id)?);
             }
         }
-        bay.ask(&BayTask::Rebuild { template, files })?.done(progress).await
+        let details = template.as_ref().map(|template| format!("From {template}")).unwrap_or_default();
+        bay.ask(&BayTask::Rebuild { template, files })?.done(progress).await?;
+        self.note(by, "bay.rebuild", row, &details).await
     }
 
     /// The bay as it is after that.
-    pub async fn resize(&self, row: &Row, new: NewSize) -> Result<Bay> {
+    pub async fn resize(&self, by: &Actor, row: &Row, new: NewSize) -> Result<Bay> {
         let Some(most) = self.most(row.host) else {
             refuse!(SERVICE_UNAVAILABLE, "The bay's host {} isn't connected", row.host_name);
         };
@@ -672,6 +705,7 @@ impl Bays {
             .bind(&row.id)
             .execute(&mut *tx)
             .await?;
+        note(&mut tx, by, "bay.resize", &row.full_name(), &describe(size)).await?;
         tx.commit().await?;
         self.changed(row.owner);
         let row = self.find(row.owner, &row.name).await?;
@@ -680,7 +714,10 @@ impl Bays {
     }
 
     /// A connection to the bay, dialled by its host.
-    pub async fn connect(&self, row: &Row, mut progress: impl FnMut(String) + Send) -> Result<WebSocket> {
+    pub async fn connect(&self, by: &Caller, row: &Row, mut progress: impl FnMut(String) + Send) -> Result<WebSocket> {
+        if self.is_to_note(by.session, &row.id) {
+            self.note(&by.actor(), "bay.connect", row, "").await?;
+        }
         let host = self.reach(row, &mut progress).await?;
         let (connection, dialled) = self.expect(Dialler::Bay(row.id.clone()))?;
         let answers = host.ask(&BayTask::Connect { connection })?;
@@ -690,6 +727,12 @@ impl Bays {
             () = sleep(TIME_TO_CONNECT) => {}
         }
         refuse!(BAD_GATEWAY, "The bay's host didn't connect")
+    }
+
+    fn is_to_note(&self, session: i64, bay: &str) -> bool {
+        let mut noted = self.noted.lock().unwrap();
+        noted.retain(|_, last| last.elapsed() < TIME_TO_NOTE);
+        noted.insert((session, bay.to_owned()), Instant::now()).is_none()
     }
 
     /// The ID of a connection for this host to dial for, and what gets it then.
@@ -736,6 +779,11 @@ fn size(wanted: NewSize, most: Size) -> Result<Size> {
         refuse!(BAD_REQUEST, "A bay needs at least {} GB of disk", LEAST_DISK >> 30);
     }
     Ok(Size { memory, processors, disk })
+}
+
+fn describe(size: Size) -> String {
+    let disk = size.disk.map(|disk| format!(", {} GB of disk", disk >> 30)).unwrap_or_default();
+    format!("{} MB of memory, {} processors{disk}", size.memory >> 20, size.processors)
 }
 
 /// A bay's name is its host name too.

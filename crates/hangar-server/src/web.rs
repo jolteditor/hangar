@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -16,8 +16,8 @@ use futures_util::{SinkExt, StreamExt};
 use hangar_link::host::{BAY, CONNECTIONS, FromHost, HOST, Join, Joined};
 use hangar_types::Bay;
 use hangar_types::api::{
-    ChangePassword, ChangePerson, Code, Event, Everything, Failure, Host, NewBay, NewHost, NewPerson, NewSize, Opening, OwnedBay, PATH,
-    Person, Rebuild, Redeem, Session, SignIn, SignOut,
+    ChangePassword, ChangePerson, Code, Entry, Event, Everything, Failure, Host, NewBay, NewHost, NewPerson, NewSize, Opening, OwnedBay,
+    PATH, Person, Rebuild, Redeem, Search, Session, SignIn, SignOut,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{interval, sleep};
@@ -29,6 +29,7 @@ use crate::hosts::Hosts;
 use crate::hub::join;
 use crate::listen::Client;
 use crate::people::{Caller, People};
+use crate::record::Record;
 
 /// How often something is sent. Proxies end connections on which nothing is said for a minute.
 const PING: Duration = Duration::from_secs(25);
@@ -42,6 +43,7 @@ const TIME_TO_GATHER: Duration = Duration::from_millis(50);
 pub struct App {
     pub people: People,
     pub hosts: Hosts,
+    pub record: Record,
     pub bays: Bays,
     /// Whether requests come from a proxy, which says for whom.
     pub has_proxy: bool,
@@ -70,6 +72,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/hosts", get(hosts).post(add_host))
         .route("/hosts/join", post(join_host))
         .route("/hosts/{name}", delete(remove_host))
+        .route("/record", get(record))
         .route("/all-bays", get(all_bays))
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
         .route("/all-bays/{owner}/{name}/stop", post(stop_any_bay))
@@ -105,21 +108,23 @@ impl FromRequestParts<Arc<App>> for Caller {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self> {
-        app.people.caller(token(&parts.headers)?).await
+        let From(address) = From::from_request_parts(parts, app).await.unwrap_or_else(|never| match never {});
+        app.people.caller(token(&parts.headers)?, address).await
     }
 }
 
 /// A caller who is an administrator.
-struct Admin;
+struct Admin(Caller);
 
 impl FromRequestParts<Arc<App>> for Admin {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self> {
-        if !Caller::from_request_parts(parts, app).await?.is_admin {
+        let caller = Caller::from_request_parts(parts, app).await?;
+        if !caller.is_admin {
             refuse!(FORBIDDEN, "Only an administrator can do that");
         }
-        Ok(Self)
+        Ok(Self(caller))
     }
 }
 
@@ -248,25 +253,25 @@ async fn create_bay(State(app): Shared, caller: Caller, Json(new): Json<NewBay>)
 
 async fn rebuild_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, Json(body): Json<Rebuild>) -> Result<Response> {
     let row = app.bays.find(caller.id, &name).await?;
-    Ok(follow(move |sender| async move { app.bays.rebuild(&row, body.template, to(sender)).await }))
+    Ok(follow(move |sender| async move { app.bays.rebuild(&caller.actor(), &row, body.template, to(sender)).await }))
 }
 
 async fn start_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
     let row = app.bays.find(caller.id, &name).await?;
-    Ok(follow(move |sender| async move { app.bays.start(&row, to(sender)).await }))
+    Ok(follow(move |sender| async move { app.bays.start(&caller.actor(), &row, to(sender)).await }))
 }
 
 async fn stop_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
     let row = app.bays.find(caller.id, &name).await?;
-    Ok(follow(move |_| async move { app.bays.stop(&row).await }))
+    Ok(follow(move |_| async move { app.bays.stop(&caller.actor(), &row).await }))
 }
 
 async fn resize_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, Json(size): Json<NewSize>) -> Result<Json<Bay>> {
-    Ok(Json(app.bays.resize(&app.bays.find(caller.id, &name).await?, size).await?))
+    Ok(Json(app.bays.resize(&caller.actor(), &app.bays.find(caller.id, &name).await?, size).await?))
 }
 
 async fn remove_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Json<()>> {
-    Ok(Json(app.bays.remove(&app.bays.find(caller.id, &name).await?).await?))
+    Ok(Json(app.bays.remove(&caller.actor(), &app.bays.find(caller.id, &name).await?).await?))
 }
 
 async fn connect_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, socket: WebSocketUpgrade) -> Result<Response> {
@@ -274,7 +279,7 @@ async fn connect_bay(State(app): Shared, caller: Caller, Path(name): Path<String
     Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |mut client| {
         let (sender, mut progress) = unbounded_channel();
         let opened = {
-            let opening = app.bays.connect(&row, move |text| drop(sender.send(text)));
+            let opening = app.bays.connect(&caller, &row, move |text| drop(sender.send(text)));
             tokio::pin!(opening);
             loop {
                 tokio::select! {
@@ -306,36 +311,41 @@ async fn people(State(app): Shared, _: Admin) -> Result<Json<Vec<Person>>> {
     Ok(Json(app.people.list().await?))
 }
 
-async fn add_person(State(app): Shared, _: Admin, Json(new): Json<NewPerson>) -> Result<Json<Code>> {
-    Ok(Json(app.people.add(&new.name, new.is_admin).await?))
+async fn add_person(State(app): Shared, Admin(by): Admin, Json(new): Json<NewPerson>) -> Result<Json<Code>> {
+    Ok(Json(app.people.add(&by.actor(), &new.name, new.is_admin).await?))
 }
 
-async fn change_person(State(app): Shared, _: Admin, Path(name): Path<String>, Json(change): Json<ChangePerson>) -> Result<Json<()>> {
-    Ok(Json(app.people.change(&name, change).await?))
+async fn change_person(
+    State(app): Shared,
+    Admin(by): Admin,
+    Path(name): Path<String>,
+    Json(change): Json<ChangePerson>,
+) -> Result<Json<()>> {
+    Ok(Json(app.people.change(&by.actor(), &name, change).await?))
 }
 
-async fn remove_person(State(app): Shared, _: Admin, Path(name): Path<String>) -> Result<Json<()>> {
-    Ok(Json(app.people.remove(&name).await?))
+async fn remove_person(State(app): Shared, Admin(by): Admin, Path(name): Path<String>) -> Result<Json<()>> {
+    Ok(Json(app.people.remove(&by.actor(), &name).await?))
 }
 
-async fn new_code(State(app): Shared, _: Admin, Path(name): Path<String>) -> Result<Json<Code>> {
-    Ok(Json(app.people.new_code(&name).await?))
+async fn new_code(State(app): Shared, Admin(by): Admin, Path(name): Path<String>) -> Result<Json<Code>> {
+    Ok(Json(app.people.new_code(&by.actor(), &name).await?))
 }
 
 async fn hosts(State(app): Shared, _: Admin) -> Result<Json<Vec<Host>>> {
     Ok(Json(app.hosts.list(|id| app.bays.is_connected(id)).await?))
 }
 
-async fn add_host(State(app): Shared, _: Admin, Json(new): Json<NewHost>) -> Result<Json<Code>> {
-    Ok(Json(app.hosts.add(&new.name).await?))
+async fn add_host(State(app): Shared, Admin(by): Admin, Json(new): Json<NewHost>) -> Result<Json<Code>> {
+    Ok(Json(app.hosts.add(&by.actor(), &new.name).await?))
 }
 
-async fn join_host(State(app): Shared, Json(body): Json<Join>) -> Result<Json<Joined>> {
-    Ok(Json(app.hosts.join(&body.code).await?))
+async fn join_host(State(app): Shared, From(address): From, Json(body): Json<Join>) -> Result<Json<Joined>> {
+    Ok(Json(app.hosts.join(&body.code, &address).await?))
 }
 
-async fn remove_host(State(app): Shared, _: Admin, Path(name): Path<String>) -> Result<Json<()>> {
-    let id = app.hosts.remove(&name).await?;
+async fn remove_host(State(app): Shared, Admin(by): Admin, Path(name): Path<String>) -> Result<Json<()>> {
+    let id = app.hosts.remove(&by.actor(), &name).await?;
     app.bays.hosts.end(&id);
     Ok(Json(()))
 }
@@ -344,14 +354,18 @@ async fn all_bays(State(app): Shared, _: Admin) -> Result<Json<Vec<OwnedBay>>> {
     Ok(Json(app.bays.all().await?))
 }
 
-async fn stop_any_bay(State(app): Shared, _: Admin, Path((owner, name)): Path<(String, String)>) -> Result<Response> {
-    let row = app.bays.find(app.people.find(&owner).await?, &name).await?;
-    Ok(follow(move |_| async move { app.bays.stop(&row).await }))
+async fn record(State(app): Shared, _: Admin, Query(search): Query<Search>) -> Result<Json<Vec<Entry>>> {
+    Ok(Json(app.record.find(&search).await?))
 }
 
-async fn remove_any_bay(State(app): Shared, _: Admin, Path((owner, name)): Path<(String, String)>) -> Result<Json<()>> {
+async fn stop_any_bay(State(app): Shared, Admin(by): Admin, Path((owner, name)): Path<(String, String)>) -> Result<Response> {
     let row = app.bays.find(app.people.find(&owner).await?, &name).await?;
-    Ok(Json(app.bays.remove(&row).await?))
+    Ok(follow(move |_| async move { app.bays.stop(&by.actor(), &row).await }))
+}
+
+async fn remove_any_bay(State(app): Shared, Admin(by): Admin, Path((owner, name)): Path<(String, String)>) -> Result<Json<()>> {
+    let row = app.bays.find(app.people.find(&owner).await?, &name).await?;
+    Ok(Json(app.bays.remove(&by.actor(), &row).await?))
 }
 
 async fn host_connection(State(app): Shared, headers: HeaderMap, socket: WebSocketUpgrade) -> Result<Response> {

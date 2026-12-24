@@ -11,6 +11,7 @@ mod hub;
 mod kubernetes;
 mod listen;
 mod people;
+mod record;
 mod secrets;
 mod slowdown;
 mod web;
@@ -33,6 +34,7 @@ use db::Db;
 use hosts::Hosts;
 use listen::{Certificate, Client, Ready};
 use people::People;
+use record::Record;
 use web::App;
 
 /// Gives people bays on shared machines
@@ -71,6 +73,9 @@ struct Options {
     /// Where to listen for the pods of bays
     #[arg(long, env = "HANGAR_LISTEN_BAYS", default_value = "[::]:7071")]
     listen_bays: SocketAddr,
+    /// For how many days the record of what people did is kept
+    #[arg(long, env = "HANGAR_KEEP_RECORD", value_name = "DAYS", default_value = "365")]
+    keep_record: u32,
 }
 
 #[derive(Subcommand)]
@@ -121,7 +126,13 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         Some(InCluster { cluster, .. }) => Some(Ready::listen(options.listen_bays, Some(cluster.certificate())).await?),
         None => None,
     };
-    let app = Arc::new(App { people, hosts, bays: Bays::new(db, cluster), has_proxy: options.proxy });
+    let app = Arc::new(App {
+        people,
+        hosts,
+        record: Record::new(db.clone(), options.keep_record),
+        bays: Bays::new(db, cluster),
+        has_proxy: options.proxy,
+    });
     app.bays.tidy().await.map_err(failed)?;
     let certificate = options.certificate.zip(options.key).map(|(chain, key)| Certificate::Files { chain, key });
     let is_encrypted = certificate.is_some();
@@ -142,6 +153,9 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
                 hours.tick().await;
                 if let Err(error) = app.people.clean().await {
                     log::error!("Couldn't delete old sessions: {}", error.text());
+                }
+                if let Err(error) = app.record.clean().await {
+                    log::error!("Couldn't delete the old part of the record: {}", error.text());
                 }
             }
         }

@@ -7,6 +7,7 @@ use tokio::sync::broadcast;
 
 use crate::db::{Db, Transaction};
 use crate::error::{Result, refuse};
+use crate::record::{Actor, note};
 use crate::secrets;
 use crate::slowdown::Slowdown;
 
@@ -62,6 +63,15 @@ pub struct Caller {
     pub name: String,
     pub is_admin: bool,
     pub session: i64,
+    /// Where they are.
+    #[sqlx(skip)]
+    pub address: String,
+}
+
+impl Caller {
+    pub fn actor(&self) -> Actor {
+        Actor { name: Some(self.name.clone()), address: Some(self.address.clone()) }
+    }
 }
 
 #[derive(FromRow)]
@@ -110,6 +120,7 @@ impl People {
         .fetch_one(&mut *tx)
         .await?;
         let code = new_code(&mut tx, id).await?;
+        note(&mut tx, &Actor::default(), "user.recover", name, "").await?;
         tx.commit().await?;
         Ok(code)
     }
@@ -125,7 +136,11 @@ impl People {
         tx.commit().await?;
         let (id, hash) = found.unzip();
         if !secrets::verify_password(password, hash.clone().flatten()).await? {
-            log::warn!("Someone at {address} failed to sign in as {name:?}");
+            // What was typed as a name that nobody has may be someone's password.
+            let (about, details) = if id.is_some() { (name.as_str(), "") } else { ("", "There is no such account") };
+            let mut tx = self.db.begin().await?;
+            note(&mut tx, &Actor::unknown(address), "user.sign-in-failed", about, details).await?;
+            tx.commit().await?;
             refuse!(UNAUTHORIZED, "The name or the password is wrong");
         }
         keys.iter().for_each(|key| self.slowdown.succeeded(key));
@@ -140,8 +155,8 @@ impl People {
         .await?;
         let Some(row) = row else { refuse!(UNAUTHORIZED, "The name or the password is wrong") };
         let token = new_session(&mut tx, row.id, computer).await?;
+        note(&mut tx, &Actor { name: Some(name), address: Some(address.to_owned()) }, "user.sign-in", &row.name, computer).await?;
         tx.commit().await?;
-        log::info!("{name} signed in from {address}");
         Ok(Session { token, person: row.into() })
     }
 
@@ -171,14 +186,14 @@ impl People {
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(update)).bind(password).bind(id).fetch_one(&mut *tx).await?;
         sqlx::query("delete from sessions where person = $1").bind(id).execute(&mut *tx).await?;
         let token = new_session(&mut tx, id, computer).await?;
+        note(&mut tx, &Actor { name: Some(name), address: Some(address.to_owned()) }, "user.redeem-code", &row.name, computer).await?;
         tx.commit().await?;
         let _ = self.ended.send(id);
-        log::info!("{name} chose a password from {address}");
         Ok(Session { token, person: row.into() })
     }
 
     /// Whom the session with this token belongs to.
-    pub async fn caller(&self, token: &str) -> Result<Caller> {
+    pub async fn caller(&self, token: &str, address: String) -> Result<Caller> {
         let mut tx = self.db.begin().await?;
         let caller: Option<Caller> = sqlx::query_as(
             "select people.id, name, is_admin, sessions.id as session from sessions join people on people.id = person
@@ -193,7 +208,7 @@ impl People {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(caller)
+        Ok(Caller { address, ..caller })
     }
 
     /// Returns when the caller's session has ended.
@@ -222,6 +237,7 @@ impl People {
             .bind(caller.id)
             .execute(&mut *tx)
             .await?;
+        note(&mut tx, &caller.actor(), "user.sign-out", &caller.name, if everywhere { "Everywhere" } else { "" }).await?;
         tx.commit().await?;
         let _ = self.ended.send(caller.id);
         Ok(())
@@ -252,6 +268,7 @@ impl People {
             refuse!(CONFLICT, "The password was changed just now by someone else");
         }
         sqlx::query("delete from sessions where person = $1 and id <> $2").bind(caller.id).bind(caller.session).execute(&mut *tx).await?;
+        note(&mut tx, &caller.actor(), "user.change-password", &caller.name, "").await?;
         tx.commit().await?;
         let _ = self.ended.send(caller.id);
         Ok(())
@@ -276,7 +293,7 @@ impl People {
         find(&mut self.db.begin().await?, name).await
     }
 
-    pub async fn add(&self, name: &str, is_admin: bool) -> Result<Code> {
+    pub async fn add(&self, by: &Actor, name: &str, is_admin: bool) -> Result<Code> {
         check_name(name)?;
         let mut tx = self.db.begin().await?;
         let added: Option<(i64,)> =
@@ -287,20 +304,22 @@ impl People {
                 .await?;
         let Some((id,)) = added else { refuse!(CONFLICT, "There is already someone named {name}") };
         let code = new_code(&mut tx, id).await?;
+        note(&mut tx, by, "user.add", name, if is_admin { "As an administrator" } else { "" }).await?;
         tx.commit().await?;
         Ok(code)
     }
 
     /// Lets someone choose a new password. The one that they have works until they do.
-    pub async fn new_code(&self, name: &str) -> Result<Code> {
+    pub async fn new_code(&self, by: &Actor, name: &str) -> Result<Code> {
         let mut tx = self.db.begin().await?;
         let id = find(&mut tx, name).await?;
         let code = new_code(&mut tx, id).await?;
+        note(&mut tx, by, "user.make-code", name, "").await?;
         tx.commit().await?;
         Ok(code)
     }
 
-    pub async fn change(&self, name: &str, change: ChangePerson) -> Result<()> {
+    pub async fn change(&self, by: &Actor, name: &str, change: ChangePerson) -> Result<()> {
         let mut tx = self.db.begin().await?;
         lock_admins(&mut tx).await?;
         let id = find(&mut tx, name).await?;
@@ -316,12 +335,17 @@ impl People {
             }
         }
         check_admins(&mut tx).await?;
+        let promoted = change.is_admin.map(|is_admin| if is_admin { "user.promote" } else { "user.demote" });
+        let enabled = change.is_enabled.map(|is_enabled| if is_enabled { "user.enable" } else { "user.disable" });
+        for action in promoted.into_iter().chain(enabled) {
+            note(&mut tx, by, action, name, "").await?;
+        }
         tx.commit().await?;
         let _ = self.ended.send(id);
         Ok(())
     }
 
-    pub async fn remove(&self, name: &str) -> Result<()> {
+    pub async fn remove(&self, by: &Actor, name: &str) -> Result<()> {
         let mut tx = self.db.begin().await?;
         lock_admins(&mut tx).await?;
         let id = find(&mut tx, name).await?;
@@ -338,6 +362,7 @@ impl People {
         }
         sqlx::query("delete from people where id = $1").bind(id).execute(&mut *tx).await?;
         check_admins(&mut tx).await?;
+        note(&mut tx, by, "user.remove", name, "").await?;
         tx.commit().await?;
         let _ = self.ended.send(id);
         Ok(())

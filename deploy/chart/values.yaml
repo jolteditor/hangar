@@ -82,6 +82,9 @@ networkPolicy:
   # Private networks that bays may reach all the same, as in 10.1.0.0/16
   allow: []
 
+# For how many days the record of what people did is kept
+keepRecord: 365
+
 # For the server itself.
 resources:
   requests:

@@ -149,6 +149,35 @@ pub struct Code {
     pub expires: u64,
 }
 
+/// Something that was done: `GET /record`, for administrators, which takes a [`Search`] in its address. The newest are first.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Entry {
+    pub id: u64,
+    /// In seconds since 1970.
+    pub time: u64,
+    /// The name of who did it. None if it was the server itself, or someone who isn't known.
+    pub who: Option<String>,
+    /// Where they did it from.
+    pub address: Option<String>,
+    /// What was done, such as `bay.create`. There may be others in later versions.
+    pub action: String,
+    /// What it was done to: a person's or a host's name, or a bay as in `ana/work`.
+    pub about: Option<String>,
+    pub details: Option<String>,
+}
+
+/// Which entries of the record are wanted.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Search {
+    pub who: Option<String>,
+    pub about: Option<String>,
+    pub action: Option<String>,
+    /// Only those older than the one with this ID.
+    pub before: Option<u64>,
+    /// How many. 100 if none is given, and 1000 at most.
+    pub limit: Option<u32>,
+}
+
 /// `POST /hosts`, for administrators. Answers with a [`Code`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NewHost {
