@@ -1,6 +1,6 @@
 [package]
 name = "hangar"
-description = "Isolated environments for coding agents, on this computer or one reached over SSH."
+description = "Isolated environments for coding agents."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

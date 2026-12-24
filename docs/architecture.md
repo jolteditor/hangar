@@ -1,10 +1,10 @@
 # Architecture
 
-Hangar gives coding agents environments that keep out of each other's way, on this computer or one
-reached over SSH. It is a command-line tool, for people and for programs such as editors.
+Hangar gives coding agents environments that keep out of each other's way, on the computer that it runs
+on. It is a command-line tool, for people and for programs such as editors.
 
 **Built**, **decided** and **proposed** mark where each part stands. So far there are bays of both types and
-their environments, on this computer. VM bays have been tried on a Mac and on arm64 Linux, but not yet on x86-64.
+their environments. VM bays have been tried on a Mac and on arm64 Linux, but not yet on x86-64.
 
 ## In short
 
@@ -13,8 +13,8 @@ their environments, on this computer. VM bays have been tried on a Mac and on ar
 - A bay holds many **environments**. Each has its own network, ports, Docker and processes. Files,
   tools and caches are shared.
 - A bay starts as a copy of an OCI image, then lives on its own and updates with `apt` or `dnf`.
-- The `hangar` command is the whole interface. Over SSH it runs itself on the other computer: no daemon,
-  accounts or open ports.
+- The `hangar` command is the whole interface: no daemon, accounts or open ports. On another computer, it is
+  run over SSH like any other.
 
 ## Why not v1's design
 
@@ -43,12 +43,10 @@ hangar freeze api                   # also: thaw, stop, start, remove, terminals
 hangar bay create work --type vm    # or container, which has to be said; --from ubuntu or rocky
 hangar bay list                     # also: start, stop, rebuild, remove
 hangar bay shell work               # a terminal in the bay itself; also: run, terminals, close
-
-hangar --host devbox list           # any command, on another computer
 ```
 
 Someone with one bay never has to name it. A command that needs a bay or an environment starts it, and thaws
-one that is frozen. **Built:** all but `rebuild` and `--host`.
+one that is frozen. **Built:** all but `rebuild`.
 
 ## Bays
 
@@ -197,19 +195,19 @@ Keys aren't copied into the bay.
 
 ## Reaching it
 
-**Built** on this computer. A connection carries one request, and messages both ways: input, output, window
+**Built.** A connection carries one request, and messages both ways: input, output, window
 sizes, signals and the exit code. The command may send only so much input that the program hasn't taken,
 so a program that doesn't read never holds up an interrupt.
 
-**Proposed:** on another computer, the command runs itself:
+**Decided:** Hangar knows only the bays of the computer that it runs on. Those of another are used by running
+it there, so connecting, signing in and installing it there are left to `ssh` and to editors, which need them
+for more than bays:
 
-```text
-hangar ── the bay's agent                     this computer
-hangar ── ssh HOST hangar ── the bay's agent  another one
+```sh
+ssh devbox hangar list --json
+ssh -t devbox hangar shell api
+ssh -L 3000:localhost:3000 devbox hangar forward api 3000
 ```
-
-- The user's own `ssh` brings its configuration, keys and jump hosts. If the other computer has no
-  matching Hangar, the command offers to install it.
 
 **Built:** `hangar forward` carries all its connections over one, as starting an agent for each would be slow.
 Each has a limit on what may be on its way, so one that isn't read doesn't hold up the others.
@@ -244,7 +242,7 @@ bay, the agent and the protocol stay the same; the server is another way to reac
 | `hangar-bay` | Bays on this host: settings, storage, templates, and the two kinds |
 | `hangar-agent` | Runs in a bay and holds its environments. Linux only |
 | `hangar-krun` | The process that runs a VM bay, with libkrun |
-| `hangar` | The command, and reaching other computers over SSH |
+| `hangar` | The command |
 
 Later: `hangar-server`.
 
@@ -269,10 +267,12 @@ Each step ends with something usable:
 1. **A bay and a shell.** Built.
 2. **Environments.** Built.
 3. **VM bays.** Built. Still to be tried on x86-64.
-4. **Other computers.** `--host`, and installing Hangar there.
-5. **Windows.**
+4. **Following changes.** `hangar list --watch`.
+5. **Rebuilding a bay.** A new system with the same data.
+6. **Shared folders.** Some of the computer's folders in a bay.
+7. **Windows.**
 
-Left out for now: the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
+Left out for now: builds to install, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
 image layers for a while, removing old versions of Docker.
 
 ## To try early

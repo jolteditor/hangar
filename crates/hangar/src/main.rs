@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Isolated environments for coding agents, on this computer or one reached over SSH.
+/// Isolated environments for coding agents
 #[derive(Parser)]
 #[command(version, arg_required_else_help = true)]
 struct Cli {
