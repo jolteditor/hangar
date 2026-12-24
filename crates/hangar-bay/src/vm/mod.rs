@@ -24,8 +24,11 @@ use nix::sys::signal::{Signal, kill};
 use crate::agent::Agent;
 use crate::{Carrier, Connection, Progress, Settings};
 
-/// How long a bay may take to start, and to stop by itself.
-const TIME_TO_START: Duration = Duration::from_secs(30);
+/// How long a bay may take to start. One that ends is noticed at once, so this is only for one that hangs, and has to be
+/// enough for a computer that is busy.
+const TIME_TO_START: Duration = Duration::from_secs(120);
+
+/// How long a bay may take to stop by itself.
 const TIME_TO_STOP: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]

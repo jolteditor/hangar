@@ -10,9 +10,11 @@ mod template;
 mod vm;
 mod watch;
 
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Child;
@@ -50,6 +52,8 @@ pub enum Status {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
     pub name: String,
+    /// Tells it from bays of the same name that other people on this computer have.
+    pub id: String,
     #[serde(rename = "type")]
     pub bay_type: Type,
     /// What its system was made from: the name of one of Hangar's own templates, or an image.
@@ -63,6 +67,12 @@ pub struct Settings {
     /// Of a VM.
     #[serde(default)]
     pub size: Size,
+}
+
+impl Settings {
+    fn unique_name(&self) -> String {
+        format!("{}-{}", self.name, self.id)
+    }
 }
 
 /// How much of this computer a VM may use at most.
@@ -137,6 +147,12 @@ impl Bays {
             .or_else(|| set("HOME").map(|folder| folder.join(".local/share/hangar")))
             .context("There is no home folder: HOME is not set")?;
         let home = std::path::absolute(home)?;
+        // What is in bays is for nobody else on this computer to read.
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&home)
+            .with_context(|| format!("Couldn't make the folder {}", home.display()))?;
         Ok(Self { folder: home.join("bays"), environments: home.join("environments"), machines: Machines::new(&home) })
     }
 
@@ -148,6 +164,8 @@ impl Bays {
         }
         let settings = Settings {
             name: name.to_owned(),
+            // A new hasher starts with random numbers.
+            id: format!("{:08x}", RandomState::new().hash_one(()) as u32),
             bay_type,
             template: template.to_owned(),
             architecture: match bay_type {
@@ -178,11 +196,11 @@ impl Bays {
         Ok(bays.into_iter().map(|settings| (settings.clone(), self.status(&settings, containers.as_deref()))).collect())
     }
 
-    /// Told with the names of the container bays that run, if Docker can be asked.
+    /// Told with [`container::running`], if Docker can be asked.
     fn status(&self, settings: &Settings, containers: Option<&[String]>) -> Status {
         let is_running = match (settings.bay_type, containers) {
             (Type::Vm, _) => self.machines.is_running(&settings.name),
-            (Type::Container, Some(running)) => running.contains(&settings.name),
+            (Type::Container, Some(running)) => running.contains(&settings.unique_name()),
             (Type::Container, None) => return Status::Unavailable,
         };
         if is_running { Status::Running } else { Status::Stopped }
@@ -210,7 +228,7 @@ impl Bays {
         let settings = self.settings(name)?;
         match settings.bay_type {
             Type::Vm => self.machines.stop(&settings),
-            Type::Container => container::stop(name),
+            Type::Container => container::stop(&settings),
         }
     }
 
@@ -219,7 +237,7 @@ impl Bays {
         let settings = self.settings(name)?;
         match settings.bay_type {
             Type::Vm => self.machines.remove(name)?,
-            Type::Container => container::remove(name)?,
+            Type::Container => container::remove(&settings)?,
         }
         let _ = fs::remove_file(self.environments.join(format!("{name}.json")));
         fs::remove_file(self.path(name)).context("Couldn't remove the bay's settings")

@@ -53,6 +53,7 @@ for_both_types! {
     environments_have_limits_terminals_and_reachable_ports
     environments_have_dockers_that_store_images_once
     changes_are_told_as_they_happen
+    people_can_use_the_same_names
 }
 
 /// A bay that is removed at the end of the test.
@@ -65,8 +66,10 @@ struct TestBay {
 
 impl TestBay {
     fn create(bay_type: &'static str, template: &str) -> Self {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let name = format!("test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        Self::create_named(bay_type, template, new_name())
+    }
+
+    fn create_named(bay_type: &'static str, template: &str, name: String) -> Self {
         let made = Self { bay_type, name, home: home(), program: env!("CARGO_BIN_EXE_hangar").into() };
         let mut arguments = vec!["create", &made.name, "--type", bay_type, "--from", template];
         if bay_type == "vm" {
@@ -181,11 +184,16 @@ fn home() -> TempDir {
     home
 }
 
+fn new_name() -> String {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    format!("test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed))
+}
+
 fn has_files(bay_type: &str, home: &TempDir, name: &str) -> bool {
     if bay_type == "vm" {
         return home.path().join("machines").join(name).exists();
     }
-    let filter = format!("label=dev.hangar.bay={name}");
+    let filter = format!("name=hangar-bay-{name}-");
     let volumes = Command::new("docker").args(["volume", "ls", "--quiet", "--filter", &filter]).output().unwrap();
     !volumes.stdout.is_empty()
 }
@@ -762,4 +770,22 @@ fn changes_are_told_as_they_happen(bay_type: &'static str) {
     made.succeed(&["remove", &made.name, "--yes"]);
     bays.expect(&[]);
     environments.expect(&[]);
+}
+
+/// Each person has a home of their own, but all share the computer's Docker.
+fn people_can_use_the_same_names(bay_type: &'static str) {
+    let name = new_name();
+    let create = || TestBay::create_named(bay_type, "ubuntu", name.clone());
+    let (one, other) = thread::scope(|scope| {
+        let other = scope.spawn(create);
+        (create(), other.join().unwrap())
+    });
+    one.read("echo one > ~/owner");
+    other.read("echo other > ~/owner");
+    assert_eq!(one.read("cat ~/owner"), "one");
+
+    other.succeed(&["stop", &name]);
+    assert_eq!((one.status(), other.status()), ("running".to_owned(), "stopped".to_owned()));
+    other.succeed(&["remove", &name, "--yes"]);
+    assert_eq!(one.read("cat ~/owner"), "one");
 }

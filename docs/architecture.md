@@ -67,6 +67,24 @@ when making it. There is no default, and Hangar never takes the other type by it
 
 **Built:** the person's user in the bay has their name and user ID, and `sudo` without a password.
 
+### Several people on one computer
+
+**Built.** Each account has bays of its own, in a folder that only it can read, and names are its own too. In Docker,
+which all share, a bay's container and volumes have an ID in their names besides.
+
+What they still share:
+
+- **Ports:** `hangar forward` listens on the computer's `localhost`, so a port is one person's at a time, and anyone on
+  the computer can connect to it.
+- **Memory and processors:** a VM takes up to half of the memory unless `--memory` says otherwise, and a container has
+  no limit. Several busy bays can use up what there is.
+- **Watching files:** Linux lets all container bays together have 128 watchers unless
+  `fs.inotify.max_user_instances` is raised, which is enough for about 16. VMs have their own.
+- **Docker:** whoever may use it is as good as `root`, and can get into everyone's container bays. People who are to be
+  kept apart need VM bays, and no access to Docker.
+
+People who sign in to the same account share its bays, and can stop and remove each other's.
+
 ### What is stored where
 
 **Built.** A bay has three parts, so that each can be replaced without the others:

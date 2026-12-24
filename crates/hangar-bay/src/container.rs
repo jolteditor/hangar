@@ -1,7 +1,7 @@
 //! Bays that are privileged Docker containers.
 //!
 //! The container itself holds only the agent, which starts the system in the volume
-//! `hangar-bay-NAME-system`. The volume `hangar-bay-NAME-data` has what is kept when that is replaced. So the
+//! `hangar-bay-NAME-ID-system`. The volume `hangar-bay-NAME-ID-data` has what is kept when that is replaced. So the
 //! container can be made again at any start, which is how a bay gets a newer agent.
 
 use std::io::{BufRead as _, BufReader, Read};
@@ -16,14 +16,15 @@ use hangar_proto::{Boot, Message};
 use crate::agent::Agent;
 use crate::{Carrier, Connection, Progress, Settings, docker, short_hash, template};
 
-/// On a bay's container and volumes, with its name.
+/// On a bay's container and volumes, with [`Settings::unique_name`].
 const LABEL: &str = "dev.hangar.bay";
 
 /// On a bay's container, with the ID of the agent in it.
 const AGENT_LABEL: &str = "dev.hangar.agent";
 
-/// How long a bay may take to start.
-const TIME_TO_START: Duration = Duration::from_secs(30);
+/// How long a bay may take to start. One that ends is noticed at once, so this is only for one that hangs, and has to be
+/// enough for a computer that is busy.
+const TIME_TO_START: Duration = Duration::from_secs(120);
 
 /// How long Docker isn't asked again once it didn't answer.
 const TIME_TO_ASK_AGAIN: Duration = Duration::from_secs(5);
@@ -35,24 +36,18 @@ cd /.hangar/system
 rmdir .hangar/system .hangar/data .hangar
 ";
 
-fn container(name: &str) -> String {
-    format!("hangar-bay-{name}")
+/// The bay's name wouldn't do, as all people on a computer share its Docker.
+fn container(settings: &Settings) -> String {
+    format!("hangar-bay-{}", settings.unique_name())
 }
 
-fn volumes(name: &str) -> [String; 2] {
-    ["system", "data"].map(|part| format!("hangar-bay-{name}-{part}"))
+fn volumes(settings: &Settings) -> [String; 2] {
+    ["system", "data"].map(|part| format!("{}-{part}", container(settings)))
 }
 
 pub fn create(settings: &Settings, progress: Progress) -> Result<()> {
     let image = image(&settings.template, progress)?;
-    let volumes = volumes(&settings.name);
-    for volume in &volumes {
-        if docker::succeeds(["volume", "inspect", volume])? {
-            bail!(
-                "Docker already has a volume {volume}, which may be of an earlier bay. To delete it with its files: docker volume rm {volume}"
-            );
-        }
-    }
+    let volumes = volumes(settings);
     progress("Copying the system");
     let result = copy(settings, &image, &volumes);
     if result.is_err() {
@@ -83,7 +78,7 @@ fn image(template: &str, progress: Progress) -> Result<String> {
 }
 
 fn copy(settings: &Settings, image: &str, [system, data]: &[String; 2]) -> Result<()> {
-    let label = format!("{LABEL}={}", settings.name);
+    let label = format!("{LABEL}={}", settings.unique_name());
     for volume in [system, data] {
         docker::run(["volume", "create", "--label", &label, volume])?;
     }
@@ -97,32 +92,32 @@ fn copy(settings: &Settings, image: &str, [system, data]: &[String; 2]) -> Resul
     Ok(())
 }
 
-/// The names of the bays that run.
+/// The bays that run, those of other people included, by [`Settings::unique_name`].
 pub fn running() -> Result<Vec<String>> {
     let format = format!("{{{{.Label {LABEL:?}}}}}");
     let names = docker::run(["ps", "--filter", &format!("label={LABEL}"), "--format", &format])?;
     Ok(names.lines().map(str::to_owned).collect())
 }
 
-pub fn stop(name: &str) -> Result<()> {
-    if state(name)?.is_some_and(|state| state.is_running) {
-        docker::run(["stop", &container(name)])?;
+pub fn stop(settings: &Settings) -> Result<()> {
+    if state(settings)?.is_some_and(|state| state.is_running) {
+        docker::run(["stop", &container(settings)])?;
     }
     Ok(())
 }
 
-pub fn remove(name: &str) -> Result<()> {
-    if let Some(state) = state(name)? {
-        remove_container(name, &state)?;
+pub fn remove(settings: &Settings) -> Result<()> {
+    if let Some(state) = state(settings)? {
+        remove_container(settings, &state)?;
     }
-    let [system, data] = volumes(name);
+    let [system, data] = volumes(settings);
     docker::run(["volume", "rm", "--force", &system, &data])?;
     Ok(())
 }
 
 /// The container and its image, which no other has.
-fn remove_container(name: &str, state: &State) -> Result<()> {
-    docker::run(["rm", "--force", &container(name)])?;
+fn remove_container(settings: &Settings, state: &State) -> Result<()> {
+    docker::run(["rm", "--force", &container(settings)])?;
     // The person may have deleted it already.
     let _ = docker::run(["image", "rm", &state.image]);
     Ok(())
@@ -136,9 +131,9 @@ struct State {
 }
 
 /// None if the bay has no container, as before its first start.
-fn state(name: &str) -> Result<Option<State>> {
+fn state(settings: &Settings) -> Result<Option<State>> {
     let format = format!("{{{{.State.Running}}}} {{{{index .Config.Labels {AGENT_LABEL:?}}}}} {{{{.Image}}}}");
-    let filter = format!("name=^/{}$", container(name));
+    let filter = format!("name=^/{}$", container(settings));
     let id = docker::run(["ps", "--all", "--quiet", "--filter", &filter])?;
     if id.is_empty() {
         return Ok(None);
@@ -175,7 +170,7 @@ pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
     }
     let agent = Agent::find(&settings.architecture)?;
     progress(&format!("Starting the bay {}", settings.name));
-    start(settings, &agent, state(&settings.name)?)?;
+    start(settings, &agent, state(settings)?)?;
     match wait_for_connection(settings, &agent)? {
         Some(connection) => Ok(connection),
         None => bail!(no_start(settings)?),
@@ -185,11 +180,11 @@ pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
 /// None if the bay doesn't run.
 pub fn connect_running(settings: &Settings) -> Result<Option<Connection>> {
     let agent = Agent::find(&settings.architecture)?;
-    if let Some(connection) = try_connect(&settings.name, &agent)? {
+    if let Some(connection) = try_connect(settings, &agent)? {
         return Ok(Some(connection));
     }
-    match state(&settings.name)? {
-        Some(state) if state.is_running && state.agent != agent.id => give_agent(&settings.name, &agent)?,
+    match state(settings)? {
+        Some(state) if state.is_running && state.agent != agent.id => give_agent(settings, &agent)?,
         Some(state) if state.is_running => {}
         _ => return Ok(None),
     }
@@ -200,10 +195,10 @@ pub fn connect_running(settings: &Settings) -> Result<Option<Connection>> {
 fn wait_for_connection(settings: &Settings, agent: &Agent) -> Result<Option<Connection>> {
     let start = Instant::now();
     loop {
-        if let Some(connection) = try_connect(&settings.name, agent)? {
+        if let Some(connection) = try_connect(settings, agent)? {
             return Ok(Some(connection));
         }
-        if !state(&settings.name)?.is_some_and(|state| state.is_running) {
+        if !state(settings)?.is_some_and(|state| state.is_running) {
             return Ok(None);
         }
         if start.elapsed() > TIME_TO_START {
@@ -214,7 +209,7 @@ fn wait_for_connection(settings: &Settings, agent: &Agent) -> Result<Option<Conn
 }
 
 fn no_start(settings: &Settings) -> Result<String> {
-    let log = docker::command(["logs", "--tail", "20", &container(&settings.name)]).output()?;
+    let log = docker::command(["logs", "--tail", "20", &container(settings)]).output()?;
     Ok(format!("The bay {} didn't start. {}", settings.name, String::from_utf8_lossy(&log.stderr).trim()))
 }
 
@@ -229,8 +224,8 @@ pub fn architecture() -> Result<String> {
 }
 
 /// None if the bay doesn't run, or doesn't have this agent.
-fn try_connect(name: &str, agent: &Agent) -> Result<Option<Connection>> {
-    let mut process = docker::command(["exec", "--interactive", &container(name), &agent.path(), "serve"])
+fn try_connect(settings: &Settings, agent: &Agent) -> Result<Option<Connection>> {
+    let mut process = docker::command(["exec", "--interactive", &container(settings), &agent.path(), "serve"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -251,17 +246,17 @@ fn start(settings: &Settings, agent: &Agent, state: Option<State>) -> Result<()>
         Some(state) if state.agent == agent.id => {}
         state => {
             if let Some(state) = state {
-                remove_container(&settings.name, &state)?;
+                remove_container(settings, &state)?;
             }
             make(settings, agent)?;
         }
     }
-    docker::run(["start", &container(&settings.name)])?;
+    docker::run(["start", &container(settings)])?;
     Ok(())
 }
 
 fn make(settings: &Settings, agent: &Agent) -> Result<()> {
-    let [system, data] = volumes(&settings.name);
+    let [system, data] = volumes(settings);
     for volume in [&system, &data] {
         if !docker::succeeds(["volume", "inspect", volume])? {
             bail!("The bay's files are gone: Docker has no volume {volume}");
@@ -273,9 +268,9 @@ fn make(settings: &Settings, agent: &Agent) -> Result<()> {
     let created = docker::run([
         "create",
         "--name",
-        &container(&settings.name),
+        &container(settings),
         "--label",
-        &format!("{LABEL}={}", settings.name),
+        &format!("{LABEL}={}", settings.unique_name()),
         "--label",
         &format!("{AGENT_LABEL}={}", agent.id),
         "--hostname",
@@ -314,10 +309,10 @@ fn archive(program: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Puts the agent into a bay that another build of Hangar started.
-fn give_agent(name: &str, agent: &Agent) -> Result<()> {
+fn give_agent(settings: &Settings, agent: &Agent) -> Result<()> {
     let path = agent.path();
     let script = format!("cat > {path}.$$ && chmod 755 {path}.$$ && mv {path}.$$ {path}");
-    docker::run_with_input(["exec", "--interactive", &container(name), "/bin/sh", "-c", &script], &agent.program)
+    docker::run_with_input(["exec", "--interactive", &container(settings), "/bin/sh", "-c", &script], &agent.program)
         .context("Couldn't update the bay's agent")?;
     Ok(())
 }

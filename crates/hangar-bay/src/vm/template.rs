@@ -21,7 +21,7 @@ pub const LAYERS: &str = "layers";
 const REVISION: u32 = 1;
 
 /// How long the machine may take to be ready.
-const TIME_TO_START: Duration = Duration::from_secs(30);
+const TIME_TO_START: Duration = Duration::from_secs(120);
 
 impl Machines {
     /// The folder of the template's disks, which are made if there are none.
