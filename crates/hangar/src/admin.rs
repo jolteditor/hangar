@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use hangar_types::BayStatus;
 use hangar_types::api::{
-    ChangeLimits, ChangePerson, Code, Entry, Host, LimitsOf, NewHost, NewPerson, NewTeam, OwnedBay, Person, Search, Team, Whom,
+    ChangeLimits, ChangePerson, Code, Entry, Host, LimitsOf, NewHost, NewPerson, NewTeam, OwnedBay, Person, Search, SetTemplate, Team, Whom,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -35,6 +35,9 @@ pub enum Command {
     /// Manage what bays may use
     #[command(subcommand)]
     Limit(Limit),
+    /// Give images names that people can make bays from
+    #[command(subcommand)]
+    Template(TemplateCommand),
     /// List what people did, the newest last
     Record {
         /// Only what this person did
@@ -128,6 +131,20 @@ pub enum Limit {
     },
 }
 
+#[derive(Subcommand)]
+pub enum TemplateCommand {
+    /// Give an image a name, or give the name another image. Bays made from it before get that when they are rebuilt
+    ///
+    /// The server uses its logins for registries only for these images. A name of Hangar's own, such as `ubuntu`, is replaced by this.
+    Set {
+        name: String,
+        /// The image, as for Docker, or a template of Hangar's own
+        image: String,
+    },
+    /// Take the name away. Bays that were made from it stay
+    Remove { name: String },
+}
+
 /// A limit, or that there is none.
 #[derive(Clone, Copy)]
 pub struct Amount(Option<u64>);
@@ -209,6 +226,10 @@ pub fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
         Command::Bay(command) => bays(command, &remote)?,
         Command::Team(command) => teams(command, &remote)?,
         Command::Limit(command) => limits(command, &remote)?,
+        Command::Template(TemplateCommand::Set { name, image }) => {
+            remote.ask("PUT", &format!("/templates/{name}"), &SetTemplate { image })?
+        }
+        Command::Template(TemplateCommand::Remove { name }) => remote.ask("DELETE", &format!("/templates/{name}"), &())?,
         Command::Record { by, about, action, limit, before, format } => {
             record(&Search { who: by, about, action, before, limit: Some(limit) }, &format, &remote)?;
         }

@@ -14,11 +14,11 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use hangar_link::host::{BAY, CONNECTIONS, FromHost, HOST, Join, Joined};
-use hangar_types::Bay;
 use hangar_types::api::{
     ChangeLimits, ChangePassword, ChangePerson, Code, Entry, Event, Everything, Failure, Host, LimitsOf, NewBay, NewHost, NewPerson,
-    NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search, Session, SignIn, SignOut, Team,
+    NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search, Session, SetTemplate, SignIn, SignOut, Team,
 };
+use hangar_types::{Bay, Template};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{interval, sleep};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -32,6 +32,7 @@ use crate::listen::Client;
 use crate::people::{Caller, People};
 use crate::record::Record;
 use crate::teams::Teams;
+use crate::templates::Templates;
 
 /// How often something is sent. Proxies end connections on which nothing is said for a minute.
 const PING: Duration = Duration::from_secs(25);
@@ -48,6 +49,7 @@ pub struct App {
     pub record: Record,
     pub teams: Teams,
     pub limits: Limits,
+    pub templates: Templates,
     pub bays: Bays,
     /// Whether requests come from a proxy, which says for whom.
     pub has_proxy: bool,
@@ -79,6 +81,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/teams", get(teams).post(add_team))
         .route("/teams/{name}", delete(remove_team))
         .route("/limits", get(limits).patch(change_limits))
+        .route("/templates", get(templates))
+        .route("/templates/{name}", put(set_template).delete(remove_template))
         .route("/record", get(record))
         .route("/all-bays", get(all_bays))
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
@@ -254,13 +258,15 @@ fn to(sender: UnboundedSender<Event>) -> impl FnMut(String) + Send {
 }
 
 async fn create_bay(State(app): Shared, caller: Caller, Json(new): Json<NewBay>) -> Result<Response> {
-    let creation = app.bays.begin(&caller, new).await?;
+    let source = app.templates.find(&new.template).await?;
+    let creation = app.bays.begin(&caller, new, source).await?;
     Ok(follow(move |sender| async move { app.bays.create(creation, to(sender)).await }))
 }
 
 async fn rebuild_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, Json(body): Json<Rebuild>) -> Result<Response> {
     let row = app.bays.find(caller.id, &name).await?;
-    Ok(follow(move |sender| async move { app.bays.rebuild(&caller.actor(), &row, body.template, to(sender)).await }))
+    let source = app.templates.find(body.template.as_ref().unwrap_or(&row.template)).await?;
+    Ok(follow(move |sender| async move { app.bays.rebuild(&caller.actor(), &row, source, to(sender)).await }))
 }
 
 async fn start_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
@@ -357,6 +363,18 @@ async fn limits(State(app): Shared, _: Admin) -> Result<Json<Vec<LimitsOf>>> {
 
 async fn change_limits(State(app): Shared, Admin(by): Admin, Json(change): Json<ChangeLimits>) -> Result<Json<()>> {
     Ok(Json(app.limits.change(&by.actor(), change).await?))
+}
+
+async fn templates(State(app): Shared, _: Caller) -> Result<Json<Vec<Template>>> {
+    Ok(Json(app.templates.list().await?))
+}
+
+async fn set_template(State(app): Shared, Admin(by): Admin, Path(name): Path<String>, Json(new): Json<SetTemplate>) -> Result<Json<()>> {
+    Ok(Json(app.templates.set(&by.actor(), &name, &new.image).await?))
+}
+
+async fn remove_template(State(app): Shared, Admin(by): Admin, Path(name): Path<String>) -> Result<Json<()>> {
+    Ok(Json(app.templates.remove(&by.actor(), &name).await?))
 }
 
 async fn hosts(State(app): Shared, _: Admin) -> Result<Json<Vec<Host>>> {

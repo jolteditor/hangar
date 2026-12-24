@@ -123,7 +123,8 @@ fn unpack(layer: &mut dyn Read, target: &Path) -> Result<()> {
             remove(&place.with_file_name(gone))?;
             continue;
         }
-        if !entry.header().entry_type().is_dir() && fs::symlink_metadata(&place).is_ok_and(|file| file.is_dir()) {
+        // Whatever is there makes way, except a folder for a folder, which keeps what is in it.
+        if !entry.header().entry_type().is_dir() || fs::symlink_metadata(&place).is_ok_and(|file| !file.is_dir()) {
             remove(&place)?;
         }
         entry.unpack_in(target).with_context(|| format!("Couldn't unpack {}", path.display()))?;

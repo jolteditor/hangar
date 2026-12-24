@@ -35,6 +35,7 @@ use sha2::{Digest, Sha256};
 pub use agent::program;
 pub use hangar_types::{BayStatus as Status, BayType as Type};
 pub use process::introduce_to;
+pub use registry::Login;
 use vm::Machines;
 pub use vm::download_programs;
 pub use vm::machine;
@@ -224,7 +225,7 @@ trait Runner: Send + Sync {
         bail!("A container of Docker's can't be reached from elsewhere")
     }
 
-    fn prepare_template(&self, _: &str, _: Progress) -> Result<()> {
+    fn prepare_template(&self, _: &str, _: Option<Login>, _: Progress) -> Result<()> {
         bail!("Docker has its own images")
     }
 
@@ -310,8 +311,10 @@ impl Bays {
     }
 
     /// Gets ready a template for bays that Hangar runs itself.
-    pub fn prepare_template(&self, bay_type: Type, template: &str, progress: Progress) -> Result<()> {
-        self.runner(bay_type).prepare_template(template, progress)
+    ///
+    /// The login is for the image's registry. Bays need none then.
+    pub fn prepare_template(&self, bay_type: Type, template: &str, login: Option<Login>, progress: Progress) -> Result<()> {
+        self.runner(bay_type).prepare_template(template, login, progress)
     }
 
     /// Writes such a template, for [`New::files`] of bays elsewhere. It is made ready first if it isn't.

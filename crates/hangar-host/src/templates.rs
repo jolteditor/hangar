@@ -75,12 +75,13 @@ impl Host {
         let host = self.clone();
         tokio::spawn(async move {
             let result = match task {
-                HostTask::Prepare { template } => {
+                HostTask::Prepare { template, login } => {
                     let answer = answer.clone();
                     let prepared = spawn_blocking(move || {
                         check_template(&template)?;
                         let _turn = host.turn.lock().unwrap();
-                        host.bays.prepare_template(host.bay_type, &template, &mut |text| answer.progress(text))
+                        let login = login.as_ref().map(|login| (&*login.name, &*login.password));
+                        host.bays.prepare_template(host.bay_type, &template, login, &mut |text| answer.progress(text))
                     });
                     prepared.await.unwrap_or_else(|error| Err(error.into()))
                 }

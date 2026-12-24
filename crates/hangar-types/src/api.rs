@@ -189,6 +189,14 @@ pub enum Whom {
     Person(String),
 }
 
+/// `PUT /templates/{name}`, for administrators, gives an image this name, or another image to the name. `DELETE /templates/{name}` takes
+/// nothing. `GET /templates` answers everyone with each [`Template`](crate::Template) that they can use.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SetTemplate {
+    /// The name of an image, or of one of Hangar's own templates.
+    pub image: String,
+}
+
 /// `GET /limits`, for administrators: those of everyone, of all teams, and of people who have their own.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LimitsOf {

@@ -19,6 +19,7 @@ use hangar_proto::{Boot, Start};
 use nix::unistd::{Pid, getuid};
 
 use crate::agent::Agent;
+use crate::registry::Login;
 use crate::templates::Templates;
 use crate::{Connection, Files, Progress, Runner, Settings, process};
 
@@ -126,8 +127,8 @@ impl Runner for Machines {
         process::open(&self.folder(settings)).with_context(|| format!("Couldn't connect to the bay {}", settings.name))
     }
 
-    fn prepare_template(&self, name: &str, progress: Progress) -> Result<()> {
-        self.template(name, progress).map(drop)
+    fn prepare_template(&self, name: &str, login: Option<Login>, progress: Progress) -> Result<()> {
+        self.prepare(name, login, progress)
     }
 
     fn send_template(&self, name: &str, to: &mut dyn Write) -> Result<()> {

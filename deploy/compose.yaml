@@ -25,8 +25,12 @@ services:
       # The certificate, followed by those that vouch for it. A new one is used within an hour.
       HANGAR_CERTIFICATE: /certificate/certificate.pem
       HANGAR_KEY: /certificate/key.pem
+      # Logins for the registries of your own templates, as `docker login` writes them. Mount the file below for it.
+      # HANGAR_REGISTRIES: /registries.json
+      # HANGAR_ONLY_NAMED_TEMPLATES: "true"
     volumes:
       - ./certificate:/certificate:ro
+      # - ./registries.json:/registries.json:ro
     ports:
       - ${HANGAR_PORT:-443}:7070
     read_only: true

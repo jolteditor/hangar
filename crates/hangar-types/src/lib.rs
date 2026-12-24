@@ -13,7 +13,7 @@ pub struct Bay {
     pub name: String,
     #[serde(rename = "type")]
     pub bay_type: BayType,
-    /// What its system was made from: the name of one of Hangar's own templates, or an image.
+    /// What its system was made from: the name of a [`Template`], or an image.
     pub template: String,
     /// Its processor's, as Rust names it: `aarch64` or `x86_64`.
     pub architecture: String,
@@ -25,6 +25,17 @@ pub struct Bay {
     /// Folders of the computer that it shares from its next start on.
     pub shared: Vec<Shared>,
 }
+
+/// Something with a name that bays can be made from.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Template {
+    pub name: String,
+    /// The image that an administrator of the server gave this name. None for Hangar's own.
+    pub image: Option<String>,
+}
+
+/// The names of the templates that come with Hangar.
+pub const TEMPLATES: [&str; 2] = ["ubuntu", "rocky"];
 
 /// What a bay is made of.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]

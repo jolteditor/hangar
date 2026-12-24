@@ -57,6 +57,10 @@ bays:
 # A pod prepares the systems that bays start from, once for all.
 templates:
   disk: 20Gi
+  # A secret of the type kubernetes.io/dockerconfigjson with logins for the registries of images that administrators gave a name
+  registries: ""
+  # Whether people can use only these, and no other image
+  onlyNamed: false
 
 # How the pods of bays get /dev/kvm.
 kvm:

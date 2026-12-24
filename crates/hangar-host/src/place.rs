@@ -1,12 +1,13 @@
 //! Where the hosts of bays run on a machine.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, bail};
+use hangar_link::host::Login;
 use hangar_types::Size;
 use hangar_types::api::Event;
 use nix::sys::signal::{Signal, kill};
@@ -34,13 +35,15 @@ impl Place {
         Ok(Self::Confined(Confinement::new(folders, allow)?))
     }
 
-    pub fn prepare(&self, folders: &Folders, template: &str, progress: &mut dyn FnMut(&str)) -> Result<()> {
+    pub fn prepare(&self, folders: &Folders, template: &str, login: Option<&Login>, progress: &mut dyn FnMut(&str)) -> Result<()> {
         let mut command = match self {
             Self::Confined(confinement) => confinement.prepare(folders)?,
             Self::Unconfined(_) => Command::new(hangar_bay::program()?),
         };
         command.args(["prepare", "--common"]).arg(&folders.data).args(["--", template]);
-        let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        // Everyone on the machine can see the arguments. If it doesn't read this, it says why it ended.
+        let _ = child.stdin.take().context("There is no input")?.write_all(&serde_json::to_vec(&login)?);
         let mut last = None;
         for line in BufReader::new(child.stdout.take().context("There is no output")?).lines() {
             match serde_json::from_str(&line?)? {

@@ -16,6 +16,7 @@ mod record;
 mod secrets;
 mod slowdown;
 mod teams;
+mod templates;
 mod web;
 
 use std::net::SocketAddr;
@@ -39,6 +40,7 @@ use listen::{Certificate, Client, Ready};
 use people::People;
 use record::Record;
 use teams::Teams;
+use templates::Templates;
 use web::App;
 
 /// Gives people bays on shared machines
@@ -80,6 +82,12 @@ struct Options {
     /// For how many days the record of what people did is kept
     #[arg(long, env = "HANGAR_KEEP_RECORD", value_name = "DAYS", default_value = "365")]
     keep_record: u32,
+    /// A file with logins for the registries of templates, as `docker login` writes it. It may change at any time
+    #[arg(long, env = "HANGAR_REGISTRIES", value_name = "FILE")]
+    registries: Option<PathBuf>,
+    /// Let people make bays only from what `hangar admin template set` gave a name, and not from any image
+    #[arg(long, env = "HANGAR_ONLY_NAMED_TEMPLATES")]
+    only_named_templates: bool,
 }
 
 #[derive(Subcommand)]
@@ -136,6 +144,7 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         record: Record::new(db.clone(), options.keep_record),
         teams: Teams::new(db.clone()),
         limits: Limits::new(db.clone()),
+        templates: Templates::open(db.clone(), options.registries, options.only_named_templates).map_err(failed)?,
         bays: Bays::new(db, cluster),
         has_proxy: options.proxy,
     });

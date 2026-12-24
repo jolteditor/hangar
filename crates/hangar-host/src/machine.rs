@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use hangar_bay::{Bays, Type};
 use hangar_link::Server;
-use hangar_link::host::{FromHost, HOST, HostTask, Join, Joined, Machine};
+use hangar_link::host::{FromHost, HOST, HostTask, Join, Joined, Login, Machine};
 use hangar_types::Size;
 use hangar_types::api::Event;
 use serde::{Deserialize, Serialize};
@@ -218,9 +218,8 @@ impl Host {
         let host = self.clone();
         spawn_blocking(move || {
             let result = match task {
-                HostTask::Prepare { template } => {
-                    check_template(&template).and_then(|()| host.place.prepare(&host.folders, &template, &mut |text| answer.progress(text)))
-                }
+                HostTask::Prepare { template, login } => check_template(&template)
+                    .and_then(|()| host.place.prepare(&host.folders, &template, login.as_ref(), &mut |text| answer.progress(text))),
                 HostTask::Add { id, token, size } => host.add(&id, token, size),
                 HostTask::Resize { id, size } => host.resize(&id, size),
                 HostTask::Remove { id } => host.remove(&id),
@@ -284,10 +283,13 @@ pub fn check_template(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Gets a template ready, and tells how it goes as an [`Event`] on each line.
+/// Gets a template ready, and tells how it goes as an [`Event`] on each line. The input is the registry's login, or null.
 pub fn prepare(common: &Path, template: &str) -> Result<()> {
     let tell = |event| println!("{}", serde_json::to_string(&event).unwrap_or_default());
-    let result = Bays::open_in(common, common)?.prepare_template(Type::Vm, template, &mut |text| tell(Event::Progress(text.to_owned())));
+    let login: Option<Login> = serde_json::from_reader(std::io::stdin()).context("Couldn't read the registry's login")?;
+    let login = login.as_ref().map(|login| (&*login.name, &*login.password));
+    let mut progress = |text: &str| tell(Event::Progress(text.to_owned()));
+    let result = Bays::open_in(common, common)?.prepare_template(Type::Vm, template, login, &mut progress);
     tell(match result {
         Ok(()) => Event::Done,
         Err(error) => Event::Failed(format!("{error:#}")),

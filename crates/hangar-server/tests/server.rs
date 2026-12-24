@@ -77,23 +77,29 @@ fn database() -> String {
 struct Server {
     folder: TempDir,
     database: String,
+    options: Vec<String>,
     port: u16,
     child: Child,
 }
 
 impl Server {
     fn start() -> Self {
-        let folder = tempfile::Builder::new().prefix("server-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let database = database();
-        let (child, port) = Self::run(&folder, &database, 0);
-        Self { folder, database, port, child }
+        Self::start_with(&[])
     }
 
-    fn run(folder: &TempDir, database: &str, port: u16) -> (Child, u16) {
+    fn start_with(options: &[&str]) -> Self {
+        let folder = tempfile::Builder::new().prefix("server-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let database = database();
+        let options: Vec<_> = options.iter().map(|option| option.to_string()).collect();
+        let (child, port) = Self::run(&folder, &database, 0, &options);
+        Self { folder, database, options, port, child }
+    }
+
+    fn run(folder: &TempDir, database: &str, port: u16, options: &[String]) -> (Child, u16) {
         let log = folder.path().join("server.log");
         let output = File::create(&log).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_hangar-server"));
-        command.args(["--listen", &format!("127.0.0.1:{port}"), "--database", database]);
+        command.args(["--listen", &format!("127.0.0.1:{port}"), "--database", database]).args(options);
         let child = command.stdout(output.try_clone().unwrap()).stderr(output).spawn().unwrap();
         let mut found = 0;
         wait_until("the server listens", || {
@@ -114,7 +120,7 @@ impl Server {
 
     fn start_again(&mut self) {
         self.end();
-        (self.child, self.port) = Self::run(&self.folder, &self.database, self.port);
+        (self.child, self.port) = Self::run(&self.folder, &self.database, self.port, &self.options);
     }
 
     fn address(&self) -> String {
@@ -293,6 +299,68 @@ impl Drop for Host {
     }
 }
 
+/// A registry that wants a login, with images that bays can be made from. It ends with this process.
+struct Registry {
+    /// Holds the login, as Docker has it.
+    folder: TempDir,
+    name: String,
+    images: Vec<String>,
+}
+
+impl Registry {
+    /// `secret-of-the-registry`, as `htpasswd` has it.
+    const LOGIN: &str = "puller:$2y$05$VxLdqCBw96Px48cxGcuFPe07AaDtZdjNgvZtx7I6x4SbcRI9u4ute";
+
+    fn start() -> Self {
+        let container = format!("hangar-test-registry-{}", std::process::id());
+        let script = r#"echo "$LOGIN" > /login; registry serve /etc/distribution/config.yml > /dev/null 2>&1 & cat"#;
+        let mut command = Command::new("docker");
+        command.args(["run", "--rm", "--interactive", "--name", &container, "--publish", "127.0.0.1::5000", "--entrypoint", "sh"]);
+        for variable in ["REGISTRY_AUTH=htpasswd", "REGISTRY_AUTH_HTPASSWD_REALM=test", "REGISTRY_AUTH_HTPASSWD_PATH=/login"] {
+            command.args(["--env", variable]);
+        }
+        command.args(["--env", &format!("LOGIN={}", Self::LOGIN), "registry:3", "-c", script]);
+        std::mem::forget(command.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
+        let mut name = String::new();
+        wait_until("the registry runs", || {
+            let port = Command::new("docker").args(["port", &container, "5000"]).output().unwrap();
+            name = text(&port.stdout).trim().replace("127.0.0.1", "localhost");
+            port.status.success() && std::net::TcpStream::connect(&name).is_ok()
+        });
+        let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        // `puller` and the password.
+        let login = format!(r#"{{"auths":{{"{name}":{{"auth":"cHVsbGVyOnNlY3JldC1vZi10aGUtcmVnaXN0cnk="}}}}}}"#);
+        fs::write(folder.path().join("config.json"), login).unwrap();
+        Self { folder, name, images: vec![] }
+    }
+
+    fn logins(&self) -> String {
+        self.folder.path().join("config.json").to_str().unwrap().to_owned()
+    }
+
+    /// Adds an image like Hangar's own, in which this text is in `/made`. Returns its name.
+    fn add(&mut self, made: &str) -> String {
+        let image = format!("{}/team/bay:{made}", self.name);
+        let mut build = Command::new("docker").args(["build", "--quiet", "--tag", &image, "-"]).stdin(Stdio::piped()).spawn().unwrap();
+        let dockerfile = concat!(include_str!("../../../templates/ubuntu.Dockerfile"), "\nRUN echo ");
+        build.stdin.take().unwrap().write_all(format!("{dockerfile}{made} > /made\n").as_bytes()).unwrap();
+        assert!(build.wait().unwrap().success());
+        self.images.push(image.clone());
+        // Another folder with settings doesn't know where Docker is.
+        let docker = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().unwrap();
+        let mut push = Command::new("docker");
+        push.env("DOCKER_HOST", text(&docker.stdout).trim()).arg("--config").arg(self.folder.path()).args(["push", "--quiet", &image]);
+        assert!(push.status().unwrap().success());
+        image
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["image", "rm"]).args(&self.images).output();
+    }
+}
+
 mod people {
     use super::*;
 
@@ -320,6 +388,22 @@ mod people {
         assert_eq!(server.first_code(), None);
         // The session is still good.
         person.succeed(&["list"]);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn people_can_be_kept_to_templates_with_names() {
+        let server = Server::start_with(&["--only-named-templates"]);
+        let admin = server.admin();
+        assert!(admin.names(&["template", "list", "--json"]).is_empty());
+        let refused = || admin.fail(&["bay", "create", "work", "--type", "vm", "--from", "ubuntu"]);
+        assert!(refused().contains("This server has no template ubuntu"));
+        admin.succeed(&["admin", "template", "set", "ubuntu", "ubuntu"]);
+        assert_eq!(admin.names(&["template", "list", "--json"]), ["ubuntu"]);
+        // That is Hangar's own, and there is no host yet.
+        assert!(refused().contains("No host is connected"));
+        assert!(admin.fail(&["admin", "template", "set", "Node", "ubuntu"]).contains("small letters"));
+        assert!(admin.fail(&["admin", "template", "remove", "node"]).contains("no template named node"));
     }
 
     #[test]
@@ -740,6 +824,44 @@ mod bays {
         create(&ben, "work");
         assert!(admin.fail(&["admin", "limit", "set", "--team", "core", "--bays", "1"]).contains("no team named core"));
         assert_eq!(record(&admin, &["--action", "team.limit"]), ["admin team.limit core"]);
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn administrators_give_images_names() {
+        let mut registry = Registry::start();
+        let first = registry.add("first");
+        let server = Server::start_with(&["--registries", &registry.logins()]);
+        let admin = server.admin();
+        let host = Host::join(&server, &admin, "box");
+        let ana = server.person(&admin, "ana");
+        admin.succeed(&["admin", "template", "set", "node", &first]);
+        assert!(ana.fail(&["admin", "template", "set", "node", "alpine"]).contains("administrator"));
+        assert_eq!(ana.names(&["template", "list", "--json"]), ["node", "rocky", "ubuntu"]);
+
+        // Only for what the administrator chose, the server's login counts.
+        assert!(ana.fail(&["bay", "create", "work", "--type", "vm", "--from", &first]).contains("The registry needs a login"));
+        ana.succeed(&["bay", "create", "work", "--type", "vm", "--memory", "2G", "--from", "node"]);
+        assert!(ana.fail(&["bay", "create", "other", "--type", "vm", "--from", &first]).contains("The registry needs a login"));
+        let made = || ana.succeed(&["bay", "run", "work", "--", "cat", "/made"]);
+        let template = || ana.json(&["bay", "list", "--json"])[0]["template"].clone();
+        assert_eq!((made().as_str(), template()), ("first\n", "node".into()));
+        assert_eq!(host.bays(), 1);
+
+        // Another image under the name is for the next rebuild.
+        let second = registry.add("second");
+        admin.succeed(&["admin", "template", "set", "node", &second]);
+        assert_eq!(made(), "first\n");
+        ana.succeed(&["bay", "rebuild", "work", "--yes"]);
+        assert_eq!((made().as_str(), template()), ("second\n", "node".into()));
+
+        admin.succeed(&["admin", "template", "remove", "node"]);
+        assert_eq!((made().as_str(), template()), ("second\n", second.into()));
+        assert!(ana.fail(&["bay", "rebuild", "work", "--yes"]).contains("The registry needs a login"));
+        ana.succeed(&["bay", "rebuild", "work", "--yes", "--from", "ubuntu"]);
+        assert_eq!(template(), "ubuntu");
+        let said = record(&admin, &["--about", "node"]);
+        assert_eq!(said, ["admin template.set node", "admin template.set node", "admin template.remove node"]);
     }
 
     #[test]

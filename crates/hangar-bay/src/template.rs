@@ -1,11 +1,13 @@
 //! What a bay's system is made from: an OCI image that can start systemd.
 
-/// Hangar's own, by name, as `Dockerfile`s.
-const BUILT_IN: [(&str, &str); 2] =
-    [("ubuntu", include_str!("../../../templates/ubuntu.Dockerfile")), ("rocky", include_str!("../../../templates/rocky.Dockerfile"))];
+use hangar_types::TEMPLATES;
+
+/// Hangar's own, as `Dockerfile`s, in the order of their names.
+const BUILT_IN: [&str; TEMPLATES.len()] =
+    [include_str!("../../../templates/ubuntu.Dockerfile"), include_str!("../../../templates/rocky.Dockerfile")];
 
 pub fn built_in(name: &str) -> Option<&'static str> {
-    BUILT_IN.iter().find(|(other, _)| *other == name).map(|(_, dockerfile)| *dockerfile)
+    TEMPLATES.iter().position(|other| *other == name).map(|place| BUILT_IN[place])
 }
 
 /// The image that a `Dockerfile` of Hangar's begins with, and the scripts that it runs in it. They use nothing else.

@@ -7,6 +7,7 @@ mod location;
 mod servers;
 mod session;
 mod stats;
+mod templates;
 
 use std::process::ExitCode;
 
@@ -29,6 +30,9 @@ enum Command {
     /// Manage bays, the Linux systems that hold environments
     #[command(subcommand)]
     Bay(bays::Command),
+    /// See what bays can be made from
+    #[command(subcommand)]
+    Template(templates::Command),
     #[command(flatten)]
     Environments(environments::Command),
     /// Show what bays and environments use
@@ -65,6 +69,7 @@ fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
     match command {
         Command::Bay(command) => return bays::run(command, &servers::location(server)?),
         Command::Environments(command) => return environments::run(command, &servers::location(server)?),
+        Command::Template(command) => templates::run(command, &servers::location(server)?)?,
         Command::Stats(options) => return stats::run(options, &servers::location(server)?),
         Command::Login(options) => servers::login(options)?,
         Command::Logout { name, everywhere } => servers::logout(name.or_else(|| server.map(str::to_owned)), everywhere)?,

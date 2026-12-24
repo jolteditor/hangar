@@ -76,12 +76,24 @@ pub struct Report {
     pub unused_since: Option<u64>,
 }
 
+/// The name and the password of someone who may download from a registry.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Login {
+    pub name: String,
+    pub password: String,
+}
+
 /// For the host of a machine.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostTask {
     /// Gets a template ready. A bay's host can't do that itself.
-    Prepare { template: String },
+    Prepare {
+        template: String,
+        /// For the image's registry, if it wants one. A bay's host never gets it.
+        #[serde(default)]
+        login: Option<Login>,
+    },
     /// Starts the host of a new bay, which then dials the server with the token.
     Add { id: String, token: String, size: Size },
     /// Has the host of a bay be allowed what a VM of this size needs. What it is allowed already stays until it starts again.

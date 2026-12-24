@@ -13,7 +13,7 @@ use hangar_bay::{Bays, Connection, Follow, Found, New, Size, Status};
 use hangar_link::{Refused, Server, carry, read};
 use hangar_proto::{EnvironmentInfo, Message, Reply, Request, Usage};
 use hangar_types::api::{Everything, NewBay, NewSize, Opening, Rebuild};
-use hangar_types::{Bay, Environment};
+use hangar_types::{Bay, Environment, TEMPLATES, Template};
 use tokio::runtime::Runtime;
 
 use crate::bays::progress;
@@ -77,6 +77,18 @@ impl Location {
         match self {
             Self::Here(bays) => bays.rebuild(name, template.as_deref(), None, &mut progress),
             Self::Server(remote) => remote.follow(&format!("/bays/{name}/rebuild"), &Rebuild { template }),
+        }
+    }
+
+    /// Those with names, by name.
+    pub fn templates(&self) -> Result<Vec<Template>> {
+        match self {
+            Self::Here(_) => {
+                let mut names = TEMPLATES;
+                names.sort_unstable();
+                Ok(names.map(|name| Template { name: name.into(), image: None }).into())
+            }
+            Self::Server(remote) => remote.ask("GET", "/templates", &()),
         }
     }
 

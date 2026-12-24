@@ -53,6 +53,12 @@ spec:
               value: /settings/kubernetes.json
             - name: HANGAR_KEEP_RECORD
               value: {{ .Values.keepRecord | quote }}
+            - name: HANGAR_ONLY_NAMED_TEMPLATES
+              value: {{ .Values.templates.onlyNamed | quote }}
+            {{- if .Values.templates.registries }}
+            - name: HANGAR_REGISTRIES
+              value: /registries/.dockerconfigjson
+            {{- end }}
             {{- if .Values.ingress.enabled }}
             - name: HANGAR_PROXY
               value: "true"
@@ -90,6 +96,11 @@ spec:
             - name: settings
               mountPath: /settings
               readOnly: true
+            {{- if .Values.templates.registries }}
+            - name: registries
+              mountPath: /registries
+              readOnly: true
+            {{- end }}
             {{- if .Values.certificate.secret }}
             - name: certificate
               mountPath: /certificate
@@ -99,6 +110,11 @@ spec:
         - name: settings
           configMap:
             name: {{ .Release.Name }}
+        {{- with .Values.templates.registries }}
+        - name: registries
+          secret:
+            secretName: {{ . }}
+        {{- end }}
         {{- with .Values.certificate.secret }}
         - name: certificate
           secret:

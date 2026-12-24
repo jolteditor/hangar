@@ -282,7 +282,29 @@ hangar admin limit list                                              # with what
   agent that goes on by itself keeps its bay running, and so does a terminal that someone left open. An idle bay with a database and a
   web server took 0.24%. Its files stay, and it starts again when it is next used, but terminals and other programs in it have ended.
   The team's time counts before everyone's, and the person's own before that.
-- **Which types** of bays there are is a setting of the cluster. Which templates is still **proposed**.
+- **Which types** of bays there are is a setting of the cluster.
+
+## Templates
+
+**Built.** Bays are made from Hangar's own templates, or from any image that can start systemd. Administrators can give images names:
+
+```sh
+hangar admin template set node registry.example.com/team/node-bay:3    # a new name, or another image for it
+hangar template list                                                   # what everyone can use
+hangar bay create work --type vm --from node
+```
+
+- **Another image** under a name is for new bays, and for older ones when their owner rebuilds them.
+- **Prepared once** for each host, or in a cluster once for all, when the first bay needs it.
+- **Private registries:** `HANGAR_REGISTRIES` is a file with logins, as `docker login` writes it, or `templates.registries` in the chart. The
+  server reads it anew each time, so a login that lasts only for hours, such as Amazon's, can be replaced there. Helpers that Docker asks
+  for logins aren't supported.
+- **Who can use the logins:** they are only for images that an administrator named. Someone who types the name of a private image gets
+  nothing, as they may not be allowed what the server is. The host that prepares the template gets the login, and bays' own hosts don't.
+- **A registry in a private network** has to be allowed on hosts with `HANGAR_ALLOW`, or `networkPolicy.allow` in the chart. Bays can reach it
+  then too.
+- **Only these:** with `HANGAR_ONLY_NAMED_TEMPLATES`, or `templates.onlyNamed`, people can use nothing else. Hangar's own have to be named
+  then too, as in `hangar admin template set ubuntu ubuntu`.
 
 ## The record
 
@@ -296,7 +318,6 @@ who connected to which bay, once an hour for each session. `hangar admin record`
 ## What larger set-ups need besides
 
 - **Backups** of bays, to storage like S3 for plain machines, and as volume snapshots in Kubernetes.
-- **Templates** of the company's own. They are prepared once for each server rather than for each person.
 - **Measurements** for its own monitoring, from what `hangar stats` uses.
 
 ## Options that were looked at

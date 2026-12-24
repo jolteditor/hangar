@@ -22,6 +22,7 @@ use crate::limits;
 use crate::people::Caller;
 use crate::record::{Actor, note};
 use crate::secrets;
+use crate::templates::Source;
 
 /// What a bay gets if nobody says, unless its host has less. It takes only as much memory as it uses.
 const USUAL_SIZE: Size = Size { memory: 4 << 30, processors: 4, disk: Some(100 << 30) };
@@ -116,6 +117,8 @@ pub struct Row {
     processors: i16,
     disk: Option<i64>,
     is_container: bool,
+    /// What its owner made it from.
+    pub template: String,
     /// Whether it is in the cluster, and if so, has no pod.
     is_cluster: bool,
     is_parked: bool,
@@ -143,7 +146,7 @@ impl Row {
 }
 
 const SELECT: &str = "select bays.id, host, hosts.name as host_name, owner, people.name as owner_name, bays.name, report,
-        memory, processors, disk, is_container, is_cluster, is_parked
+        memory, processors, disk, is_container, bays.template, is_cluster, is_parked
     from bays join people on people.id = owner join hosts on hosts.id = host where state = 'made'";
 
 /// A bay that is being made. Its name is taken.
@@ -154,6 +157,7 @@ pub struct Creation {
     size: Size,
     by: Caller,
     new: NewBay,
+    source: Source,
 }
 
 impl Bays {
@@ -299,6 +303,7 @@ impl Bays {
         let mut bay = row.report.as_ref()?.bay.clone()?;
         // The bay's host is confined as someone may have broken into it, so it can't say that it is another one.
         bay.name = row.name.clone();
+        bay.template = row.template.clone();
         if row.is_parked {
             bay.status = BayStatus::Stopped;
         } else if self.connected.get(&row.id).is_none() {
@@ -489,7 +494,7 @@ impl Bays {
     }
 
     /// Checks that the bay can be made, and takes its name.
-    pub async fn begin(&self, caller: &Caller, new: NewBay) -> Result<Creation> {
+    pub async fn begin(&self, caller: &Caller, new: NewBay, source: Source) -> Result<Creation> {
         check_name(&new.name)?;
         let types = self.cluster.as_ref().map_or(&[BayType::Vm][..], |cluster| &cluster.cluster.settings.types);
         if !types.contains(&new.bay_type) {
@@ -513,8 +518,8 @@ impl Bays {
         let size = size(self.usual(host, new.size), self.most(host).context("The host was connected")?)?;
         limits::check(&mut tx, caller.id, &id, None, size).await?;
         let added = sqlx::query(
-            "insert into bays (id, owner, host, name, state, token, memory, processors, disk, is_container)
-             values ($1, $2, $3, $4, 'creating', $5, $6, $7, $8, $9)
+            "insert into bays (id, owner, host, name, state, token, memory, processors, disk, is_container, template)
+             values ($1, $2, $3, $4, 'creating', $5, $6, $7, $8, $9, $10)
              on conflict do nothing",
         )
         .bind(&id)
@@ -526,13 +531,14 @@ impl Bays {
         .bind(i16::from(size.processors))
         .bind(size.disk.map(|disk| disk as i64))
         .bind(new.bay_type == BayType::Container)
+        .bind(&source.name)
         .execute(&mut *tx)
         .await?;
         if added.rows_affected() == 0 {
             refuse!(CONFLICT, "There is already a bay named {}", new.name);
         }
         tx.commit().await?;
-        Ok(Creation { id, token, host, size, by: caller.clone(), new })
+        Ok(Creation { id, token, host, size, by: caller.clone(), new, source })
     }
 
     /// The connected host with the most memory that isn't promised to bays.
@@ -564,10 +570,9 @@ impl Bays {
         let mut tx = self.db.begin().await?;
         sqlx::query("update bays set state = $1 where id = $2").bind(state).bind(&creation.id).execute(&mut *tx).await?;
         if result.is_ok() {
-            let Creation { by, new, .. } = &creation;
+            let Creation { by, new, source, .. } = &creation;
             let kind = if new.bay_type == BayType::Vm { "A VM" } else { "A container" };
-            note(&mut tx, &by.actor(), "bay.create", &format!("{}/{}", by.name, new.name), &format!("{kind} from {}", new.template))
-                .await?;
+            note(&mut tx, &by.actor(), "bay.create", &format!("{}/{}", by.name, new.name), &format!("{kind} from {}", source.name)).await?;
         }
         tx.commit().await?;
         if result.is_err() {
@@ -578,29 +583,29 @@ impl Bays {
     }
 
     async fn make(&self, creation: &Creation, progress: &mut (impl FnMut(String) + Send)) -> Result<()> {
-        let Creation { id, token, host, size, by, new } = creation;
+        let Creation { id, token, host, size, by, new, source } = creation;
         let user = &by.name;
         let mut files = None;
         let bay = if let Some(cluster) = self.cluster_of(*host) {
             let wanted = Wanted { id, name: &new.name, owner: user, bay_type: new.bay_type, size: *size };
             cluster.add(&wanted, token).await?;
             // The pod starts in the meantime.
-            let templates = self.prepare_template(new.bay_type, &new.template, progress).await?;
+            let templates = self.prepare_template(new.bay_type, source, progress).await?;
             let bay = self.wait_for_pod(cluster, &wanted, progress).await?;
             if let Some(templates) = templates {
-                files = Some(self.send_template(&templates, new.bay_type, &new.template, id)?);
+                files = Some(self.send_template(&templates, new.bay_type, &source.image, id)?);
             }
             bay
         } else {
             let Some(host) = self.hosts.get(host) else { refuse!(SERVICE_UNAVAILABLE, "The host for the bay isn't connected any more") };
-            host.ask(&HostTask::Prepare { template: new.template.clone() })?.done(&mut *progress).await?;
+            host.ask(&prepare(source))?.done(&mut *progress).await?;
             host.ask(&HostTask::Add { id: id.clone(), token: token.clone(), size: *size })?.done(|_| ()).await?;
             let Ok(bay) = timeout(TIME_TO_DIAL, self.connected.wait(id)).await else {
                 refuse!(BAD_GATEWAY, "The bay's process on the host didn't connect. The host's log may say why");
             };
             bay
         };
-        let create = BayTask::Create { name: new.name.clone(), template: new.template.clone(), size: *size, user: user.clone(), files };
+        let create = BayTask::Create { name: new.name.clone(), template: source.image.clone(), size: *size, user: user.clone(), files };
         bay.ask(&create)?.done(progress).await
     }
 
@@ -608,15 +613,18 @@ impl Bays {
     async fn prepare_template(
         &self,
         bay_type: BayType,
-        template: &str,
+        source: &Source,
         progress: &mut (impl FnMut(String) + Send),
     ) -> Result<Option<Peer>> {
         // It may have been started with the server just now.
         let Ok(host) = timeout(TIME_TO_CONNECT, self.templates.wait(&bay_type)).await else {
+            if source.login.is_some() {
+                refuse!(SERVICE_UNAVAILABLE, "The pod that prepares templates isn't connected, and no other gets the login for this one");
+            }
             log::warn!("The pod that prepares templates isn't connected, so a bay prepares its own");
             return Ok(None);
         };
-        host.ask(&HostTask::Prepare { template: template.to_owned() })?.done(progress).await?;
+        host.ask(&prepare(source))?.done(progress).await?;
         Ok(Some(host))
     }
 
@@ -703,19 +711,21 @@ impl Bays {
         self.park(cluster, &row).await
     }
 
-    pub async fn rebuild(&self, by: &Actor, row: &Row, template: Option<String>, mut progress: impl FnMut(String) + Send) -> Result<()> {
+    pub async fn rebuild(&self, by: &Actor, row: &Row, source: Source, mut progress: impl FnMut(String) + Send) -> Result<()> {
         let bay = self.reach(row, &mut progress).await?;
         let mut files = None;
-        if let Some(template) = template.clone().or_else(|| Some(self.bay(row)?.template)) {
-            if self.cluster_of(row.host).is_none() {
-                self.machine(row)?.ask(&HostTask::Prepare { template })?.done(&mut progress).await?;
-            } else if let Some(host) = self.prepare_template(row.bay_type(), &template, &mut progress).await? {
-                files = Some(self.send_template(&host, row.bay_type(), &template, &row.id)?);
-            }
+        if self.cluster_of(row.host).is_none() {
+            self.machine(row)?.ask(&prepare(&source))?.done(&mut progress).await?;
+        } else if let Some(host) = self.prepare_template(row.bay_type(), &source, &mut progress).await? {
+            files = Some(self.send_template(&host, row.bay_type(), &source.image, &row.id)?);
         }
-        let details = template.as_ref().map(|template| format!("From {template}")).unwrap_or_default();
-        bay.ask(&BayTask::Rebuild { template, files })?.done(progress).await?;
-        self.note(by, "bay.rebuild", row, &details).await
+        bay.ask(&BayTask::Rebuild { template: Some(source.image), files })?.done(progress).await?;
+        let mut tx = self.db.begin().await?;
+        sqlx::query("update bays set template = $1 where id = $2").bind(&source.name).bind(&row.id).execute(&mut *tx).await?;
+        note(&mut tx, by, "bay.rebuild", &row.full_name(), &format!("From {}", source.name)).await?;
+        tx.commit().await?;
+        self.changed(row.owner);
+        Ok(())
     }
 
     /// The bay as it is after that.
@@ -819,6 +829,10 @@ impl Bays {
         let (_, sender) = awaited.remove(connection).unwrap();
         Ok(sender)
     }
+}
+
+fn prepare(source: &Source) -> HostTask {
+    HostTask::Prepare { template: source.image.clone(), login: source.login.clone() }
 }
 
 /// What a bay gets where it can have at most that.

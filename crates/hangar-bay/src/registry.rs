@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use rustls::crypto::aws_lc_rs;
 use ruzstd::decoding::StreamingDecoder;
 use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
@@ -40,12 +42,19 @@ pub fn client() -> Agent {
         .new_agent()
 }
 
+/// The name and the password of someone who may download from a registry.
+pub type Login<'a> = (&'a str, &'a str);
+
 /// An image in its registry.
 pub struct Image {
     client: Agent,
     /// Where the registry has it.
     address: String,
     repository: String,
+    /// Whether the registry is on this computer, and so needs no encryption.
+    is_local: bool,
+    /// The login, as HTTP has it.
+    login: Option<String>,
     /// What the registry wants with each request, once it has said so.
     authorization: Option<String>,
     config: Blob,
@@ -84,7 +93,7 @@ struct Platform {
 
 impl Image {
     /// Looks up an image, named as for Docker, for an architecture as Rust names it.
-    pub fn find(name: &str, architecture: &str) -> Result<Self> {
+    pub fn find(name: &str, architecture: &str, login: Option<Login>) -> Result<Self> {
         let (registry, repository, version) = parse(name)?;
         let host = if registry == "docker.io" { "registry-1.docker.io" } else { registry.as_str() };
         let is_local = matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"));
@@ -93,6 +102,8 @@ impl Image {
             client: client(),
             address: format!("{scheme}://{host}/v2/{repository}"),
             repository,
+            is_local,
+            login: login.map(|(name, password)| format!("Basic {}", BASE64_STANDARD.encode(format!("{name}:{password}")))),
             authorization: None,
             config: Blob { digest: String::new() },
             layers: vec![],
@@ -177,14 +188,15 @@ impl Image {
 
     fn get(&mut self, path: &str) -> Result<Response<Body>> {
         let mut response = self.ask(path)?;
-        if response.status() == 401 && self.authorization.is_none() {
+        // Also when a token has expired, as they do after some minutes.
+        if response.status() == 401 {
             let challenge = response.headers().get("www-authenticate").and_then(|value| value.to_str().ok()).unwrap_or_default();
             self.authorization = Some(self.sign_in(challenge)?);
             response = self.ask(path)?;
         }
         match response.status().as_u16() {
             200 => Ok(response),
-            401 | 403 | 404 => bail!("The registry has no such public image"),
+            401 | 403 | 404 => bail!(self.missing()),
             429 => bail!("The registry allows no more downloads for now"),
             status => bail!("The registry answered with the status {status}"),
         }
@@ -199,7 +211,15 @@ impl Image {
         request.call().with_context(|| format!("Couldn't reach {address}"))
     }
 
-    /// Gets a token for anyone, from where the registry says.
+    fn missing(&self) -> &'static str {
+        if self.login.is_some() {
+            "The registry has no such image, or none that this login may download"
+        } else {
+            "The registry has no such public image"
+        }
+    }
+
+    /// Gets a token from where the registry says, for anyone if there is no login.
     fn sign_in(&self, challenge: &str) -> Result<String> {
         #[derive(Deserialize)]
         struct Answer {
@@ -207,17 +227,26 @@ impl Image {
             /// Some registries call it this, or send both.
             access_token: Option<String>,
         }
-        let parameters = challenge.strip_prefix("Bearer ").ok_or_else(|| anyhow!("The registry needs a sign-in"))?;
+        let Some(parameters) = challenge.strip_prefix("Bearer ") else {
+            return self.login.clone().ok_or_else(|| anyhow!("The registry needs a login"));
+        };
         let parameter = |name: &str| {
             parameters.split(',').find_map(|part| part.trim().strip_prefix(name)?.strip_prefix("=\"")?.strip_suffix('"').map(str::to_owned))
         };
-        let mut request = self.client.get(parameter("realm").context("The registry doesn't say how to sign in")?);
+        let realm = parameter("realm").context("The registry doesn't say how to sign in")?;
+        let mut request = self.client.get(&realm);
+        if let Some(login) = &self.login {
+            if !self.is_local && !realm.starts_with("https://") {
+                bail!("The registry wants the login without encryption");
+            }
+            request = request.header("Authorization", login);
+        }
         if let Some(service) = parameter("service") {
             request = request.query("service", service);
         }
         let answer = request.query("scope", format!("repository:{}:pull", self.repository)).call()?;
         if answer.status() != 200 {
-            bail!("The registry has no such public image");
+            bail!(self.missing());
         }
         let answer: Answer = serde_json::from_reader(answer.into_body().into_reader()).context("The registry's token can't be read")?;
         Ok(format!("Bearer {}", answer.token.or(answer.access_token).context("The registry sent no token")?))
