@@ -285,6 +285,15 @@ editor, which can run a helper of its own in the environment.
 
 The protocol between the command and the agent stays internal, so it can change freely.
 
+**Proposed:** `hangar-client`, a small crate for such programs that are in Rust. It has the types of what `--json` writes, which the
+command itself uses too, and makes the arguments of commands. It runs nothing and opens nothing, so it also works in a plugin that is
+WebAssembly, as Jolt's are and will stay: the plugin says what to run, and the editor runs it. It is to be written along with the first
+such plugin.
+
+A crate that does the work itself would not do. WebAssembly can't run a VM, over `ssh` the command is needed anyway, and a program with
+a Hangar of its own inside could be of another version than the one that has the bays. If starting a command each time is ever too slow
+(it takes 4 ms), one that stays and answers many requests is the next thing to try.
+
 ## A shared server
 
 Later: a server that people sign in to, for companies, teams and home labs. It gives them bays on its machines or in
