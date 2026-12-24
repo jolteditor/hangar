@@ -342,7 +342,7 @@ Each step ends with something usable:
 6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
 7. **Resource use.** Built. `hangar stats`: what each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Built. `hangar bay share`: some of the computer's folders in a bay.
-9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first two are built.
+9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first four are built.
 10. **Windows.**
 
 Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
