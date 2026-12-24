@@ -6,6 +6,7 @@
 mod agent;
 mod container;
 mod docker;
+mod shared;
 mod template;
 mod vm;
 mod watch;
@@ -16,12 +17,12 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::{EnvironmentInfo, EnvironmentStatus, Message, Reply, Request, User};
+use hangar_proto::{EnvironmentInfo, EnvironmentStatus, Message, Reply, Request, Shared, User};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -69,6 +70,9 @@ pub struct Settings {
     /// Of a VM.
     #[serde(default)]
     pub size: Size,
+    /// Folders of this computer that it has too, by their paths in it.
+    #[serde(default)]
+    pub shared: Vec<Shared>,
 }
 
 impl Settings {
@@ -158,6 +162,8 @@ impl Connection {
 
 #[derive(Clone)]
 pub struct Bays {
+    /// Holds all that Hangar keeps.
+    home: PathBuf,
     /// Holds a file for each bay.
     folder: PathBuf,
     /// Holds a file for each bay with the environments that it last had.
@@ -180,11 +186,19 @@ impl Bays {
             .mode(0o700)
             .create(&home)
             .with_context(|| format!("Couldn't make the folder {}", home.display()))?;
-        Ok(Self { folder: home.join("bays"), environments: home.join("environments"), machines: Machines::new(&home) })
+        Ok(Self { folder: home.join("bays"), environments: home.join("environments"), machines: Machines::new(&home), home })
     }
 
-    /// Makes a bay from a template, and starts it.
-    pub fn create(&self, name: &str, bay_type: Type, template: &str, size: Size, progress: Progress) -> Result<()> {
+    /// Makes a bay from a template, and starts it. It shares the folders, each read-only or not.
+    pub fn create(
+        &self,
+        name: &str,
+        bay_type: Type,
+        template: &str,
+        size: Size,
+        folders: &[(PathBuf, bool)],
+        progress: Progress,
+    ) -> Result<()> {
         check_name(name)?;
         fs::create_dir_all(&self.folder).with_context(|| format!("Couldn't make the folder {}", self.folder.display()))?;
         let _turn = self.turn(name)?;
@@ -192,6 +206,10 @@ impl Bays {
             bail!("There is already a bay named {name}");
         }
         size.check()?;
+        let mut shared = vec![];
+        for (folder, read_only) in folders {
+            shared::add(&mut shared, shared::find(folder, *read_only, &self.home)?);
+        }
         let settings = Settings {
             name: name.to_owned(),
             id: new_id(),
@@ -205,6 +223,7 @@ impl Bays {
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             user: person()?,
             size,
+            shared,
         };
         match bay_type {
             Type::Vm => self.machines.create(&settings, progress)?,
@@ -276,6 +295,30 @@ impl Bays {
         settings.size = Size { memory: size.memory.or(settings.size.memory), processors: size.processors.or(settings.size.processors) };
         self.keep(&settings)?;
         Ok(self.status(&settings, None))
+    }
+
+    /// Has the bay share a folder of this computer from its next start on. Tells whether it runs, and so doesn't do so yet.
+    pub fn share(&self, name: &str, folder: &Path, read_only: bool) -> Result<Status> {
+        let new = shared::find(folder, read_only, &self.home)?;
+        self.change_shared(name, |shared| {
+            shared::add(shared, new);
+            Ok(())
+        })
+    }
+
+    /// Has the bay no longer share a folder, from its next start on. Tells whether it runs, and so still does.
+    pub fn unshare(&self, name: &str, folder: &Path) -> Result<Status> {
+        self.change_shared(name, |shared| shared::remove(shared, folder))
+    }
+
+    fn change_shared(&self, name: &str, change: impl FnOnce(&mut Vec<Shared>) -> Result<()>) -> Result<Status> {
+        self.settings(name)?;
+        let _turn = self.turn(name)?;
+        let mut settings = self.settings(name)?;
+        change(&mut settings.shared)?;
+        self.keep(&settings)?;
+        let containers = if settings.bay_type == Type::Container { container::running().ok() } else { None };
+        Ok(self.status(&settings, containers.as_deref()))
     }
 
     fn keep(&self, settings: &Settings) -> Result<()> {

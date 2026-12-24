@@ -130,16 +130,17 @@ fn value(text: &str, name: &str) -> u64 {
 
 /// What can't be read counts as nothing: files come and go as this looks at them.
 fn measure(disk: &Mutex<Disk>) {
+    let mounts = mounts();
     let mut own = images::of_one_environment().unwrap_or_default();
     for environment in environment::list().unwrap_or_default() {
         let mut places = own.remove(&environment.name).unwrap_or_default();
         places.push(environment::kept(&environment.name));
-        let size = size(places);
+        let size = size(places, &mounts);
         disk.lock().unwrap().environments.insert(environment.name, size);
     }
     // systemd makes this file in a container, which has no disks of its own.
     let bay = if Path::new("/run/systemd/container").exists() {
-        size(["/", "/home", environment::DATA].map(PathBuf::from).to_vec())
+        size(["/", "/home", environment::DATA].map(PathBuf::from).to_vec(), &mounts)
     } else {
         ["/", environment::DATA].iter().filter_map(|disk| statvfs(*disk).ok()).fold(0, |sum, disk| {
             // Their types depend on the processor.
@@ -151,17 +152,28 @@ fn measure(disk: &Mutex<Disk>) {
     disk.lock().unwrap().bay = Some(bay);
 }
 
+/// Where something is mounted in the bay. A folder that is shared with it can be on the same disk as the bay's own.
+fn mounts() -> HashSet<PathBuf> {
+    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let paths = text.lines().filter_map(|line| line.split(' ').nth(4));
+    // How the kernel writes characters that would end the word or line. The backslash comes last, as it starts the others.
+    let plain = |path: &str| path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
+    paths.map(|path| plain(path).into()).collect()
+}
+
 /// The space that these take with all that is in them, but not what else is mounted there.
-fn size(places: Vec<PathBuf>) -> u64 {
+fn size(places: Vec<PathBuf>, mounts: &HashSet<PathBuf>) -> u64 {
     let mut size = 0;
     // Folders, and files with several names.
     let mut seen = HashSet::new();
     for place in places {
-        let Ok(device) = fs::symlink_metadata(&place).map(|place| place.dev()) else { continue };
-        let mut left = vec![place];
+        let mut left = vec![place.clone()];
         while let Some(path) = left.pop() {
+            if path != place && mounts.contains(&path) {
+                continue;
+            }
             let Ok(file) = fs::symlink_metadata(&path) else { continue };
-            if file.dev() != device || (file.is_dir() || file.nlink() > 1) && !seen.insert((device, file.ino())) {
+            if (file.is_dir() || file.nlink() > 1) && !seen.insert((file.dev(), file.ino())) {
                 continue;
             }
             size += file.blocks() * 512;

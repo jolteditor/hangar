@@ -3,13 +3,13 @@
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::ops::ControlFlow;
 use std::os::fd::AsFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use hangar_bay::{Bays, Connection, Follow, Found, Settings, Size, Status, Type};
-use hangar_proto::{Reply, Request, Run, TerminalInfo};
+use hangar_proto::{Reply, Request, Run, Shared, TerminalInfo};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde::Serialize;
 
@@ -33,6 +33,12 @@ pub enum Command {
         /// How many processors a VM has. As many as this computer if left out
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
         cpus: Option<u8>,
+        /// A folder of this computer that the bay has too, at the same place in its home. Can be given several times
+        #[arg(long, value_name = "FOLDER")]
+        share: Vec<PathBuf>,
+        /// The same for a folder that the bay can only read
+        #[arg(long, value_name = "FOLDER")]
+        share_read_only: Vec<PathBuf>,
     },
     /// List the bays
     List {
@@ -53,6 +59,19 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
         cpus: Option<u8>,
     },
+    /// Have a folder of this computer in a bay too, from its next start on
+    ///
+    /// A folder in the home is at the same place in the bay's home, and any other at the same path. Files that the bay has
+    /// there are covered, and are back once the folder isn't shared any more.
+    Share {
+        name: String,
+        folder: PathBuf,
+        /// Let the bay only read it
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Stop sharing a folder with a bay, from its next start on. Its files stay on this computer
+    Unshare { name: String, folder: PathBuf },
     /// Give a bay a new system, and keep its homes and environments
     Rebuild {
         name: String,
@@ -126,6 +145,17 @@ struct Listed {
     created: u64,
     /// None for a container, which uses what there is.
     size: Option<ListedSize>,
+    /// Folders that it shares from its next start on.
+    shared: Vec<ListedShared>,
+}
+
+#[derive(Serialize)]
+struct ListedShared {
+    /// On this computer.
+    folder: String,
+    /// In the bay, with `~/` for its home.
+    path: String,
+    read_only: bool,
 }
 
 /// What a VM has from its next start on. One that runs may still have another.
@@ -139,13 +169,15 @@ struct ListedSize {
 pub fn run(command: Command) -> Result<ExitCode> {
     let bays = Bays::open()?;
     match command {
-        Command::Create { name, from, bay_type, memory, cpus } => {
+        Command::Create { name, from, bay_type, memory, cpus, share, share_read_only } => {
             let bay_type = match bay_type {
                 BayType::Vm => Type::Vm,
                 BayType::Container if memory.is_some() || cpus.is_some() => bail!("Only a VM has a size. A container uses what there is"),
                 BayType::Container => Type::Container,
             };
-            bays.create(&name, bay_type, &from, Size { memory, processors: cpus }, &mut progress)?;
+            let share = share.into_iter().map(|folder| (folder, false));
+            let folders: Vec<_> = share.chain(share_read_only.into_iter().map(|folder| (folder, true))).collect();
+            bays.create(&name, bay_type, &from, Size { memory, processors: cpus }, &folders, &mut progress)?;
         }
         Command::List { watch: true, .. } => {
             watch(&bays, Follow::Bays, |found| found.into_iter().map(|bay| listed(bay.settings, bay.status)).collect::<Result<Vec<_>>>())?;
@@ -154,6 +186,16 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::Resize { name, memory, cpus } => {
             if bays.resize(&name, Size { memory, processors: cpus })? == Status::Running {
                 eprintln!("The bay {name} keeps its old size until it is stopped and started again");
+            }
+        }
+        Command::Share { name, folder, read_only } => {
+            if bays.share(&name, &folder, read_only)? == Status::Running {
+                eprintln!("The bay {name} has the folder once it is stopped and started again");
+            }
+        }
+        Command::Unshare { name, folder } => {
+            if bays.unshare(&name, &folder)? == Status::Running {
+                eprintln!("The bay {name} has the folder until it is stopped and started again");
             }
         }
         Command::Rebuild { name, from, yes } => {
@@ -231,12 +273,13 @@ pub fn confirm(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn listed(Settings { name, bay_type, template, created, size, .. }: Settings, status: Status) -> Result<Listed> {
+fn listed(Settings { name, bay_type, template, created, size, shared, .. }: Settings, status: Status) -> Result<Listed> {
     let size = match bay_type {
         Type::Vm => Some(size.resolve().map(|(memory, processors)| ListedSize { memory, processors })?),
         Type::Container => None,
     };
-    Ok(Listed { name, bay_type, template, status, created, size })
+    let shared = shared.into_iter().map(|Shared { folder, path, read_only }| ListedShared { folder, path, read_only });
+    Ok(Listed { name, bay_type, template, status, created, size, shared: shared.collect() })
 }
 
 /// Writes what `list` makes of the bays, and again each time that it is something else, until nobody reads it.

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{Boot, Message, Request, Start, introduce};
 use nix::sys::signal::{Signal, kill};
+use nix::unistd::getuid;
 
 use crate::agent::Agent;
 use crate::{Carrier, Connection, Progress, Settings};
@@ -128,6 +129,8 @@ impl Machines {
             agent_path: agent.path(),
             user: settings.user.clone(),
             name_server: Some(machine::GATEWAY.to_owned()),
+            shared: settings.shared_now()?,
+            owner: getuid().as_raw(),
         };
         self.start(&folder, &Start::Boot(boot), &agent, settings.size, &disks)?;
         wait_for_connection(settings, &folder, &agent)?.with_context(|| no_start(settings, &folder))

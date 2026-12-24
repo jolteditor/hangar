@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -58,6 +58,7 @@ for_both_types! {
     a_rebuilt_bay_has_a_new_system_and_its_data
     a_bay_keeps_its_system_if_there_is_no_new_one
     stats_tell_what_is_used
+    folders_are_shared
 }
 
 /// A bay that is removed at the end of the test.
@@ -938,4 +939,94 @@ fn stats_tell_what_is_used(bay_type: &'static str) {
     let bay = stats();
     assert!(bay["status"] == "stopped" && bay["usage"].is_null() && bay["environments"][1]["usage"].is_null(), "{bay}");
     working.wait().unwrap();
+}
+
+fn folders_are_shared(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    let folder = tempfile::Builder::new().prefix("shared, \"it's\" ").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = folder.path();
+    fs::create_dir(folder.join("inner")).unwrap();
+    fs::write(folder.join("file"), "from here").unwrap();
+    let only_read = tempfile::Builder::new().prefix("read").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    fs::write(only_read.path().join("file"), "only to read").unwrap();
+    let [path, read_path] = [folder, only_read.path()].map(|folder| folder.to_str().unwrap());
+
+    // The bay's own, from before.
+    let run = |environment: Option<&str>, script: &str, folder: &str| {
+        let place = environment.map_or(vec!["bay", "run", &made.name], |name| vec!["run", name]);
+        let output = made.environments(&[&place[..], &["--dir", folder, "--", "bash", "-c", script]].concat()).output().unwrap();
+        (output.status.success(), text(&output.stdout) + &text(&output.stderr))
+    };
+    let home = std::env::var("HOME").unwrap();
+    let in_bay = folder.strip_prefix(&home).map_or(path.to_owned(), |rest| format!("$HOME/{}", rest.display()));
+    let quoted = format!("\"{}\"", in_bay.replace('"', "\\\""));
+    made.read(&format!("mkdir -p {quoted} && echo covered > {quoted}/own"));
+
+    let output = made.hangar(&["share", &made.name, path]).output().unwrap();
+    assert!(output.status.success() && text(&output.stderr).contains("once it is stopped"), "{}", text(&output.stderr));
+    assert_eq!(run(None, "ls", path).1, "own\n");
+    made.succeed(&["stop", &made.name]);
+    assert!(made.succeed(&["share", &made.name, read_path, "--read-only"]).is_empty());
+    let shared = || -> serde_json::Value {
+        let bays: serde_json::Value = serde_json::from_str(&made.succeed(&["list", "--json"])).unwrap();
+        bays[0]["shared"].clone()
+    };
+    assert_eq!(shared().as_array().unwrap().iter().filter(|shared| shared["read_only"] == true).count(), 1, "{}", shared());
+
+    // An environment has them too, and both sides see at once what the other does.
+    made.change(&["create", "one"]);
+    for environment in [None, Some("one")] {
+        assert_eq!(run(environment, "cat file", path), (true, "from here".to_owned()));
+        let (_, owners) = run(environment, "stat -c %U . file inner | sort -u; id -un", path);
+        assert!(matches!(owners.lines().collect::<Vec<_>>()[..], [owner, user] if owner == user), "{owners}");
+        for text in ["short", "something longer", "end"] {
+            fs::write(folder.join("file"), text).unwrap();
+            assert_eq!(run(environment, "cat file", path), (true, text.to_owned()));
+        }
+        let script =
+            "mkdir made && echo 'from the bay' > made/file && mv made inner/ && chmod 755 inner/made/file && ln -s file link && rm file";
+        assert_eq!(run(environment, script, path), (true, String::new()));
+        assert_eq!(fs::read_to_string(folder.join("inner/made/file")).unwrap(), "from the bay\n");
+        let file = fs::metadata(folder.join("inner/made/file")).unwrap();
+        assert_eq!((file.uid(), file.mode() & 0o777), (nix::unistd::getuid().as_raw(), 0o755));
+        assert!(!folder.join("file").exists() && fs::read_link(folder.join("link")).unwrap() == Path::new("file"));
+        fs::remove_dir_all(folder.join("inner/made")).unwrap();
+        fs::remove_file(folder.join("link")).unwrap();
+        assert_eq!(run(environment, "ls -A . inner", path).1, ".:\ninner\n\ninner:\n");
+        fs::write(folder.join("file"), "from here").unwrap();
+
+        assert_eq!(run(environment, "cat file", read_path), (true, "only to read".to_owned()));
+        for script in ["touch new", "echo changed > file", "rm file", "sudo touch new"] {
+            let (succeeded, output) = run(environment, script, read_path);
+            assert!(!succeeded && output.contains("Read-only file system"), "{script}: {output}");
+        }
+    }
+    made.read_in("one", &format!("docker run --rm --volume {quoted}/inner:/inner busybox:1.37 touch /inner/from-docker"));
+    assert!(folder.join("inner/from-docker").exists());
+
+    // A new system has them as well, and one that isn't there is told of.
+    made.succeed(&["rebuild", &made.name, "--yes"]);
+    assert_eq!(run(Some("one"), "cat file", path), (true, "from here".to_owned()));
+    made.succeed(&["stop", &made.name]);
+    let moved = folder.with_extension("moved");
+    fs::rename(folder, &moved).unwrap();
+    let output = made.hangar(&["start", &made.name]).output().unwrap();
+    assert!(!output.status.success() && text(&output.stderr).contains("hangar bay unshare"), "{}", text(&output.stderr));
+    made.succeed(&["unshare", &made.name, path]);
+    made.succeed(&["start", &made.name]);
+    assert_eq!(run(None, "cat own", path), (true, "covered\n".to_owned()));
+    assert_eq!(shared().as_array().unwrap().len(), 1);
+    assert!(text(&made.hangar(&["unshare", &made.name, path]).output().unwrap().stderr).contains("doesn't share"));
+    // Its files are still here once the bay is gone.
+    fs::rename(&moved, folder).unwrap();
+    made.succeed(&["stop", &made.name]);
+    made.succeed(&["share", &made.name, path]);
+    assert!(run(None, "ls", path).1.contains("inner"));
+    made.succeed(&["remove", &made.name, "--yes"]);
+    assert_eq!(fs::read_to_string(folder.join("file")).unwrap(), "from here");
+
+    for (folder, problem) in [("/etc", "its own /etc"), ("/", "bay"), (&home, "home of its own"), ("/nothing", "Couldn't open")] {
+        let output = made.hangar(&["create", "other", "--type", bay_type, "--share", folder]).output().unwrap();
+        assert!(!output.status.success() && text(&output.stderr).contains(problem), "{folder}: {}", text(&output.stderr));
+    }
 }

@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::{Boot, Message};
+use hangar_proto::{Boot, Message, SHARED, Shared};
+use nix::unistd::getuid;
 
 use crate::agent::Agent;
 use crate::{Carrier, Connection, Progress, Settings, docker, short_hash, template};
@@ -24,6 +25,9 @@ const AGENT_LABEL: &str = "dev.hangar.agent";
 
 /// On a bay's container, with [`Settings::system`].
 const SYSTEM_LABEL: &str = "dev.hangar.system";
+
+/// On a bay's container, with what names the folders that it shares.
+const SHARED_LABEL: &str = "dev.hangar.shared";
 
 /// How long a bay may take to start. One that ends is noticed at once, so this is only for one that hangs, and has to be
 /// enough for a computer that is busy.
@@ -157,13 +161,16 @@ struct State {
     agent: String,
     /// The system that it was made for.
     system: String,
+    /// Names the folders that it shares.
+    shared: String,
     image: String,
 }
 
 /// None if the bay has no container, as before its first start.
 fn state(settings: &Settings) -> Result<Option<State>> {
     let format = format!(
-        "{{{{.State.Running}}}} {{{{index .Config.Labels {AGENT_LABEL:?}}}}} {{{{index .Config.Labels {SYSTEM_LABEL:?}}}}} {{{{.Image}}}}"
+        "{{{{.State.Running}}}} {{{{index .Config.Labels {AGENT_LABEL:?}}}}} {{{{index .Config.Labels {SYSTEM_LABEL:?}}}}} \
+         {{{{index .Config.Labels {SHARED_LABEL:?}}}}} {{{{.Image}}}}"
     );
     let filter = format!("name=^/{}$", container(settings));
     let id = docker::run(["ps", "--all", "--quiet", "--filter", &filter])?;
@@ -171,10 +178,11 @@ fn state(settings: &Settings) -> Result<Option<State>> {
         return Ok(None);
     }
     let text = docker::run(["container", "inspect", "--format", &format, &id])?;
-    let [is_running, agent, system, image] = text.split(' ').collect::<Vec<_>>()[..] else {
+    let [is_running, agent, system, shared, image] = text.split(' ').collect::<Vec<_>>()[..] else {
         bail!("Docker's answer can't be read: {text}")
     };
-    Ok(Some(State { is_running: is_running == "true", agent: agent.to_owned(), system: system.to_owned(), image: image.to_owned() }))
+    let [agent, system, shared, image] = [agent, system, shared, image].map(str::to_owned);
+    Ok(Some(State { is_running: is_running == "true", agent, system, shared, image }))
 }
 
 /// Tells which bays run, and again each time that one starts or ends. None is told while Docker can't be asked.
@@ -271,20 +279,22 @@ fn try_connect(settings: &Settings, agent: &Agent) -> Result<Option<Connection>>
 }
 
 fn start(settings: &Settings, agent: &Agent, state: Option<State>) -> Result<()> {
+    let shared = settings.shared_now()?;
+    let named = short_hash(serde_json::to_vec(&shared)?);
     match state {
-        Some(state) if state.agent == agent.id && state.system == settings.system => {}
+        Some(state) if state.agent == agent.id && state.system == settings.system && state.shared == named => {}
         state => {
             if let Some(state) = state {
                 remove_container(settings, &state)?;
             }
-            make(settings, agent)?;
+            make(settings, agent, shared, &named)?;
         }
     }
     docker::run(["start", &container(settings)])?;
     Ok(())
 }
 
-fn make(settings: &Settings, agent: &Agent) -> Result<()> {
+fn make(settings: &Settings, agent: &Agent, shared: Vec<Shared>, named: &str) -> Result<()> {
     let (system, data) = (system(settings), data(settings));
     for volume in [&system, &data] {
         if !docker::succeeds(["volume", "inspect", volume])? {
@@ -293,8 +303,16 @@ fn make(settings: &Settings, agent: &Agent) -> Result<()> {
     }
     // It has no name, so bays that start at the same time don't meet over one.
     let image = docker::run_with_input(["import", "-"], &archive(&agent.program)?)?;
-    let boot = Boot { host_name: settings.name.clone(), agent_path: agent.path(), user: settings.user.clone(), name_server: None };
-    let created = docker::run([
+    let mounts: Vec<_> = shared.iter().enumerate().map(|(number, shared)| mount(number, shared)).collect();
+    let boot = Boot {
+        host_name: settings.name.clone(),
+        agent_path: agent.path(),
+        user: settings.user.clone(),
+        name_server: None,
+        shared,
+        owner: getuid().as_raw(),
+    };
+    let options = [
         "create",
         "--name",
         &container(settings),
@@ -304,6 +322,8 @@ fn make(settings: &Settings, agent: &Agent) -> Result<()> {
         &format!("{AGENT_LABEL}={}", agent.id),
         "--label",
         &format!("{SYSTEM_LABEL}={}", settings.system),
+        "--label",
+        &format!("{SHARED_LABEL}={named}"),
         "--hostname",
         &settings.name,
         "--privileged",
@@ -318,15 +338,20 @@ fn make(settings: &Settings, agent: &Agent) -> Result<()> {
         &format!("{system}:/system"),
         "--volume",
         &format!("{data}:/data"),
-        &image,
-        "/hangar-agent",
-        "boot",
-        &serde_json::to_string(&boot)?,
-    ]);
+    ];
+    let boot = serde_json::to_string(&boot)?;
+    let mounts = mounts.iter().flat_map(|mount| ["--mount", mount]);
+    let created = docker::run(options.into_iter().chain(mounts).chain([image.as_str(), "/hangar-agent", "boot", &boot]));
     if created.is_err() {
         let _ = docker::run(["image", "rm", &image]);
     }
     created.map(drop)
+}
+
+/// Docker reads it as a line of CSV.
+fn mount(number: usize, shared: &Shared) -> String {
+    let read_only = if shared.read_only { ",readonly" } else { "" };
+    format!("type=bind,\"source={}\",target={SHARED}/{number}{read_only}", shared.folder.replace('"', "\"\""))
 }
 
 /// The files of the agent's image.

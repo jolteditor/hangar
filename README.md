@@ -35,6 +35,7 @@ hangar run api -- docker run -d -p 3000:80 nginx
 hangar forward api 3000                   # http://localhost:3000, until interrupted
 hangar list
 hangar remove api                         # with its containers; the bay's files stay
+hangar bay share work ~/Downloads         # a folder of this computer in the bay too, from its next start on
 hangar bay remove work                    # with all files in it
 ```
 

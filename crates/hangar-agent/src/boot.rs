@@ -8,14 +8,15 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::{Boot, User};
+use hangar_proto::{Boot, SHARED, User};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::unistd::{self, pivot_root};
 
 use crate::enter::PATH;
+use crate::shared;
 
 pub const SYSTEM: &str = "/system";
 const OLD_ROOT: &str = "/run/hangar/container";
@@ -32,6 +33,11 @@ pub fn boot_container(boot: &Boot) -> Result<Infallible> {
     bind("/", "/", MsFlags::MS_PRIVATE | MsFlags::MS_REC)?;
     bind(SYSTEM, SYSTEM, MsFlags::MS_BIND)?;
     prepare_system(boot)?;
+    if Path::new(SHARED).exists() {
+        let within = format!("{SYSTEM}{}", shared::GIVEN);
+        fs::create_dir_all(&within)?;
+        bind(SHARED, &within, MsFlags::MS_BIND | MsFlags::MS_REC)?;
+    }
     unistd::chdir(SYSTEM)?;
     let old_root = format!(".{OLD_ROOT}");
     fs::create_dir_all(&old_root)?;
@@ -46,6 +52,7 @@ pub fn boot_container(boot: &Boot) -> Result<Infallible> {
 pub fn become_init(boot: &Boot, variables: &[(&str, &str)]) -> Result<Infallible> {
     name_host(&boot.host_name)?;
     add_user(&boot.user)?;
+    shared::mount_all(&boot.shared, &boot.user.name, boot.owner)?;
     fs::write(USER_FILE, &boot.user.name)?;
     fs::create_dir_all(UNITS)?;
     // The kernel is not the system's own, which so has no modules for it. And a container sees the computer's own screen, where
@@ -143,10 +150,19 @@ fn add_user(user: &User) -> Result<()> {
     if unistd::User::from_name(&user.name)?.is_some() {
         return Ok(());
     }
+    let id = user.id.to_string();
     let mut command = Command::new("useradd");
-    command.env("PATH", PATH).args(["--create-home", "--user-group", "--shell", "/bin/bash"]);
+    command.env("PATH", PATH).args(["--create-home", "--shell", "/bin/bash"]);
     if unistd::User::from_uid(user.id.into())?.is_none() {
-        command.args(["--uid", &user.id.to_string()]);
+        command.args(["--uid", &id]);
+    }
+    // Files that are shared with a VM belong to a group of the same ID. By itself, useradd chooses none as low as a Mac's user has.
+    let mut group = Command::new("groupadd");
+    group.env("PATH", PATH).args(["--gid", &id, &user.name]).stderr(Stdio::null());
+    if group.status().is_ok_and(|status| status.success()) {
+        command.args(["--gid", &id]);
+    } else {
+        command.arg("--user-group");
     }
     let output = command.arg(&user.name).output().context("Couldn't run useradd")?;
     if !output.status.success() {

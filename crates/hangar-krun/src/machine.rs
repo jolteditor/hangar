@@ -5,10 +5,10 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use hangar_bay::machine::{AGENT, CONSOLE, DESCRIPTION, Machine, START, become_process, short_path};
-use hangar_proto::AGENT_PORT;
+use hangar_proto::{AGENT_PORT, shared_tag};
 use krun::{
-    BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, FreePageReportingMode, KernelFormat, MmioDeviceManager,
-    NetDevice, NetFlags, Payload, RngDevice, SyncMode, TermSize, TsiFlags, VmmBuilder, VsockDevice,
+    BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, FreePageReportingMode, FsDevice, KernelFormat,
+    MmioDeviceManager, NetDevice, NetFlags, Payload, PermissionSemantics, RngDevice, SyncMode, TermSize, TsiFlags, VmmBuilder, VsockDevice,
 };
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 
@@ -20,8 +20,12 @@ const MACHINE_ID: u64 = 3;
 /// The kernel's file, as libkrun loads one.
 const KERNEL: KernelFormat = if cfg!(target_arch = "x86_64") { KernelFormat::Elf } else { KernelFormat::Raw };
 
-/// How many files macOS lets a program have open.
-const MAX_FILES: u64 = 10240;
+/// How many files a program may have open. macOS doesn't take a higher number.
+const MAX_FILES: u64 = if cfg!(target_os = "macos") { 10240 } else { u64::MAX };
+
+/// How long the machine doesn't ask again what a shared folder has, in milliseconds. What is changed here shows only then, so it
+/// is less than starting a program takes. With no such time, `git add` takes five times as long, and with more it's hardly quicker.
+const SHARED_CACHE: u32 = 20;
 
 pub fn run() -> Result<Infallible> {
     env_logger::Builder::new().filter_level(log::LevelFilter::Warn).parse_env("HANGAR_KRUN_LOG").init();
@@ -30,7 +34,7 @@ pub fn run() -> Result<Infallible> {
     become_process()?;
     // So that it outlives the terminal it is started from. It fails if that is so already.
     let _ = nix::unistd::setsid();
-    // Each connection to the agent takes one.
+    // Each connection to the agent takes one, and on Linux each file in a shared folder that the machine knows of.
     let (_, most) = getrlimit(Resource::RLIMIT_NOFILE)?;
     setrlimit(Resource::RLIMIT_NOFILE, most.min(MAX_FILES), most)?;
 
@@ -63,6 +67,15 @@ pub fn run() -> Result<Infallible> {
     vsock.add_unix_port(AGENT_PORT, &folder.join(AGENT), true);
     devices.add(vsock);
     devices.add(NetDevice::new_unixgram_path("network", &folder.join(network::SOCKET), network::HARDWARE_ADDRESS, 0, NetFlags::VFKIT)?);
+
+    for (number, shared) in machine.shared.iter().enumerate() {
+        let make = if shared.read_only { FsDevice::new_read_only } else { FsDevice::new };
+        let mut device = make(&shared_tag(number), Path::new(&shared.folder))?;
+        device.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner)?;
+        device.set_fixed_owner(machine.owner, machine.owner)?;
+        device.set_cache_timeouts(SHARED_CACHE, SHARED_CACHE)?;
+        devices.add(device);
+    }
 
     let mut balloon = BalloonDevice::new()?;
     // Otherwise a Mac doesn't get back memory that the machine has used and freed.

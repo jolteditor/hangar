@@ -62,11 +62,34 @@ when making it. There is no default, and Hangar never takes the other type by it
 | Needs on a Mac | Apple silicon | OrbStack, Docker Desktop or similar |
 | Needs on Windows | x86-64, Windows Hypervisor Platform | Docker Desktop or similar |
 
-**Proposed:**
+**Built:**
 
+- The person's user in the bay has their name and user ID, and `sudo` without a password.
 - A bay doesn't see the host's files, except folders shared with it.
 
-**Built:** the person's user in the bay has their name and user ID, and `sudo` without a password.
+### Shared folders
+
+**Built.** Nothing is shared unless the person says so, for each bay: `hangar bay create --share ~/Projects`, or later
+`hangar bay share work ~/Projects` and `unshare`, which count from the bay's next start on. With `--read-only` (or
+`--share-read-only`), the bay can't change what is in the folder.
+
+- **Place:** a folder in the person's home is at the same place in the bay's home, and any other at the same path. So
+  `--dir ~/Projects/api` means the same with and without sharing. The home as a whole can't be shared, nor what a bay
+  has of its own, such as `/etc`. Files that the bay already had there are covered until the folder is no longer shared.
+- **How:** Docker mounts it for a container, and virtiofs, which is part of libkrun, for a VM. All environments of the bay
+  have it.
+- **Owners:** what is the person's on the computer is their user's in the bay, and what programs in the bay make there is
+  the person's. In a VM, all files in the folder seem to be the user's. In a container on Linux, files of others keep their
+  owners, and what `sudo` makes is `root`'s. For someone who uses Hangar as `root`, the two IDs are swapped in that folder,
+  as their user in the bay is an ordinary one.
+- **Changes** show on the other side at once: in a VM, after at most 20 ms. But programs in a VM that wait to be told of
+  changes (inotify) aren't told of those that are made on the computer.
+- **Size:** on Linux, a VM's process keeps each file open that the VM has looked at. With the usual limits, that is enough
+  for about 500,000.
+- **Speed:** a VM is slow with many small files there, so what is worked on much belongs in the bay. See
+  [What has been tried](#what-has-been-tried).
+- A folder that isn't there keeps the bay from starting, with a message that says so. Otherwise programs would write to
+  an empty folder in the bay instead.
 
 ### Several people on one computer
 
@@ -304,7 +327,7 @@ Each step ends with something usable:
 5. **Changing a VM's size.** Built. `hangar bay resize`.
 6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
 7. **Resource use.** Built. `hangar stats`: what each bay and environment takes of processors, memory and disk.
-8. **Shared folders.** Some of the computer's folders in a bay.
+8. **Shared folders.** Built. `hangar bay share`: some of the computer's folders in a bay.
 9. **Windows.**
 
 Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
@@ -350,5 +373,14 @@ In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
   | Output of `hangar bay run` | 950 MB/s | 890 MB/s |
 - **Cost:** an environment used 0.5 MB of memory, and its Docker about 60 MB once started.
 
-v1 measured shared folders over virtiofs at 2-7 times slower than a disk for creating and deleting many
-files, and a home over NFS at 4-25 times slower. So projects belong in the bay.
+- **Shared folders** on a Mac, with a git repository of 2000 small files:
+
+  | | VM, its own disk | VM, shared | Container, its own | Container, shared |
+  |---|---|---|---|---|
+  | Making the files | 75 ms | 590 ms | 99 ms | 208 ms |
+  | `git add` | 25 ms | 720 ms | 10 ms | 136 ms |
+  | `git status` | 6 ms | 55 ms | 6 ms | 10 ms |
+  | Deleting all | 14 ms | 320 ms | 18 ms | 136 ms |
+  | Writing 500 MB | 0.4 s | 0.5 s | 0.5 s | 0.3 s |
+
+  So projects belong in the bay. v1 had a home over NFS, which was 4-25 times slower than a disk.

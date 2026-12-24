@@ -231,7 +231,7 @@ fn offer_bay(bays: &Bays) -> Result<()> {
         "container" => Type::Container,
         _ => bail!("No bay was made. For all choices, see: hangar bay create --help"),
     };
-    bays.create(FIRST_BAY, bay_type, "ubuntu", Size::default(), &mut progress)
+    bays.create(FIRST_BAY, bay_type, "ubuntu", Size::default(), &[], &mut progress)
 }
 
 fn listed(bay_name: String, environments: Vec<EnvironmentInfo>) -> impl Iterator<Item = Listed> {

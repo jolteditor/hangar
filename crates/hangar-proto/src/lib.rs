@@ -68,6 +68,28 @@ pub struct Boot {
     pub user: User,
     /// The address of the DNS server, unless the one it is started with is right.
     pub name_server: Option<String>,
+    /// The bay gets each under its number: a container at that name in [`SHARED`], and a VM as a device with [`shared_tag`].
+    pub shared: Vec<Shared>,
+    /// The person's ID on the computer, whose files in shared folders are to be the user's in the bay.
+    pub owner: u32,
+}
+
+/// Where a container finds the folders that are shared with it.
+pub const SHARED: &str = "/shared";
+
+pub fn shared_tag(number: usize) -> String {
+    format!("shared{number}")
+}
+
+/// A folder of the computer that a bay has too.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Shared {
+    /// Its path on the computer.
+    pub folder: String,
+    /// Its path in the bay, which starts with `~/` if it is in the person's home.
+    pub path: String,
+    /// Whether the bay can only read it.
+    pub read_only: bool,
 }
 
 /// The person's user in a bay.

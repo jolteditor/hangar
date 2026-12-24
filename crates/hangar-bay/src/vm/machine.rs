@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::Start;
+use hangar_proto::{Shared, Start};
 use nix::fcntl::{FcntlArg, fcntl};
 use nix::libc;
 use nix::unistd::{Pid, getuid};
@@ -32,6 +32,10 @@ pub struct Machine {
     pub disks: Vec<PathBuf>,
     /// `gvproxy`, which connects the machine to the network.
     pub network: PathBuf,
+    /// Folders of this computer that the machine has too, in the order of their tags.
+    pub shared: Vec<Shared>,
+    /// The user and group that all files in them belong to in the machine. Here they belong to who runs it.
+    pub owner: u32,
 }
 
 /// The description of the machine: a [`Machine`].
@@ -71,6 +75,10 @@ impl Machines {
     /// Starts a machine. Its disks have to be in the folder.
     pub(super) fn start(&self, folder: &Path, start: &Start, agent: &Agent, size: Size, disks: &[String]) -> Result<()> {
         let (memory, processors) = size.resolve()?;
+        let (shared, owner) = match start {
+            Start::Boot(boot) => (boot.shared.clone(), boot.user.id),
+            Start::Install => (vec![], 0),
+        };
         let machine = Machine {
             kernel: programs::kernel()?,
             kernel_options: kernel_options(),
@@ -78,6 +86,8 @@ impl Machines {
             memory: (memory >> 20).try_into().context("That is too much memory")?,
             disks: disks.iter().map(PathBuf::from).collect(),
             network: self.gvproxy()?,
+            shared,
+            owner,
         };
         fs::write(folder.join(DESCRIPTION), serde_json::to_vec_pretty(&machine)?)?;
         write_start(&folder.join(START), start, agent).context("Couldn't write what the machine starts with")?;
