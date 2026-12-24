@@ -298,8 +298,8 @@ In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
 - **`hangar forward`** carried 285 MB/s each way over 20 connections, and opened 300 in 0.06 s.
 - **VM boxes:** the first took 14 s to make, its template included. Later ones start in 0.5 s and stop in 0.6 s, and a
   command takes 0.03 s. A box that does nothing took 0.5% of one processor and 100 to 200 MB of memory. After
-  work on 170,000 files, 1.7 GB were back to about 0.5 GB within 10 s. Of 1.7 GB of files that were read once, a third had
-  been given back after four minutes.
+  work on 170,000 files, 1.7 GB were back to about 0.5 GB within 10 s. Of 1.7 GB of files that were read once, nearly half
+  had been given back after seven minutes.
 - **VM and container** were about as fast:
 
   | | VM | Container |
