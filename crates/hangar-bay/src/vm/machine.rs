@@ -206,7 +206,7 @@ pub fn problem(folder: &Path) -> String {
 }
 
 /// This computer's memory, in bytes, and how many processors a machine can have on it.
-pub(crate) fn computer() -> Result<(u64, u8)> {
+pub fn computer() -> Result<(u64, u8)> {
     // SAFETY: only system calls.
     let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
     Ok((pages.max(0) as u64 * size.max(0) as u64, thread::available_parallelism()?.get().min(MAX_PROCESSORS) as u8))

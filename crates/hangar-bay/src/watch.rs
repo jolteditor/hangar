@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use hangar_proto::{EnvironmentInfo, Message, Reply, Request, Usage};
+use hangar_types::{Bay, Environment};
 
-use crate::{Bays, Settings, Status, Type, container};
+use crate::{Bays, Settings, Status, Type, container, told};
 
 /// How often it is looked whether there are other bays, and whether VMs run. That is only a look at a few files.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -29,12 +30,12 @@ pub enum Follow {
 }
 
 /// A bay as it is now.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Found {
-    pub settings: Settings,
-    pub status: Status,
+    pub bay: Bay,
     /// None if it isn't followed, or if the bay is stopped.
     pub usage: Option<Usage>,
-    pub environments: Vec<(EnvironmentInfo, Option<Usage>)>,
+    pub environments: Vec<(Environment, Option<Usage>)>,
 }
 
 /// What a running bay said last.
@@ -89,7 +90,8 @@ impl Bays {
                         }
                     }
                 }
-                found.push(Found { settings, status, usage: said.usage, environments: said.environments });
+                let environments = said.environments.into_iter().map(|(environment, usage)| (told(&settings.name, environment), usage));
+                found.push(Found { bay: settings.told(status)?, usage: said.usage, environments: environments.collect() });
             }
             has_told |= is_complete || start.elapsed() > TIME_TO_ANSWER;
             if has_told && tell(found)?.is_break() {

@@ -19,35 +19,22 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{EnvironmentInfo, EnvironmentStatus, Message, Reply, Request, Shared, User};
+use hangar_types::{Bay, Environment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use agent::program;
+pub use hangar_types::{BayStatus as Status, BayType as Type};
 use vm::Machines;
+pub use vm::introduce_to;
 pub use vm::machine;
+pub use vm::machine::computer;
 pub use watch::{Follow, Found};
-
-/// What a bay is made of.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Type {
-    /// A virtual machine.
-    Vm,
-    /// A privileged Docker container.
-    Container,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Status {
-    Running,
-    Stopped,
-    /// What runs the bay can't be asked, as when Docker isn't running.
-    Unavailable,
-}
 
 /// What is kept of a bay on this computer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -78,6 +65,24 @@ pub struct Settings {
 impl Settings {
     fn unique_name(&self) -> String {
         format!("{}-{}", self.name, self.id)
+    }
+
+    /// What programs are told of the bay.
+    fn told(&self, status: Status) -> Result<Bay> {
+        let size = match self.bay_type {
+            Type::Vm => self.size.resolve().map(|(memory, processors)| Some(hangar_types::Size { memory, processors }))?,
+            Type::Container => None,
+        };
+        Ok(Bay {
+            name: self.name.clone(),
+            bay_type: self.bay_type,
+            template: self.template.clone(),
+            architecture: self.architecture.clone(),
+            status,
+            created: self.created,
+            size,
+            shared: self.shared.clone(),
+        })
     }
 }
 
@@ -110,6 +115,18 @@ impl Size {
         }
         Ok(())
     }
+}
+
+/// What a bay is to be.
+pub struct New<'a> {
+    pub name: &'a str,
+    pub bay_type: Type,
+    pub template: &'a str,
+    pub size: Size,
+    /// Folders of this computer that it shares, each read-only or not.
+    pub folders: &'a [(PathBuf, bool)],
+    /// The person's user in it. One like the user here if none is given.
+    pub user: Option<User>,
 }
 
 /// With half of it, a VM starts, but Docker in it has too little.
@@ -179,26 +196,41 @@ impl Bays {
             .or_else(|| set("XDG_DATA_HOME").map(|folder| folder.join("hangar")))
             .or_else(|| set("HOME").map(|folder| folder.join(".local/share/hangar")))
             .context("There is no home folder: HOME is not set")?;
-        let home = std::path::absolute(home)?;
+        Self::open_in(&home, &home)
+    }
+
+    /// The bays in a folder. The templates and programs that they need are in another, which several such folders can share.
+    pub fn open_in(home: &Path, common: &Path) -> Result<Self> {
+        // Later there may be another one in its place.
+        program()?;
+        let (home, common) = (std::path::absolute(home)?, std::path::absolute(common)?);
         // What is in bays is for nobody else on this computer to read.
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&home)
             .with_context(|| format!("Couldn't make the folder {}", home.display()))?;
-        Ok(Self { folder: home.join("bays"), environments: home.join("environments"), machines: Machines::new(&home), home })
+        Ok(Self { folder: home.join("bays"), environments: home.join("environments"), machines: Machines::new(&home, &common), home })
     }
 
-    /// Makes a bay from a template, and starts it. It shares the folders, each read-only or not.
-    pub fn create(
-        &self,
-        name: &str,
-        bay_type: Type,
-        template: &str,
-        size: Size,
-        folders: &[(PathBuf, bool)],
-        progress: Progress,
-    ) -> Result<()> {
+    /// The folder that holds all that Hangar keeps.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Gets ready the programs that VMs run on.
+    pub fn prepare_programs(&self) -> Result<()> {
+        self.machines.prepare_programs()
+    }
+
+    /// Gets ready a template for VMs.
+    pub fn prepare_template(&self, template: &str, progress: Progress) -> Result<()> {
+        self.machines.template(template, progress).map(drop)
+    }
+
+    /// Makes a bay from a template, and starts it.
+    pub fn create(&self, new: New, progress: Progress) -> Result<()> {
+        let New { name, bay_type, template, size, folders, user } = new;
         check_name(name)?;
         fs::create_dir_all(&self.folder).with_context(|| format!("Couldn't make the folder {}", self.folder.display()))?;
         let _turn = self.turn(name)?;
@@ -221,7 +253,7 @@ impl Bays {
                 Type::Container => container::architecture()?,
             },
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-            user: person()?,
+            user: user.map_or_else(person, Ok)?,
             size,
             shared,
         };
@@ -329,11 +361,11 @@ impl Bays {
     }
 
     /// All bays, by name.
-    pub fn list(&self) -> Result<Vec<(Settings, Status)>> {
+    pub fn list(&self) -> Result<Vec<Bay>> {
         let bays = self.all()?;
         let has_containers = bays.iter().any(|settings| settings.bay_type == Type::Container);
         let containers = if has_containers { container::running().ok() } else { None };
-        Ok(bays.into_iter().map(|settings| (settings.clone(), self.status(&settings, containers.as_deref()))).collect())
+        bays.iter().map(|settings| settings.told(self.status(settings, containers.as_deref()))).collect()
     }
 
     /// Told with [`container::running`], if Docker can be asked.
@@ -408,6 +440,21 @@ impl Bays {
         self.start_now(&self.settings(name)?, progress)
     }
 
+    /// A connection to a VM bay for a command that is elsewhere, which introduces itself with [`introduce_to`]. The bay is started if it
+    /// is stopped. `known` is the process of the bay that answered last, which isn't waited for again. When that one is shutting
+    /// down, the introduction fails.
+    pub fn open_connection(&self, name: &str, known: &Mutex<Option<i32>>, progress: Progress) -> Result<UnixStream> {
+        if self.settings(name)?.bay_type != Type::Vm {
+            bail!("Only a VM can be reached from elsewhere");
+        }
+        let process = self.machines.process(name);
+        if process.is_none() || *known.lock().unwrap() != process {
+            drop(self.connect(name, progress)?);
+            *known.lock().unwrap() = self.machines.process(name);
+        }
+        self.machines.open(name)
+    }
+
     /// None if the bay doesn't run.
     fn connect_running(&self, settings: &Settings) -> Result<Option<Connection>> {
         match settings.bay_type {
@@ -429,7 +476,11 @@ impl Bays {
     }
 
     /// The bay's environments. A bay that is stopped isn't started for it: they are those that it last had.
-    pub fn environments(&self, name: &str, status: Status) -> Result<Vec<EnvironmentInfo>> {
+    pub fn environments(&self, name: &str, status: Status) -> Result<Vec<Environment>> {
+        Ok(self.environments_now(name, status)?.into_iter().map(|environment| told(name, environment)).collect())
+    }
+
+    fn environments_now(&self, name: &str, status: Status) -> Result<Vec<EnvironmentInfo>> {
         if status == Status::Running {
             let Reply::Environments(environments) = self.connect(name, &mut |_| ())?.ask(Request::Environments, &mut |_| ())? else {
                 bail!("Unexpected answer from the bay {name}");
@@ -491,6 +542,11 @@ impl Bays {
     fn path(&self, name: &str) -> PathBuf {
         self.folder.join(format!("{name}.json"))
     }
+}
+
+/// What programs are told of a bay's environment.
+fn told(bay: &str, EnvironmentInfo { name, folder, status, created, limits }: EnvironmentInfo) -> Environment {
+    Environment { bay: bay.to_owned(), name, folder, status, created, limits }
 }
 
 fn new_id() -> String {

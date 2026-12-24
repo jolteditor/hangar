@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{Boot, Message, Request, Start, introduce};
 use nix::sys::signal::{Signal, kill};
-use nix::unistd::getuid;
+use nix::unistd::{Pid, getuid};
 
 use crate::agent::Agent;
 use crate::{Carrier, Connection, Progress, Settings};
@@ -43,8 +43,21 @@ pub struct Machines {
 }
 
 impl Machines {
-    pub fn new(home: &Path) -> Self {
-        Self { folder: home.join("machines"), templates: home.join("templates"), programs: home.join("programs") }
+    /// The machines are in one folder, and what they share in another.
+    pub fn new(home: &Path, common: &Path) -> Self {
+        Self { folder: home.join("machines"), templates: common.join("templates"), programs: common.join("programs") }
+    }
+
+    pub fn prepare_programs(&self) -> Result<()> {
+        check_computer()?;
+        programs::kernel()?;
+        self.krun()?;
+        self.gvproxy().map(drop)
+    }
+
+    /// Opens a connection to the bay, on which nothing has been said.
+    pub fn open(&self, name: &str) -> Result<UnixStream> {
+        machine::open(&self.folder(name)).with_context(|| format!("Couldn't connect to the bay {name}"))
     }
 
     fn folder(&self, name: &str) -> PathBuf {
@@ -84,7 +97,12 @@ impl Machines {
     }
 
     pub fn is_running(&self, name: &str) -> bool {
-        machine::process(&self.folder(name)).is_some()
+        self.process(name).is_some()
+    }
+
+    /// The ID of the process that runs the bay.
+    pub fn process(&self, name: &str) -> Option<i32> {
+        machine::process(&self.folder(name)).map(Pid::as_raw)
     }
 
     pub fn stop(&self, settings: &Settings) -> Result<()> {
@@ -185,6 +203,18 @@ fn try_connect(folder: &Path, agent: &Agent) -> Option<Connection> {
     socket.set_read_timeout(Some(TIME_TO_START)).ok()?;
     introduce(&mut socket, &agent.id, &agent.program).ok()?;
     connection(socket)
+}
+
+/// Makes a connection of one to a bay elsewhere, from [`crate::Bays::open_connection`] there. It fails with an [`io::Error`] if the
+/// bay doesn't answer.
+pub fn introduce_to(mut socket: UnixStream, architecture: &str) -> Result<Connection> {
+    // It says which file is sent there.
+    if !matches!(architecture, "aarch64" | "x86_64") {
+        bail!("This version of Hangar doesn't know the bay's architecture");
+    }
+    let agent = Agent::find(architecture)?;
+    introduce(&mut socket, &agent.id, &agent.program)?;
+    connection(socket).ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof).into())
 }
 
 /// Waits for the agent to say that it is ready.

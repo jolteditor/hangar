@@ -1,4 +1,4 @@
-//! What bays and environments use of this computer: `hangar stats`.
+//! What bays and environments use of the computer that they are on: `hangar stats`.
 
 use std::ops::ControlFlow;
 use std::process::ExitCode;
@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Args;
-use hangar_bay::{Bays, Follow, Found, Status};
-use hangar_proto::{EnvironmentStatus, Usage};
-use serde::Serialize;
+use hangar_bay::{Follow, Found, Status};
+use hangar_types::{BayStats, EnvironmentStats, EnvironmentStatus, Usage};
 
 use crate::bays::{print_table, watch};
+use crate::location::Location;
 
 /// How long to wait for the space on the disk, which takes the longer the more files there are.
 const TIME_FOR_DISK: Duration = Duration::from_secs(5);
@@ -25,38 +25,19 @@ pub struct Options {
     watch: bool,
 }
 
-/// A bay as programs read it. The format is stable.
-#[derive(Serialize)]
-struct ListedBay {
-    name: String,
-    status: Status,
-    /// None unless the bay runs.
-    usage: Option<Usage>,
-    environments: Vec<ListedEnvironment>,
-}
-
-#[derive(Serialize)]
-struct ListedEnvironment {
-    name: String,
-    status: EnvironmentStatus,
-    /// None unless the bay runs.
-    usage: Option<Usage>,
-}
-
-pub fn run(options: Options) -> Result<ExitCode> {
-    let bays = Bays::open()?;
+pub fn run(options: Options, location: &Location) -> Result<ExitCode> {
     if options.watch {
-        watch(&bays, Follow::Usage, |found| Ok(found.into_iter().map(listed).collect::<Vec<_>>()))?;
+        watch(location, Follow::Usage, |found| found.into_iter().map(stats).collect::<Vec<_>>())?;
         return Ok(ExitCode::SUCCESS);
     }
     let start = Instant::now();
-    bays.watch(Follow::Usage, |found| {
+    location.watch(Follow::Usage, |found| {
         // The environments' come first.
         let waits = found.iter().any(|bay| bay.usage.is_some_and(|usage| usage.disk.is_none()));
         if waits && start.elapsed() < TIME_FOR_DISK {
             return Ok(ControlFlow::Continue(()));
         }
-        let found: Vec<_> = found.into_iter().map(listed).collect();
+        let found: Vec<_> = found.into_iter().map(stats).collect();
         if options.json {
             println!("{}", serde_json::to_string(&found)?);
         } else {
@@ -67,20 +48,20 @@ pub fn run(options: Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn listed(Found { settings, status, usage, environments }: Found) -> ListedBay {
-    let environments = environments.into_iter().map(|(environment, usage)| ListedEnvironment {
+fn stats(Found { bay, usage, environments }: Found) -> BayStats {
+    let environments = environments.into_iter().map(|(environment, usage)| EnvironmentStats {
         name: environment.name,
         status: environment.status,
         usage: usage.map(rounded),
     });
-    ListedBay { name: settings.name, status, usage: usage.map(rounded), environments: environments.collect() }
+    BayStats { name: bay.name, status: bay.status, usage: usage.map(rounded), environments: environments.collect() }
 }
 
 fn rounded(usage: Usage) -> Usage {
     Usage { processors: (usage.processors * 1000.0).round() / 1000.0, ..usage }
 }
 
-fn print(bays: &[ListedBay]) {
+fn print(bays: &[BayStats]) {
     let mut rows = vec![];
     for bay in bays {
         let status = match bay.status {

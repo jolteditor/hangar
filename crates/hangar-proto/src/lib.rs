@@ -19,6 +19,7 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub use hangar_types::{EnvironmentStatus, Limits, Shared, TerminalInfo, Usage};
 pub use introduction::{introduce, meet};
 pub use links::Links;
 pub use window::Window;
@@ -81,17 +82,6 @@ pub fn shared_tag(number: usize) -> String {
     format!("shared{number}")
 }
 
-/// A folder of the computer that a bay has too.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Shared {
-    /// Its path on the computer.
-    pub folder: String,
-    /// Its path in the bay, which starts with `~/` if it is in the person's home.
-    pub path: String,
-    /// Whether the bay can only read it.
-    pub read_only: bool,
-}
-
 /// The person's user in a bay.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct User {
@@ -149,15 +139,6 @@ pub enum Request {
     },
 }
 
-/// What all that runs in an environment may use together. None is no limit.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub struct Limits {
-    /// In bytes.
-    pub memory: Option<u64>,
-    /// How many processors' time.
-    pub processors: Option<f64>,
-}
-
 /// What can be done with an environment.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,25 +161,6 @@ pub struct EnvironmentInfo {
     /// When it was made, in seconds since 1970.
     pub created: u64,
     pub limits: Limits,
-}
-
-/// What something uses of the computer.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub struct Usage {
-    /// How many processors' time it took of late: 1.5 is one and a half.
-    pub processors: f64,
-    /// In bytes, without what is only kept of files in case they are read again.
-    pub memory: u64,
-    /// In bytes. For an environment, this is what removing it would free. None until it is added up, which can take a while.
-    pub disk: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EnvironmentStatus {
-    Running,
-    Frozen,
-    Stopped,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -247,17 +209,6 @@ pub enum Reply {
     Progress(String),
     Done,
     Failed(String),
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct TerminalInfo {
-    pub name: String,
-    /// What runs in it last set as its title.
-    pub title: String,
-    /// When it was started, in seconds since 1970.
-    pub started: u64,
-    /// How many clients are attached.
-    pub clients: usize,
 }
 
 /// A signal for the program. Its number depends on the system, so it is sent by name.

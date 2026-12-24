@@ -3,15 +3,15 @@
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::process::ExitCode;
-use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use hangar_bay::{Bays, Follow, Size, Status, Type};
-use hangar_proto::{Change, EnvironmentInfo, EnvironmentStatus, Limits, Reply, Request, Run};
-use serde::Serialize;
+use hangar_bay::{Follow, New, Size, Type};
+use hangar_proto::{Change, EnvironmentStatus, Limits, Reply, Request, Run};
+use hangar_types::Environment;
 
-use crate::bays::{confirm, connect, folder, list_terminals, print_table, progress, watch};
+use crate::bays::{confirm, folder, list_terminals, print_table, progress, watch};
+use crate::location::Location;
 use crate::session;
 
 /// The bay that someone without one is offered.
@@ -131,148 +131,116 @@ pub struct LimitOptions {
     cpus: Option<f64>,
 }
 
-/// An environment as programs read it. The format is stable.
-#[derive(Serialize)]
-struct Listed {
-    #[serde(rename = "bay")]
-    bay_name: String,
-    name: String,
-    folder: String,
-    status: EnvironmentStatus,
-    created: u64,
-    limits: Limits,
-}
-
-pub fn run(command: Command) -> Result<ExitCode> {
-    let bays = Bays::open()?;
+pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
     match command {
         Command::Create { name, dir, place } => {
-            if place.bay_name.is_none() && bays.list()?.is_empty() {
-                offer_bay(&bays)?;
+            if place.bay_name.is_none() && location.bays()?.is_empty() {
+                offer_bay(location)?;
             }
             let folder = dir.map(folder).unwrap_or_default();
-            change(&bays, &place, Request::CreateEnvironment { name, folder })?;
+            change(location, &place, Request::CreateEnvironment { name, folder })?;
         }
         Command::List { watch: true, .. } => {
-            watch(&bays, Follow::Environments, |found| {
-                Ok(found
-                    .into_iter()
-                    .flat_map(|bay| listed(bay.settings.name, bay.environments.into_iter().map(|(environment, _)| environment).collect()))
-                    .collect::<Vec<_>>())
+            watch(location, Follow::Environments, |found| {
+                found.into_iter().flat_map(|found| found.environments).map(|(environment, _)| environment).collect::<Vec<_>>()
             })?;
         }
-        Command::List { json, .. } => list(&bays, json)?,
-        Command::Start(named) => change_to(&bays, named, Change::Start)?,
-        Command::Stop(named) => change_to(&bays, named, Change::Stop)?,
-        Command::Freeze(named) => change_to(&bays, named, Change::Freeze)?,
-        Command::Thaw(named) => change_to(&bays, named, Change::Thaw)?,
+        Command::List { json, .. } => list(&location.environments()?, json)?,
+        Command::Start(named) => change_to(location, named, Change::Start)?,
+        Command::Stop(named) => change_to(location, named, Change::Stop)?,
+        Command::Freeze(named) => change_to(location, named, Change::Freeze)?,
+        Command::Thaw(named) => change_to(location, named, Change::Thaw)?,
         Command::Remove { named, yes } => {
             if !yes {
-                confirm("the environment with its containers and volumes, but not the bay's files", &named.name)?;
+                let what = "the environment with its containers and volumes, but not the bay's files";
+                confirm(&format!("{what}{}", location.described()), &named.name)?;
             }
-            change_to(&bays, named, Change::Remove)?;
+            change_to(location, named, Change::Remove)?;
         }
         Command::Run { named, dir, command } => {
-            let connection = connect(&bays, named.place.bay_name.as_deref())?.1;
+            let connection = location.connect(named.place.bay_name.as_deref())?.1;
             let size = session::terminal_size();
             let (environment, folder) = (Some(named.name), dir.map(folder));
             return session::run(connection, Run { environment, command, folder, variables: session::variables(size.is_some()), size });
         }
         Command::Shell { named: Named { name, place }, terminal, dir } => {
-            let connection = connect(&bays, place.bay_name.as_deref())?.1;
+            let connection = location.connect(place.bay_name.as_deref())?.1;
             let hint = |terminal: &str| format!("hangar shell {name} --terminal {terminal}");
             return session::shell(connection, Some(name.clone()), terminal, dir.map(folder), hint);
         }
-        Command::Terminals { named, json } => match ask(&bays, &named.place, Request::Terminals { environment: Some(named.name) })? {
+        Command::Terminals { named, json } => match ask(location, &named.place, Request::Terminals { environment: Some(named.name) })? {
             Reply::Terminals(terminals) => list_terminals(&terminals, json)?,
             _ => bail!("Unexpected answer from the bay"),
         },
         Command::Close { named, terminal } => {
-            ask(&bays, &named.place, Request::CloseTerminal { environment: Some(named.name), name: terminal })?;
+            ask(location, &named.place, Request::CloseTerminal { environment: Some(named.name), name: terminal })?;
         }
         Command::Limit { named, limits: LimitOptions { memory, cpus } } => {
             let limits = Limits { memory, processors: cpus };
-            change(&bays, &named.place, Request::LimitEnvironment { name: named.name, limits })?;
+            change(location, &named.place, Request::LimitEnvironment { name: named.name, limits })?;
         }
-        Command::Forward { named, ports } => forward(&bays, named, &ports)?,
+        Command::Forward { named, ports } => forward(location, named, &ports)?,
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn ask(bays: &Bays, place: &Place, request: Request) -> Result<Reply> {
-    connect(bays, place.bay_name.as_deref())?.1.ask(request, &mut progress)
+fn ask(location: &Location, place: &Place, request: Request) -> Result<Reply> {
+    location.connect(place.bay_name.as_deref())?.1.ask(request, &mut progress)
 }
 
 /// Also has this computer know of the bay's environments when the bay is stopped.
-fn change(bays: &Bays, place: &Place, request: Request) -> Result<()> {
-    let (name, connection) = connect(bays, place.bay_name.as_deref())?;
+fn change(location: &Location, place: &Place, request: Request) -> Result<()> {
+    let (name, connection) = location.connect(place.bay_name.as_deref())?;
     connection.ask(request, &mut progress)?;
-    bays.environments(&name, Status::Running)?;
-    Ok(())
+    location.remember(&name)
 }
 
-fn change_to(bays: &Bays, named: Named, change_to: Change) -> Result<()> {
-    change(bays, &named.place, Request::ChangeEnvironment { name: named.name, change: change_to })
+fn change_to(location: &Location, named: Named, change_to: Change) -> Result<()> {
+    change(location, &named.place, Request::ChangeEnvironment { name: named.name, change: change_to })
 }
 
-fn offer_bay(bays: &Bays) -> Result<()> {
+fn offer_bay(location: &Location) -> Result<()> {
+    let is_here = matches!(location, Location::Here(_));
     if !std::io::stdin().is_terminal() {
-        bail!("There is no bay yet, which holds environments. Make one with: hangar bay create {FIRST_BAY} --type vm (or container)");
+        let types = if is_here { " (or container)" } else { "" };
+        bail!("There is no bay yet, which holds environments. Make one with: hangar bay create {FIRST_BAY} --type vm{types}");
     }
-    eprintln!("There is no bay yet, which holds environments. One with Ubuntu can be made now, of either type:");
-    eprintln!("  vm         a virtual machine, which keeps what runs in it away from this computer");
-    eprintln!("  container  a privileged Docker container, which is lighter and prevents only accidents");
-    eprint!("Type: ");
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    let bay_type = match answer.trim() {
-        "vm" => Type::Vm,
-        "container" => Type::Container,
-        _ => bail!("No bay was made. For all choices, see: hangar bay create --help"),
+    let answer = |question: &str| -> Result<String> {
+        eprint!("{question}");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        Ok(answer.trim().to_owned())
     };
-    bays.create(FIRST_BAY, bay_type, "ubuntu", Size::default(), &[], &mut progress)
-}
-
-fn listed(bay_name: String, environments: Vec<EnvironmentInfo>) -> impl Iterator<Item = Listed> {
-    environments.into_iter().map(move |EnvironmentInfo { name, folder, status, created, limits }| Listed {
-        bay_name: bay_name.clone(),
-        name,
-        folder,
-        status,
-        created,
-        limits,
-    })
-}
-
-fn list(bays: &Bays, json: bool) -> Result<()> {
-    let found = thread::scope(|scope| {
-        let bays_and_threads: Vec<_> = bays
-            .list()?
-            .into_iter()
-            .map(|(settings, status)| {
-                let name = settings.name.clone();
-                (settings.name, scope.spawn(move || bays.environments(&name, status)))
-            })
-            .collect();
-        let mut found = vec![];
-        for (bay_name, thread) in bays_and_threads {
-            let environments = thread.join().map_err(|_| anyhow::anyhow!("Couldn't ask the bay {bay_name}"))??;
-            found.extend(listed(bay_name, environments));
+    let bay_type = if let Location::Server(remote) = location {
+        eprintln!("There is no bay yet on the server {}, which holds environments. One with Ubuntu can be made now.", remote.name);
+        (answer("Make it? [y/N] ")?.to_lowercase() == "y").then_some(Type::Vm)
+    } else {
+        eprintln!("There is no bay yet, which holds environments. One with Ubuntu can be made now, of either type:");
+        eprintln!("  vm         a virtual machine, which keeps what runs in it away from this computer");
+        eprintln!("  container  a privileged Docker container, which is lighter and prevents only accidents");
+        match answer("Type: ")?.as_str() {
+            "vm" => Some(Type::Vm),
+            "container" => Some(Type::Container),
+            _ => None,
         }
-        anyhow::Ok(found)
-    })?;
+    };
+    let Some(bay_type) = bay_type else { bail!("No bay was made. For all choices, see: hangar bay create --help") };
+    location.create(New { name: FIRST_BAY, bay_type, template: "ubuntu", size: Size::default(), folders: &[], user: None })
+}
+
+fn list(environments: &[Environment], json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string(&found)?);
+        println!("{}", serde_json::to_string(environments)?);
         return Ok(());
     }
-    let rows = found.into_iter().map(|listed| {
-        let status = match listed.status {
+    let rows = environments.iter().map(|environment| {
+        let status = match environment.status {
             EnvironmentStatus::Running => "running",
             EnvironmentStatus::Frozen => "frozen",
             EnvironmentStatus::Stopped => "stopped",
         };
-        [listed.name, status.into(), listed.bay_name, listed.folder]
+        [environment.name.clone(), status.into(), environment.bay.clone(), environment.folder.clone()]
     });
     print_table(["NAME", "STATUS", "BAY", "FOLDER"], rows.collect());
     Ok(())
@@ -286,7 +254,7 @@ fn ports(text: &str) -> Result<(u16, u16), String> {
     }
 }
 
-fn forward(bays: &Bays, named: Named, ports: &[(u16, u16)]) -> Result<()> {
+fn forward(location: &Location, named: Named, ports: &[(u16, u16)]) -> Result<()> {
     let mut listeners = vec![];
     for &(here, there) in ports {
         // Programs that look up `localhost` may try either.
@@ -300,7 +268,7 @@ fn forward(bays: &Bays, named: Named, ports: &[(u16, u16)]) -> Result<()> {
             }
         }
     }
-    let connection = connect(bays, named.place.bay_name.as_deref())?.1;
+    let connection = location.connect(named.place.bay_name.as_deref())?.1;
     for (here, there) in ports {
         eprintln!("localhost:{here} leads to port {there} of {}", named.name);
     }

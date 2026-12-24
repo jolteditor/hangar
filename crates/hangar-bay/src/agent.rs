@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result, bail};
 
@@ -32,11 +33,20 @@ impl Agent {
     }
 }
 
+/// This program's file. It stays the same when there is a new one in its place, if this was called before.
+pub fn program() -> Result<&'static Path> {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(program) = PROGRAM.get() {
+        return Ok(program);
+    }
+    let program = std::env::current_exe()?.canonicalize()?;
+    Ok(PROGRAM.get_or_init(|| program))
+}
+
 /// A part of Hangar that is a file of its own: beside this program, or where it is built, which `built` says for Cargo's
 /// target folder and profile.
 pub fn find(name: &str, built: impl FnOnce(&Path, &Path) -> PathBuf, how_to_build: &str) -> Result<PathBuf> {
-    let program = std::env::current_exe()?.canonicalize()?;
-    let folder = program.parent().context("This program is in no folder")?;
+    let folder = program()?.parent().context("This program is in no folder")?;
     let beside = folder.join(name);
     if beside.exists() {
         return Ok(beside);

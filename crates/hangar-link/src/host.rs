@@ -1,0 +1,104 @@
+//! What a server and its hosts say to each other, as JSON.
+//!
+//! There are two kinds of hosts. That of a machine makes room for bays: it has a process for each. That of a bay is this process,
+//! which has only the one. Both dial the server, and keep a connection on which it sends them [`Request`]s.
+//!
+//! A server and its hosts may be of different versions, so what is here may only gain something.
+
+use hangar_types::api::{Event, NewSize};
+use hangar_types::{Bay, Environment, Size};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Where hosts of machines dial, below the API's path, with the token that they got by joining.
+pub const HOST: &str = "/host/connection";
+
+/// Where hosts of bays dial, with the token that the server made for the bay.
+pub const BAY: &str = "/bay/connection";
+
+/// Where a host of a bay dials for each connection to the bay, followed by the connection's ID.
+pub const CONNECTIONS: &str = "/bay/connections/";
+
+/// `POST /hosts/join` with the code that an administrator got answers with [`Joined`].
+#[derive(Deserialize, Serialize)]
+pub struct Join {
+    pub code: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Joined {
+    pub name: String,
+    pub token: String,
+}
+
+/// Something for a host to do. It answers with [`Event`]s that have the same ID, also if it doesn't know the task.
+#[derive(Deserialize, Serialize)]
+pub struct Request {
+    pub id: u64,
+    /// A [`HostTask`] or a [`BayTask`].
+    pub task: Value,
+}
+
+/// What a host sends: about itself, or an answer.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FromHost {
+    Machine(Machine),
+    Bay(Report),
+    Answer { id: u64, event: Event },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Machine {
+    pub architecture: String,
+    /// In bytes.
+    pub memory: u64,
+    pub processors: u32,
+}
+
+/// A bay as it is now. None until it is made.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Report {
+    pub bay: Option<Bay>,
+    pub environments: Vec<Environment>,
+}
+
+/// For the host of a machine.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostTask {
+    /// Gets a template ready. A bay's host can't do that itself.
+    Prepare { template: String },
+    /// Starts the host of a new bay, which then dials the server with the token.
+    Add { id: String, token: String, size: Size },
+    /// Has the host of a bay be allowed what a VM of this size needs. What it is allowed already stays until it starts again.
+    Resize { id: String, size: Size },
+    /// Ends the host of a bay and what runs in the bay, and deletes its files. Done also if there is no such bay.
+    Remove { id: String },
+}
+
+/// For the host of a bay.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BayTask {
+    /// Makes the bay and starts it.
+    Create {
+        name: String,
+        template: String,
+        size: Size,
+        /// The name of the person's user in it.
+        user: String,
+    },
+    Rebuild {
+        template: Option<String>,
+    },
+    Resize(NewSize),
+    Start,
+    Stop,
+    /// Sends a [`Report`], as it does by itself after each change.
+    Report,
+    /// Dials the server for a connection to the bay, which is started if needed. Done when that has ended.
+    Connect {
+        connection: String,
+    },
+}

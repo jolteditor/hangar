@@ -1,18 +1,25 @@
 //! The `hangar` command.
 
+mod admin;
 mod bays;
 mod environments;
+mod location;
+mod servers;
 mod session;
 mod stats;
 
 use std::process::ExitCode;
 
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 /// Isolated environments for coding agents
 #[derive(Parser)]
 #[command(version, arg_required_else_help = true)]
 struct Cli {
+    /// What the command is about: `local` for this computer, or a server that you signed in to
+    #[arg(long, global = true, env = "HANGAR_SERVER", value_name = "SERVER")]
+    server: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -24,21 +31,55 @@ enum Command {
     Bay(bays::Command),
     #[command(flatten)]
     Environments(environments::Command),
-    /// Show what bays and environments use of this computer
+    /// Show what bays and environments use
     Stats(stats::Options),
+    /// Sign in to a server, for bays that are on its machines
+    Login(servers::Login),
+    /// End your session on a server
+    Logout {
+        /// The server, or the one in use if left out
+        name: Option<String>,
+        /// Also end those on other computers
+        #[arg(long)]
+        everywhere: bool,
+    },
+    /// Choose what commands are about: `local` for this computer, or a server
+    Use { name: String },
+    /// List this computer and the servers that you are signed in to
+    Servers {
+        /// Write JSON, for programs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change your password on a server
+    Password,
+    /// Manage a server
+    #[command(subcommand)]
+    Admin(admin::Command),
 }
 
 /// What Hangar itself exits with when it fails, so that it differs from what most programs exit with.
 const FAILED: u8 = 125;
 
+fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
+    match command {
+        Command::Bay(command) => return bays::run(command, &servers::location(server)?),
+        Command::Environments(command) => return environments::run(command, &servers::location(server)?),
+        Command::Stats(options) => return stats::run(options, &servers::location(server)?),
+        Command::Login(options) => servers::login(options)?,
+        Command::Logout { name, everywhere } => servers::logout(name.or_else(|| server.map(str::to_owned)), everywhere)?,
+        Command::Use { name } => servers::choose(&name)?,
+        Command::Servers { json } => servers::list(server, json)?,
+        Command::Password => servers::change_password(server)?,
+        Command::Admin(command) => return admin::run(command, server),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
-        Command::Bay(command) => bays::run(command),
-        Command::Environments(command) => environments::run(command),
-        Command::Stats(options) => stats::run(options),
-    };
-    result.unwrap_or_else(|error| {
-        eprintln!("hangar: {error:#}");
+    let Cli { server, command } = Cli::parse();
+    run(command, server.as_deref().filter(|server| !server.is_empty())).unwrap_or_else(|error| {
+        eprintln!("hangar: {}", bays::plain(&format!("{error:#}")));
         ExitCode::from(FAILED)
     })
 }

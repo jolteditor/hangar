@@ -1,0 +1,232 @@
+//! The host of one bay. It has nothing to do with the machine's other bays.
+
+use std::fs;
+use std::ops::ControlFlow;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use anyhow::{Context as _, Result, bail};
+use clap::Args;
+use hangar_bay::{Bays, Follow, New, Size, Type};
+use hangar_link::host::{BAY, BayTask, CONNECTIONS, FromHost, Report};
+use hangar_link::{Server, carry, write};
+use hangar_proto::User;
+use hangar_types::api::Opening;
+use hangar_types::{Bay, BayStatus, Environment};
+use nix::fcntl::{Flock, FlockArg};
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixStream;
+use tokio::runtime::Runtime;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::task::spawn_blocking;
+
+use crate::asked::{self, Answer, Told};
+
+/// How a host of a bay is told what it is for: a file in the bay's folder.
+pub const SETTINGS: &str = "host.json";
+
+/// Locked for as long as the bay's host runs.
+pub const LOCK: &str = "host.lock";
+
+/// The person's user in a bay has this ID, as the first one of a system does.
+const USER: u32 = 1000;
+
+#[derive(Args)]
+pub struct Options {
+    /// The bay's own folder
+    #[arg(long)]
+    folder: PathBuf,
+    /// The folder with templates and programs
+    #[arg(long)]
+    common: PathBuf,
+    /// A socket that leads to the server
+    #[arg(long)]
+    through: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Settings {
+    /// The server's address.
+    pub address: String,
+    pub token: String,
+}
+
+#[derive(Clone)]
+struct Host {
+    bays: Bays,
+    server: Server,
+    told: Told,
+    /// The environments as they were last heard of.
+    environments: Arc<Mutex<Vec<Environment>>>,
+    /// The process of the bay that answered last.
+    known: Arc<Mutex<Option<i32>>>,
+    /// How many tasks and connections there are.
+    busy: Arc<AtomicUsize>,
+}
+
+pub fn run(Options { folder, common, through }: Options) -> Result<()> {
+    let settings: Settings = serde_json::from_slice(&fs::read(folder.join(SETTINGS)).context("Couldn't read the bay's settings")?)?;
+    let lock = fs::File::create(folder.join(LOCK))?;
+    let _lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error).context("The bay has a host already")?;
+    let (sender, messages) = unbounded_channel();
+    let host = Host {
+        bays: Bays::open_in(&folder, &common)?,
+        server: Server::new(&settings.address, Some(settings.token))?.through(through),
+        told: Told(sender),
+        environments: Arc::default(),
+        known: Arc::default(),
+        busy: Arc::default(),
+    };
+    let build = build();
+    thread::spawn({
+        let host = host.clone();
+        move || host.watch(build)
+    });
+    Runtime::new()?.block_on(async move {
+        let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
+        let hello = || host.report().ok().map(FromHost::Bay);
+        let start = |task, answer| host.start(task, answer);
+        tokio::select! {
+            _ = asked::serve(&host.server, BAY, host.told.clone(), messages, hello, start) => {}
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        // The machine is about to shut down, or the bay to be removed.
+        let bays = host.bays.clone();
+        spawn_blocking(move || match only(&bays)? {
+            Some(bay) => bays.stop(&bay.name),
+            None => Ok(()),
+        })
+        .await?
+    })
+}
+
+/// Tells one build of this program from another, which may have taken its place.
+fn build() -> Option<(u64, u64)> {
+    let data = fs::metadata(hangar_bay::program().ok()?).ok()?;
+    Some((data.ino(), data.mtime() as u64))
+}
+
+/// The bay, if it has been made.
+fn only(bays: &Bays) -> Result<Option<Bay>> {
+    Ok(bays.list()?.into_iter().next())
+}
+
+impl Host {
+    /// Tells of each change to the bay. Ends this process when it can be replaced by one of a newer version, which who runs it does.
+    fn watch(&self, build: Option<(u64, u64)>) {
+        loop {
+            let mut last = None;
+            let watched = self.bays.watch(Follow::Environments, |found| {
+                let Some(found) = found.into_iter().next() else { return Ok(ControlFlow::Continue(())) };
+                let environments: Vec<_> = found.environments.into_iter().map(|(environment, _)| environment).collect();
+                *self.environments.lock().unwrap() = environments.clone();
+                let is_running = found.bay.status == BayStatus::Running;
+                let report = Report { bay: Some(found.bay), environments };
+                if last.as_ref() != Some(&report) {
+                    last = Some(report.clone());
+                    self.told.tell(FromHost::Bay(report));
+                }
+                if !is_running && self.busy.load(Ordering::SeqCst) == 0 && self::build() != build {
+                    log::info!("There is another version of this program, which takes over");
+                    std::process::exit(0);
+                }
+                Ok(ControlFlow::Continue(()))
+            });
+            if let Err(error) = watched {
+                log::error!("Couldn't follow the bay: {error:#}");
+            }
+            thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    fn report(&self) -> Result<Report> {
+        Ok(Report { bay: only(&self.bays)?, environments: self.environments.lock().unwrap().clone() })
+    }
+
+    /// The same, after having asked the bay.
+    fn report_now(&self) -> Result<Report> {
+        let Some(bay) = only(&self.bays)? else { return Ok(Report { bay: None, environments: vec![] }) };
+        let environments = self.bays.environments(&bay.name, bay.status)?;
+        *self.environments.lock().unwrap() = environments.clone();
+        Ok(Report { bay: Some(bay), environments })
+    }
+
+    fn start(&self, task: BayTask, answer: Answer) {
+        let host = self.clone();
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let result = match task {
+                BayTask::Connect { connection } => host.connect(&connection).await,
+                task => {
+                    let (host, answer) = (host.clone(), answer.clone());
+                    let done = spawn_blocking(move || {
+                        host.work(task, &mut |text| answer.progress(text))?;
+                        // So that who waits for the answer finds the bay as it is now.
+                        host.told.tell(FromHost::Bay(host.report_now()?));
+                        Ok(())
+                    });
+                    done.await.unwrap_or_else(|error| Err(error.into()))
+                }
+            };
+            answer.end(result);
+            host.busy.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    fn work(&self, task: BayTask, progress: &mut dyn FnMut(&str)) -> Result<()> {
+        if let BayTask::Create { name, template, size, user } = &task {
+            if only(&self.bays)?.is_some() {
+                bail!("The bay is there already");
+            }
+            let size = Size { memory: Some(size.memory), processors: Some(size.processors) };
+            let user = Some(User { name: user.clone(), id: USER });
+            return self.bays.create(New { name, bay_type: Type::Vm, template, size, folders: &[], user }, progress);
+        }
+        let name = self.name()?;
+        match task {
+            BayTask::Rebuild { template } => self.bays.rebuild(&name, template.as_deref(), progress),
+            BayTask::Resize(size) => self.bays.resize(&name, Size { memory: size.memory, processors: size.processors }).map(drop),
+            BayTask::Start => self.bays.start(&name, progress),
+            BayTask::Stop => self.bays.stop(&name),
+            BayTask::Create { .. } | BayTask::Report | BayTask::Connect { .. } => Ok(()),
+        }
+    }
+
+    fn name(&self) -> Result<String> {
+        Ok(only(&self.bays)?.context("The bay hasn't been made")?.name)
+    }
+
+    /// Dials the server for a connection to the bay, and carries it until it ends.
+    async fn connect(&self, connection: &str) -> Result<()> {
+        let mut socket = self.server.open(&format!("{CONNECTIONS}{connection}")).await?;
+        let (sender, mut progress) = unbounded_channel();
+        let host = self.clone();
+        let opening = spawn_blocking(move || {
+            let bay = only(&host.bays)?.context("The bay hasn't been made")?;
+            let stream = host.bays.open_connection(&bay.name, &host.known, &mut |text| drop(sender.send(text.to_owned())))?;
+            stream.set_nonblocking(true)?;
+            anyhow::Ok((stream, bay.architecture))
+        });
+        while let Some(text) = progress.recv().await {
+            write(&mut socket, &Opening::Progress(text)).await?;
+        }
+        match opening.await? {
+            Ok((stream, architecture)) => {
+                write(&mut socket, &Opening::Ready { architecture }).await?;
+                Ok(carry(socket, UnixStream::from_std(stream)?).await?)
+            }
+            Err(error) => write(&mut socket, &Opening::Failed(format!("{error:#}"))).await,
+        }
+    }
+}
+
+/// Whether the bay in this folder has a host.
+pub fn is_hosted(folder: &Path) -> bool {
+    let Ok(file) = fs::File::open(folder.join(LOCK)) else { return false };
+    Flock::lock(file, FlockArg::LockSharedNonblock).is_err()
+}

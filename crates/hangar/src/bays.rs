@@ -8,12 +8,14 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use hangar_bay::{Bays, Connection, Follow, Found, Settings, Size, Status, Type};
-use hangar_proto::{Reply, Request, Run, Shared, TerminalInfo};
+use hangar_bay::{Follow, Found, New, Size, Status, Type};
+use hangar_proto::{Reply, Request, Run};
+use hangar_types::{Bay, TerminalInfo};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde::Serialize;
 
 use crate::environments::memory;
+use crate::location::Location;
 use crate::session;
 
 #[derive(Subcommand)]
@@ -134,40 +136,7 @@ pub enum BayType {
     Container,
 }
 
-/// A bay as programs read it. The format is stable.
-#[derive(Serialize)]
-struct Listed {
-    name: String,
-    #[serde(rename = "type")]
-    bay_type: Type,
-    template: String,
-    status: Status,
-    created: u64,
-    /// None for a container, which uses what there is.
-    size: Option<ListedSize>,
-    /// Folders that it shares from its next start on.
-    shared: Vec<ListedShared>,
-}
-
-#[derive(Serialize)]
-struct ListedShared {
-    /// On this computer.
-    folder: String,
-    /// In the bay, with `~/` for its home.
-    path: String,
-    read_only: bool,
-}
-
-/// What a VM has from its next start on. One that runs may still have another.
-#[derive(Serialize)]
-struct ListedSize {
-    /// In bytes.
-    memory: u64,
-    processors: u8,
-}
-
-pub fn run(command: Command) -> Result<ExitCode> {
-    let bays = Bays::open()?;
+pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
     match command {
         Command::Create { name, from, bay_type, memory, cpus, share, share_read_only } => {
             let bay_type = match bay_type {
@@ -177,75 +146,76 @@ pub fn run(command: Command) -> Result<ExitCode> {
             };
             let share = share.into_iter().map(|folder| (folder, false));
             let folders: Vec<_> = share.chain(share_read_only.into_iter().map(|folder| (folder, true))).collect();
-            bays.create(&name, bay_type, &from, Size { memory, processors: cpus }, &folders, &mut progress)?;
+            let size = Size { memory, processors: cpus };
+            location.create(New { name: &name, bay_type, template: &from, size, folders: &folders, user: None })?;
         }
         Command::List { watch: true, .. } => {
-            watch(&bays, Follow::Bays, |found| found.into_iter().map(|bay| listed(bay.settings, bay.status)).collect::<Result<Vec<_>>>())?;
+            watch(location, Follow::Bays, |found| found.into_iter().map(|found| found.bay).collect::<Vec<_>>())?;
         }
-        Command::List { json, .. } => list(bays.list()?, json)?,
+        Command::List { json, .. } => list(&location.bays()?, json)?,
         Command::Resize { name, memory, cpus } => {
-            if bays.resize(&name, Size { memory, processors: cpus })? == Status::Running {
+            if location.resize(&name, Size { memory, processors: cpus })? == Status::Running {
                 eprintln!("The bay {name} keeps its old size until it is stopped and started again");
             }
         }
         Command::Share { name, folder, read_only } => {
-            if bays.share(&name, &folder, read_only)? == Status::Running {
+            if location.here()?.share(&name, &folder, read_only)? == Status::Running {
                 eprintln!("The bay {name} has the folder once it is stopped and started again");
             }
         }
         Command::Unshare { name, folder } => {
-            if bays.unshare(&name, &folder)? == Status::Running {
+            if location.here()?.unshare(&name, &folder)? == Status::Running {
                 eprintln!("The bay {name} has the folder until it is stopped and started again");
             }
         }
         Command::Rebuild { name, from, yes } => {
-            let name = bays.find(Some(&name))?;
+            let name = location.find(Some(&name))?;
             if !yes {
-                confirm("what is installed in the bay and all its files outside /home, and ends what runs in it", &name)?;
+                let what = "what is installed in the bay and all its files outside /home, and ends what runs in it";
+                confirm(&format!("{what}{}", location.described()), &name)?;
             }
-            bays.rebuild(&name, from.as_deref(), &mut progress)?;
+            location.rebuild(&name, from)?;
         }
-        Command::Start { name } => bays.start(&name, &mut progress)?,
-        Command::Stop { name } => bays.stop(&name)?,
+        Command::Start { name } => location.start(&name)?,
+        Command::Stop { name } => location.stop(&name)?,
         Command::Remove { name, yes } => {
-            let name = bays.find(Some(&name))?;
+            let name = location.find(Some(&name))?;
             if !yes {
-                confirm("the bay and all files in it, its home included", &name)?;
+                confirm(&format!("the bay and all files in it, its home included{}", location.described()), &name)?;
             }
-            bays.remove(&name)?;
+            location.remove(&name)?;
         }
         Command::Run { name, dir, command } => {
-            let connection = connect(&bays, name.as_deref())?.1;
+            let connection = location.connect(name.as_deref())?.1;
             let size = session::terminal_size();
             let run = Run { environment: None, command, folder: dir.map(folder), variables: session::variables(size.is_some()), size };
             return session::run(connection, run);
         }
         Command::Shell { name, terminal, dir } => {
-            let (name, connection) = connect(&bays, name.as_deref())?;
+            let (name, connection) = location.connect(name.as_deref())?;
             let hint = |terminal: &str| format!("hangar bay shell {name} --terminal {terminal}");
             return session::shell(connection, None, terminal, dir.map(folder), hint);
         }
         Command::Terminals { name, json } => {
-            match connect(&bays, name.as_deref())?.1.ask(Request::Terminals { environment: None }, &mut progress)? {
+            match location.connect(name.as_deref())?.1.ask(Request::Terminals { environment: None }, &mut progress)? {
                 Reply::Terminals(terminals) => list_terminals(&terminals, json)?,
                 _ => bail!("Unexpected answer from the bay"),
             }
         }
         Command::Close { name, terminal } => {
-            connect(&bays, Some(&name))?.1.ask(Request::CloseTerminal { environment: None, name: terminal }, &mut progress)?;
+            location.connect(Some(&name))?.1.ask(Request::CloseTerminal { environment: None, name: terminal }, &mut progress)?;
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
 pub fn progress(text: &str) {
-    eprintln!("{text}...");
+    eprintln!("{}...", plain(text));
 }
 
-pub fn connect(bays: &Bays, name: Option<&str>) -> Result<(String, Connection)> {
-    let name = bays.find(name)?;
-    let connection = bays.connect(&name, &mut progress)?;
-    Ok((name, connection))
+/// The text without what a terminal would take as commands. It may come from a server or a bay.
+pub fn plain(text: &str) -> String {
+    text.chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 /// The folder in the bay that the person means. Shells replace `~` by the home on this computer, for which
@@ -273,21 +243,12 @@ pub fn confirm(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn listed(Settings { name, bay_type, template, created, size, shared, .. }: Settings, status: Status) -> Result<Listed> {
-    let size = match bay_type {
-        Type::Vm => Some(size.resolve().map(|(memory, processors)| ListedSize { memory, processors })?),
-        Type::Container => None,
-    };
-    let shared = shared.into_iter().map(|Shared { folder, path, read_only }| ListedShared { folder, path, read_only });
-    Ok(Listed { name, bay_type, template, status, created, size, shared: shared.collect() })
-}
-
 /// Writes what `list` makes of the bays, and again each time that it is something else, until nobody reads it.
-pub fn watch<T: Serialize>(bays: &Bays, follow: Follow, list: impl Fn(Vec<Found>) -> Result<T>) -> Result<()> {
+pub fn watch<T: Serialize>(location: &Location, follow: Follow, list: impl Fn(Vec<Found>) -> T) -> Result<()> {
     let mut output = std::io::stdout().lock();
     let mut last = String::new();
-    bays.watch(follow, |found| {
-        let line = serde_json::to_string(&list(found)?)? + "\n";
+    location.watch(follow, |found| {
+        let line = serde_json::to_string(&list(found))? + "\n";
         if line != last {
             match output.write_all(line.as_bytes()).and_then(|()| output.flush()) {
                 Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(ControlFlow::Break(())),
@@ -304,23 +265,22 @@ pub fn watch<T: Serialize>(bays: &Bays, follow: Follow, list: impl Fn(Vec<Found>
     })
 }
 
-fn list(bays: Vec<(Settings, Status)>, json: bool) -> Result<()> {
-    let bays: Vec<_> = bays.into_iter().map(|(settings, status)| listed(settings, status)).collect::<Result<_>>()?;
+fn list(bays: &[Bay], json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string(&bays)?);
+        println!("{}", serde_json::to_string(bays)?);
         return Ok(());
     }
-    let rows = bays.iter().map(|listed| {
-        let status = match listed.status {
+    let rows = bays.iter().map(|bay| {
+        let status = match bay.status {
             Status::Running => "running",
             Status::Stopped => "stopped",
             Status::Unavailable => "unavailable",
         };
-        let bay_type = match listed.bay_type {
+        let bay_type = match bay.bay_type {
             Type::Vm => "vm",
             Type::Container => "container",
         };
-        [listed.name.clone(), status.into(), bay_type.into(), listed.template.clone()]
+        [bay.name.clone(), status.into(), bay_type.into(), bay.template.clone()]
     });
     print_table(["NAME", "STATUS", "TYPE", "FROM"], rows.collect());
     Ok(())
@@ -331,17 +291,15 @@ pub fn list_terminals(terminals: &[TerminalInfo], json: bool) -> Result<()> {
         println!("{}", serde_json::to_string(terminals)?);
         return Ok(());
     }
-    let rows = terminals.iter().map(|terminal| {
-        // It is whatever a program wrote.
-        let title = terminal.title.chars().filter(|c| !c.is_control()).collect();
-        [terminal.name.clone(), terminal.clients.to_string(), title]
-    });
+    let rows = terminals.iter().map(|terminal| [terminal.name.clone(), terminal.clients.to_string(), terminal.title.clone()]);
     print_table(["NAME", "ATTACHED", "TITLE"], rows.collect());
     Ok(())
 }
 
 pub fn print_table<const N: usize>(head: [&str; N], rows: Vec<[String; N]>) {
-    let rows: Vec<_> = std::iter::once(head.map(str::to_owned)).chain(rows).collect();
+    // Some of it is whatever a program or a server wrote.
+    let one_line = |cell: String| plain(&cell).replace(['\n', '\t'], " ");
+    let rows: Vec<_> = std::iter::once(head.map(str::to_owned)).chain(rows).map(|row| row.map(one_line)).collect();
     let widths: [usize; N] = std::array::from_fn(|i| rows.iter().map(|row| row[i].chars().count()).max().unwrap_or(0));
     for row in rows {
         let line: String = row.iter().zip(widths).map(|(cell, width)| format!("{cell:width$}  ")).collect();

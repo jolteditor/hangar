@@ -1,0 +1,177 @@
+//! What a server is asked and answers over HTTPS, below [`PATH`]. Requests carry the token of a session, as a bearer token.
+//!
+//! What takes longer, such as making a bay, answers with an [`Event`] on each line, and with empty lines in between.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Bay, BayType, Environment};
+
+pub const PATH: &str = "/api/v1";
+
+/// The answer to a request that failed.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Failure {
+    /// For the person to read.
+    pub error: String,
+}
+
+/// How something goes that takes a while. The last one is either of the other two.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    /// What is being done, for the person who waits.
+    Progress(String),
+    Done,
+    /// Why it failed.
+    Failed(String),
+}
+
+/// `POST /sign-in` answers with a [`Session`].
+#[derive(Clone, Deserialize, Serialize)]
+pub struct SignIn {
+    pub name: String,
+    pub password: String,
+    /// Names the computer, for the person to know the session by.
+    pub computer: String,
+}
+
+/// `POST /sign-in/code` answers with a [`Session`]. The code is one that an administrator passed on, and works once.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Redeem {
+    pub code: String,
+    /// The password that the person chose.
+    pub password: String,
+    pub computer: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Session {
+    pub token: String,
+    pub person: Person,
+}
+
+/// `GET /me`, and of everyone for administrators: `GET /people`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Person {
+    pub name: String,
+    pub is_admin: bool,
+    /// Someone who isn't can't sign in, and their bays stay.
+    pub is_enabled: bool,
+    /// Whether they have chosen a password yet.
+    pub has_password: bool,
+    /// In seconds since 1970.
+    pub created: u64,
+}
+
+/// `POST /sign-out`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SignOut {
+    /// Ends all sessions of the person.
+    pub everywhere: bool,
+}
+
+/// `PUT /me/password`. Ends the person's other sessions.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ChangePassword {
+    pub old: String,
+    pub new: String,
+}
+
+/// `GET /bays`: what the person has. `GET /bays/watch` is a WebSocket with it as text, now and after each change.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Everything {
+    pub bays: Vec<Bay>,
+    pub environments: Vec<Environment>,
+}
+
+/// `POST /bays`. Answers with events.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NewBay {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub bay_type: BayType,
+    pub template: String,
+    #[serde(default)]
+    pub size: NewSize,
+}
+
+/// `GET /bays/{name}/connection` is a WebSocket. It starts with these as text, until the last one, which is either of the other two.
+/// After that, binary messages carry the bytes of a connection to the bay's agent. An empty one says that no more come from there.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Opening {
+    /// What is being done, for the person who waits.
+    Progress(String),
+    /// The bay runs, and has a processor of this architecture.
+    Ready { architecture: String },
+    /// Why there is no connection.
+    Failed(String),
+}
+
+/// What a VM is to have. The server decides on what isn't given. Also `PUT /bays/{name}/size`, which changes what is given.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct NewSize {
+    /// In bytes.
+    pub memory: Option<u64>,
+    pub processors: Option<u8>,
+}
+
+/// `POST /bays/{name}/rebuild`. Answers with events.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Rebuild {
+    /// What the bay was made from if none is given.
+    pub template: Option<String>,
+}
+
+/// `POST /people`, for administrators. Answers with a [`Code`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NewPerson {
+    pub name: String,
+    #[serde(default)]
+    pub is_admin: bool,
+}
+
+/// `PATCH /people/{name}`, for administrators.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct ChangePerson {
+    pub is_admin: Option<bool>,
+    pub is_enabled: Option<bool>,
+}
+
+/// Lets one person choose their password, or one machine join, once. For people, `POST /people/{name}/code` makes a new one.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Code {
+    pub code: String,
+    /// In seconds since 1970.
+    pub expires: u64,
+}
+
+/// `POST /hosts`, for administrators. Answers with a [`Code`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NewHost {
+    pub name: String,
+}
+
+/// A machine that runs bays: `GET /hosts`, for administrators.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Host {
+    pub name: String,
+    pub is_connected: bool,
+    /// None until it has been connected. In bytes.
+    pub memory: Option<u64>,
+    pub processors: Option<u32>,
+    pub architecture: Option<String>,
+    /// How many bays are on it.
+    pub bays: u32,
+}
+
+/// Someone's bay: `GET /all-bays`, for administrators.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OwnedBay {
+    /// The name of the person whom it belongs to.
+    pub owner: String,
+    /// The name of the host that it is on.
+    pub host: String,
+    #[serde(flatten)]
+    pub bay: Bay,
+}

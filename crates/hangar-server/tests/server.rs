@@ -1,0 +1,779 @@
+//! Runs a server with a real database, and uses it with the `hangar` command. The tests in `bays` also run a host with real VMs, not
+//! confined, and that in `confined` one that is. Hangar's other parts have to be built first, as for the tests of `hangar`:
+//!
+//! ```sh
+//! cargo build && cargo test -p hangar-server -- --ignored    # or only `people::` or `bays::`
+//! cargo test -p hangar-server --config 'target."cfg(unix)".runner="sudo -E"' -- --ignored confined::    # Linux only
+//! ```
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const PASSWORD: &str = "correct horse battery staple";
+
+/// How long anything here may take.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Another of Hangar's programs.
+fn program(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_BIN_EXE_hangar-server")).with_file_name(name);
+    assert!(path.exists(), "Build {name} first");
+    path
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < PATIENCE, "It never came to this: {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A new database in a container that all tests share. It ends with this process.
+fn database() -> String {
+    static CONTAINER: OnceLock<(String, u16)> = OnceLock::new();
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let (container, port) = CONTAINER.get_or_init(|| {
+        let name = format!("hangar-test-database-{}", std::process::id());
+        // It reads until this process has gone.
+        let script = "docker-entrypoint.sh postgres -c fsync=off -c max_connections=500 > /dev/null 2>&1 & cat";
+        let mut command = Command::new("docker");
+        command.args(["run", "--rm", "--interactive", "--name", &name, "--env", "POSTGRES_HOST_AUTH_METHOD=trust"]);
+        command.args(["--publish", "127.0.0.1::5432", "postgres:18-alpine", "sh", "-c", script]);
+        std::mem::forget(command.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
+        wait_until("the database runs", || {
+            let ready =
+                Command::new("docker").args(["exec", &name, "pg_isready", "--host", "127.0.0.1", "--username", "postgres"]).output();
+            ready.unwrap().status.success()
+        });
+        let port = Command::new("docker").args(["port", &name, "5432"]).output().unwrap();
+        (name, text(&port.stdout).trim().rsplit(':').next().unwrap().parse().unwrap())
+    });
+    let name = format!("test{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let made = Command::new("docker").args(["exec", container, "createdb", "--username", "postgres", &name]).status().unwrap();
+    assert!(made.success());
+    format!("postgres://postgres@127.0.0.1:{port}/{name}")
+}
+
+/// A server that ends with the test.
+struct Server {
+    folder: TempDir,
+    database: String,
+    port: u16,
+    child: Child,
+}
+
+impl Server {
+    fn start() -> Self {
+        let folder = tempfile::Builder::new().prefix("server-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let database = database();
+        let (child, port) = Self::run(&folder, &database, 0);
+        Self { folder, database, port, child }
+    }
+
+    fn run(folder: &TempDir, database: &str, port: u16) -> (Child, u16) {
+        let log = folder.path().join("server.log");
+        let output = File::create(&log).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hangar-server"));
+        command.args(["--listen", &format!("127.0.0.1:{port}"), "--database", database]);
+        let child = command.stdout(output.try_clone().unwrap()).stderr(output).spawn().unwrap();
+        let mut found = 0;
+        wait_until("the server listens", || {
+            let log = fs::read_to_string(&log).unwrap();
+            let address = log.lines().find_map(|line| line.split("Listening on 127.0.0.1:").nth(1));
+            found = address.map_or(0, |port| port.trim().parse().unwrap());
+            found != 0
+        });
+        // It is told after that.
+        thread::sleep(Duration::from_millis(100));
+        (child, found)
+    }
+
+    fn end(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    fn start_again(&mut self) {
+        self.end();
+        (self.child, self.port) = Self::run(&self.folder, &self.database, self.port);
+    }
+
+    fn address(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.folder.path().join("server.log")).unwrap()
+    }
+
+    /// The code that it told for the first administrator, if it did.
+    fn first_code(&self) -> Option<String> {
+        self.log().split("--code ").nth(1).map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+    }
+
+    /// The first administrator.
+    fn admin(&self) -> Person {
+        let person = self.nobody();
+        person.redeem(&self.first_code().unwrap(), PASSWORD);
+        person
+    }
+
+    /// Someone who hasn't signed in.
+    fn nobody(&self) -> Person {
+        let home = tempfile::tempdir_in(self.folder.path()).unwrap();
+        Person { home, address: self.address() }
+    }
+
+    /// Someone whom the administrator has added.
+    fn person(&self, admin: &Person, name: &str) -> Person {
+        let person = self.nobody();
+        person.redeem(&code(&admin.succeed(&["admin", "user", "add", name])), PASSWORD);
+        person
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if thread::panicking() {
+            eprintln!("The server's log:\n{}", self.log());
+        }
+    }
+}
+
+/// The code in what the command wrote.
+fn code(output: &str) -> String {
+    output.split("--code ").nth(1).unwrap().split_whitespace().next().unwrap().to_owned()
+}
+
+/// Someone with a computer of their own.
+struct Person {
+    home: TempDir,
+    address: String,
+}
+
+impl Person {
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(program("hangar"));
+        command.env("HANGAR_HOME", self.home.path()).env_remove("HANGAR_SERVER").args(arguments).stdin(Stdio::null());
+        command
+    }
+
+    fn with_input(&self, arguments: &[&str], input: &str) -> Output {
+        let mut child = self.command(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut to = child.stdin.take().unwrap();
+        thread::scope(|scope| {
+            // It may end without having read it.
+            scope.spawn(move || drop(to.write_all(input.as_bytes())));
+            child.wait_with_output().unwrap()
+        })
+    }
+
+    fn succeed(&self, arguments: &[&str]) -> String {
+        let output = self.command(arguments).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {}", text(&output.stderr));
+        text(&output.stdout)
+    }
+
+    /// What it says when it fails, which it has to.
+    fn fail(&self, arguments: &[&str]) -> String {
+        let output = self.command(arguments).output().unwrap();
+        assert!(!output.status.success(), "{arguments:?} succeeded");
+        text(&output.stderr)
+    }
+
+    fn json(&self, arguments: &[&str]) -> Value {
+        serde_json::from_str(&self.succeed(arguments)).unwrap()
+    }
+
+    fn redeem(&self, code: &str, password: &str) {
+        let output = self.with_input(&["login", &self.address, "--name", "test", "--code", code], password);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+
+    fn sign_in(&self, name: &str, password: &str) -> Output {
+        self.with_input(&["login", &self.address, "--name", "test", "--user", name], password)
+    }
+
+    /// The names in a list that the command writes as JSON.
+    fn names(&self, arguments: &[&str]) -> Vec<String> {
+        let list = self.json(arguments);
+        list.as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect()
+    }
+}
+
+/// A machine that runs bays for the server, and ends with the test.
+struct Host {
+    data: TempDir,
+    child: Child,
+}
+
+impl Host {
+    fn join(server: &Server, admin: &Person, name: &str) -> Self {
+        let data = tempfile::Builder::new().prefix("host-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        for name in ["templates", "programs"] {
+            // Those of the tests of `hangar`, as they take a while to make.
+            let shared = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            fs::create_dir_all(&shared).unwrap();
+            symlink(shared, data.path().join(name)).unwrap();
+        }
+        let output = admin.succeed(&["admin", "host", "add", name]);
+        let code = output.split(&server.address()).nth(1).unwrap().split_whitespace().next().unwrap();
+        let joined = Command::new(program("hangar-host")).args(["join", &server.address(), code, "--data"]).arg(data.path()).output();
+        let joined = joined.unwrap();
+        assert!(joined.status.success(), "{}", text(&joined.stderr));
+        let child = Self::run(&data);
+        let host = Self { data, child };
+        host.wait(admin, name);
+        host
+    }
+
+    fn run(data: &TempDir) -> Child {
+        let log = File::options().create(true).append(true).open(data.path().join("host.log")).unwrap();
+        let mut command = Command::new(program("hangar-host"));
+        command.args(["run", "--unconfined", "--data"]).arg(data.path());
+        command.stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap()
+    }
+
+    fn wait(&self, admin: &Person, name: &str) {
+        wait_until("the host is connected", || {
+            let hosts = admin.json(&["admin", "host", "list", "--json"]);
+            hosts.as_array().unwrap().iter().any(|host| host["name"] == name && host["is_connected"] == true)
+        });
+    }
+
+    /// Ends it, and with it the bays.
+    fn end(&mut self) {
+        Command::new("kill").arg(self.child.id().to_string()).status().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    /// The folders of bays.
+    fn bays(&self) -> usize {
+        fs::read_dir(self.data.path().join("bays")).unwrap().filter(|file| file.as_ref().unwrap().path().is_dir()).count()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            self.end();
+        }
+        if thread::panicking() {
+            eprintln!("The host's log:\n{}", fs::read_to_string(self.data.path().join("host.log")).unwrap());
+        }
+    }
+}
+
+mod people {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn the_first_administrator_needs_the_servers_code() {
+        let mut server = Server::start();
+        let first = server.first_code().unwrap();
+        // It wasn't used, so there is another.
+        server.start_again();
+        let code = server.first_code().unwrap();
+        let person = server.nobody();
+        let login = |code: &str, password: &str| {
+            let output = person.with_input(&["login", &server.address(), "--name", "test", "--code", code], password);
+            (output.status.success(), text(&output.stderr))
+        };
+        assert!(login(&first, PASSWORD).1.contains("The code is wrong"));
+        assert!(login(&code, "too short").1.contains("15 characters"));
+        assert!(login(&code, "passwordpassword").1.contains("easy to guess"));
+        assert!(login(&code.to_uppercase(), PASSWORD).0);
+        assert!(login(&code, PASSWORD).1.contains("The code is wrong"));
+        let me = person.json(&["admin", "user", "list", "--json"]);
+        assert_eq!((&me[0]["name"], &me[0]["is_admin"]), (&"admin".into(), &true.into()));
+        server.start_again();
+        assert_eq!(server.first_code(), None);
+        // The session is still good.
+        person.succeed(&["list"]);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn people_sign_in_with_their_passwords() {
+        let server = Server::start();
+        let admin = server.admin();
+        let ana = server.person(&admin, "ana");
+        assert!(text(&ana.sign_in("ana", "correct horse battery stable").stderr).contains("The name or the password is wrong"));
+        assert!(text(&ana.sign_in("nobody", PASSWORD).stderr).contains("The name or the password is wrong"));
+        assert!(ana.sign_in("Ana", PASSWORD).status.success());
+
+        // Another computer is signed out when the password changes, and this one stays.
+        let laptop = server.nobody();
+        assert!(laptop.sign_in("ana", PASSWORD).status.success());
+        let new = "seven purple umbrellas dancing";
+        assert!(text(&ana.with_input(&["password"], &format!("wrong\n{new}\n")).stderr).contains("The old password is wrong"));
+        assert!(ana.with_input(&["password"], &format!("{PASSWORD}\n{new}\n")).status.success());
+        ana.succeed(&["list"]);
+        assert!(laptop.fail(&["list"]).contains("Sign in with: hangar login"));
+        assert!(!laptop.sign_in("ana", PASSWORD).status.success());
+        assert!(laptop.sign_in("ana", new).status.success());
+
+        ana.succeed(&["logout", "--everywhere"]);
+        assert!(laptop.fail(&["list"]).contains("Sign in with"));
+        // Commands are about this computer again.
+        assert_eq!(ana.succeed(&["list", "--json"]).trim(), "[]");
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn administrators_manage_people() {
+        let server = Server::start();
+        let admin = server.admin();
+        let ana = server.person(&admin, "ana");
+        assert!(ana.fail(&["admin", "user", "list"]).contains("Only an administrator"));
+        assert!(admin.fail(&["admin", "user", "add", "ana"]).contains("already someone named ana"));
+        for name in ["root", "Ana", "-ana", "a b", ""] {
+            admin.fail(&["admin", "user", "add", "--", name]);
+        }
+
+        // Somebody has to stay who can manage the server, and someone without a password can't.
+        for command in ["disable", "demote", "remove"] {
+            assert!(admin.fail(&["admin", "user", command, "admin"]).contains("another administrator first"));
+        }
+        admin.succeed(&["admin", "user", "add", "ben", "--admin"]);
+        assert!(admin.fail(&["admin", "user", "demote", "admin"]).contains("another administrator first"));
+        admin.succeed(&["admin", "user", "promote", "ana"]);
+        ana.succeed(&["admin", "user", "demote", "admin"]);
+        assert!(admin.fail(&["admin", "user", "list"]).contains("Only an administrator"));
+
+        // Someone who is turned off is signed out at once, and can't come back until they are turned on.
+        ana.succeed(&["admin", "user", "disable", "admin"]);
+        assert!(admin.fail(&["list"]).contains("Sign in with"));
+        assert!(!admin.sign_in("admin", PASSWORD).status.success());
+        ana.succeed(&["admin", "user", "enable", "admin"]);
+        assert!(admin.sign_in("admin", PASSWORD).status.success());
+
+        // A forgotten password is replaced with a code, which ends the sessions that there are.
+        let code = code(&ana.succeed(&["admin", "user", "code", "admin"]));
+        admin.succeed(&["list"]);
+        server.nobody().redeem(&code, "seven purple umbrellas dancing");
+        assert!(admin.fail(&["list"]).contains("Sign in with"));
+
+        ana.succeed(&["admin", "user", "remove", "ben"]);
+        assert_eq!(ana.names(&["admin", "user", "list", "--json"]), ["admin", "ana"]);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_locked_out_administrator_is_let_in_where_the_server_is() {
+        let server = Server::start();
+        let admin = server.admin();
+        let output = Command::new(env!("CARGO_BIN_EXE_hangar-server"))
+            .args(["recover", "admin", "--database", &server.database, "--address", &server.address()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        server.nobody().redeem(&code(&text(&output.stdout)), "seven purple umbrellas dancing");
+        // The server is another process, and finds out by the next request.
+        assert!(admin.fail(&["list"]).contains("Sign in with"));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn guessing_gets_slow() {
+        let server = Server::start();
+        let admin = server.admin();
+        server.person(&admin, "ana");
+        let attacker = server.nobody();
+        let answers: Vec<_> = (0..7).map(|_| text(&attacker.sign_in("ana", "not the right password").stderr)).collect();
+        assert!(answers[..5].iter().all(|answer| answer.contains("is wrong")), "{answers:?}");
+        assert!(answers[5..].iter().any(|answer| answer.contains("too many attempts")), "{answers:?}");
+        // Others aren't held up.
+        assert!(server.nobody().sign_in("admin", PASSWORD).status.success());
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn commands_are_about_the_server_in_use() {
+        let (one, two) = (Server::start(), Server::start());
+        let person = one.admin();
+        let output = person.with_input(&["login", &two.address(), "--name", "test", "--code", "x"], PASSWORD);
+        assert!(text(&output.stderr).contains("Another server is called test already"));
+        let output = person.with_input(&["login", &two.address(), "--name", "two", "--code", &two.first_code().unwrap()], PASSWORD);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        person.succeed(&["admin", "user", "add", "only-on-two"]);
+
+        let count = |arguments: &[&str]| person.names(&[&["admin", "user", "list", "--json"], arguments].concat()).len();
+        assert_eq!((count(&[]), count(&["--server", "test"])), (2, 1));
+        person.succeed(&["use", "test"]);
+        assert_eq!((count(&[]), count(&["--server", "two"])), (1, 2));
+        let mut command = person.command(&["servers", "--json"]);
+        let servers: Value = serde_json::from_slice(&command.env("HANGAR_SERVER", "two").output().unwrap().stdout).unwrap();
+        let in_use: Vec<_> = servers.as_array().unwrap().iter().map(|server| (&server["name"], &server["in_use"])).collect();
+        assert_eq!(in_use, [(&"local".into(), &false.into()), (&"test".into(), &false.into()), (&"two".into(), &true.into())]);
+
+        person.succeed(&["use", "local"]);
+        assert!(person.fail(&["admin", "user", "list"]).contains("Say which with --server"));
+        assert!(person.fail(&["use", "three"]).contains("You aren't signed in to a server named three"));
+        person.succeed(&["use", "two"]);
+        person.succeed(&["logout"]);
+        assert_eq!(person.names(&["servers", "--json"]), ["local", "test"]);
+        // Nobody else can read the sessions.
+        let file = fs::metadata(person.home.path().join("servers.json")).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&file.permissions()) & 0o777, 0o600);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn passwords_go_nowhere_without_encryption() {
+        let server = Server::start();
+        let person = server.nobody();
+        let output = person.with_input(&["login", "http://hangar.example.com", "--user", "ana"], PASSWORD);
+        assert!(text(&output.stderr).contains("isn't encrypted"));
+    }
+
+    /// Elsewhere, the command asks the system whom to trust, which a test can't change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_certificate_has_to_be_trusted() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+        let openssl = |arguments: &str| {
+            let arguments = arguments.split(' ').map(|word| if word.ends_with(".pem") { path(word) } else { word.to_owned() });
+            let output = Command::new("openssl").args(arguments).output().unwrap();
+            assert!(output.status.success(), "{}", text(&output.stderr));
+        };
+        openssl("req -x509 -newkey rsa:2048 -nodes -subj /CN=authority -keyout authority-key.pem -out authority.pem");
+        openssl(
+            "req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+                 -addext basicConstraints=critical,CA:FALSE -CA authority.pem -CAkey authority-key.pem -keyout key.pem -out certificate.pem"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_str(),
+        );
+        let mut server = Server::start();
+        server.end();
+        let log = File::create(server.folder.path().join("server.log")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hangar-server"));
+        command.args(["--listen", &format!("127.0.0.1:{}", server.port), "--database", &server.database]);
+        command.args(["--certificate", &path("certificate.pem"), "--key", &path("key.pem")]);
+        server.child = command.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
+        wait_until("the server tells a code", || server.first_code().is_some());
+
+        let person = server.nobody();
+        let code = server.first_code().unwrap();
+        let login = |trusted: Option<&str>| {
+            let mut command = person.command(&["login", &format!("https://localhost:{}", server.port), "--code", &code]);
+            command.stdin(Stdio::piped()).stderr(Stdio::piped());
+            if let Some(trusted) = trusted {
+                command.env("SSL_CERT_FILE", path(trusted));
+            }
+            let mut child = command.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(PASSWORD.as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        assert!(text(&login(None).stderr).contains("Couldn't reach the server"));
+        let output = login(Some("authority.pem"));
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        // A connection that stays is encrypted in another way than a request.
+        let mut watched = person.command(&["bay", "list", "--json", "--watch"]);
+        let mut watched = watched.env("SSL_CERT_FILE", path("authority.pem")).stdout(Stdio::piped()).spawn().unwrap();
+        assert_eq!(BufReader::new(watched.stdout.take().unwrap()).lines().next().unwrap().unwrap(), "[]");
+        watched.kill().unwrap();
+        watched.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_host_joins_once() {
+        let server = Server::start();
+        let admin = server.admin();
+        assert!(admin.fail(&["bay", "create", "work", "--type", "vm"]).contains("No host is connected"));
+        assert!(admin.fail(&["bay", "create", "work", "--type", "container"]).contains("only bays that are VMs"));
+        let output = admin.succeed(&["admin", "host", "add", "box"]);
+        let code = output.split(&server.address()).nth(1).unwrap().split_whitespace().next().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let join = || {
+            let mut command = Command::new(program("hangar-host"));
+            command.args(["join", &server.address(), code, "--data"]).arg(folder.path()).output().unwrap()
+        };
+        assert!(join().status.success());
+        assert!(text(&join().stderr).contains("The code is wrong"));
+        assert_eq!(admin.json(&["admin", "host", "list", "--json"])[0]["is_connected"], false);
+        admin.succeed(&["admin", "host", "remove", "box"]);
+        assert_eq!(admin.names(&["admin", "host", "list", "--json"]), [""; 0]);
+    }
+}
+
+mod bays {
+    use super::*;
+
+    fn create(person: &Person, name: &str) {
+        person.succeed(&["bay", "create", name, "--type", "vm", "--memory", "2G", "--cpus", "2"]);
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn a_bay_on_a_server_is_like_one_here() {
+        let server = Server::start();
+        let admin = server.admin();
+        let host = Host::join(&server, &admin, "box");
+        let ana = server.person(&admin, "ana");
+        create(&ana, "work");
+        assert_eq!(ana.succeed(&["bay", "run", "work", "--", "sh", "-c", "whoami; hostname"]), "ana\nwork\n");
+        assert!(ana.fail(&["bay", "create", "work", "--type", "vm"]).contains("already a bay named work"));
+
+        // Programs run as if they were here.
+        let output = ana.with_input(&["bay", "run", "--", "sh", "-c", "cat; echo error >&2; exit 7"], "input");
+        assert_eq!((text(&output.stdout), text(&output.stderr), output.status.code()), ("input".into(), "error\n".into(), Some(7)));
+        let many = "0123456789abcde\n".repeat(1 << 20);
+        assert!(ana.with_input(&["bay", "run", "--", "cat"], &many).stdout == many.as_bytes());
+
+        ana.succeed(&["create", "api"]);
+        assert_eq!(ana.names(&["list", "--json"]), ["api"]);
+        let stats = ana.json(&["stats", "--json"]);
+        assert!(stats[0]["usage"]["memory"].as_u64().unwrap() > 0 && stats[0]["environments"][0]["name"] == "api", "{stats}");
+        assert!(ana.fail(&["bay", "share", "work", "/usr/share"]).contains("can't share folders of this computer"));
+
+        // A stopped bay is started when it is needed.
+        ana.succeed(&["bay", "resize", "work", "--cpus", "1"]);
+        ana.succeed(&["bay", "stop", "work"]);
+        let bays = ana.json(&["bay", "list", "--json"]);
+        assert_eq!((&bays[0]["status"], &bays[0]["size"]["processors"]), (&"stopped".into(), &1.into()));
+        assert_eq!(ana.json(&["list", "--json"])[0]["status"], "stopped");
+        assert_eq!(ana.succeed(&["bay", "run", "--", "nproc"]), "1\n");
+
+        // A new system keeps the homes.
+        ana.succeed(&["bay", "run", "--", "sh", "-c", "touch ~/kept; sudo touch /opt/gone"]);
+        ana.succeed(&["bay", "rebuild", "work", "--yes"]);
+        assert_eq!(ana.succeed(&["bay", "run", "--", "sh", "-c", "ls ~ /opt"]).matches("kept").count(), 1);
+        assert!(!ana.succeed(&["bay", "run", "--", "ls", "/opt"]).contains("gone"));
+
+        ana.succeed(&["bay", "remove", "work", "--yes"]);
+        assert_eq!((ana.names(&["bay", "list", "--json"]).len(), host.bays()), (0, 0));
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn people_have_only_their_own_bays() {
+        let server = Server::start();
+        let admin = server.admin();
+        let host = Host::join(&server, &admin, "box");
+        let (ana, ben) = (server.person(&admin, "ana"), server.person(&admin, "ben"));
+        thread::scope(|scope| {
+            for person in [&ana, &ben] {
+                scope.spawn(|| create(person, "work"));
+            }
+        });
+        for (person, name) in [(&ana, "ana\n"), (&ben, "ben\n")] {
+            assert_eq!(person.succeed(&["bay", "run", "work", "--", "whoami"]), name);
+        }
+        ana.succeed(&["bay", "run", "--", "sh", "-c", "echo secret > ~/file"]);
+        ben.fail(&["bay", "run", "--", "sh", "-c", "cat ~/file"]);
+
+        // An administrator sees them and can stop and remove them, but can't get in.
+        assert!(admin.fail(&["bay", "run", "work", "--", "true"]).contains("no bay named work"));
+        assert!(admin.succeed(&["admin", "bay", "list"]).contains("ana/work"));
+        assert!(ana.fail(&["admin", "bay", "list"]).contains("Only an administrator"));
+        admin.succeed(&["admin", "bay", "stop", "ben/work"]);
+        assert_eq!(ben.json(&["bay", "list", "--json"])[0]["status"], "stopped");
+        assert!(admin.fail(&["admin", "user", "remove", "ben"]).contains("still has bays: work"));
+        assert!(admin.fail(&["admin", "host", "remove", "box"]).contains("still has bays"));
+        admin.succeed(&["admin", "bay", "remove", "ben/work", "--yes"]);
+        admin.succeed(&["admin", "user", "remove", "ben"]);
+        assert_eq!(host.bays(), 1);
+
+        // What someone runs ends with their account.
+        let mut running = ana.command(&["bay", "run", "work", "--", "sleep", "1000"]).spawn().unwrap();
+        wait_until("the program runs", || ana.command(&["bay", "run", "work", "--", "pgrep", "sleep"]).output().unwrap().status.success());
+        admin.succeed(&["admin", "user", "disable", "ana"]);
+        wait_until("the connection has ended", || running.try_wait().unwrap().is_some());
+        assert_eq!(admin.json(&["admin", "bay", "list", "--json"])[0]["owner"], "ana");
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn bays_go_on_without_the_server() {
+        let mut server = Server::start();
+        let admin = server.admin();
+        let mut host = Host::join(&server, &admin, "box");
+        create(&admin, "work");
+        let mut watched =
+            admin.command(&["bay", "list", "--json", "--watch"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut lines = BufReader::new(watched.stdout.take().unwrap()).lines();
+        assert!(lines.next().unwrap().unwrap().contains("running"));
+
+        let started = "sudo systemd-run --quiet --unit counting sleep 1000";
+        admin.succeed(&["bay", "run", "work", "--", "sh", "-c", started]);
+        server.start_again();
+        host.wait(&admin, "box");
+        wait_until("the bay is connected", || admin.json(&["bay", "list", "--json"])[0]["status"] == "running");
+        admin.succeed(&["bay", "run", "work", "--", "systemctl", "is-active", "counting"]);
+        assert!(watched.wait().unwrap().code() == Some(125));
+
+        // Changes are told as they happen.
+        let mut watched = admin.command(&["bay", "list", "--json", "--watch"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(watched.stdout.take().unwrap()).lines();
+        assert!(lines.next().unwrap().unwrap().contains("running"));
+        admin.succeed(&["bay", "stop", "work"]);
+        assert!(lines.next().unwrap().unwrap().contains("stopped"));
+
+        // A bay of a host that is away can't be used. If it is removed, the host deletes it when it is back.
+        host.end();
+        assert!(lines.next().unwrap().unwrap().contains("unavailable"));
+        watched.kill().unwrap();
+        watched.wait().unwrap();
+        assert!(admin.fail(&["bay", "run", "work", "--", "true"]).contains("isn't connected"));
+        admin.succeed(&["bay", "remove", "work", "--yes"]);
+        assert_eq!((admin.names(&["bay", "list", "--json"]).len(), host.bays()), (0, 1));
+        host.child = Host::run(&host.data);
+        wait_until("the bay's files are gone", || host.bays() == 0);
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn nothing_is_left_of_a_bay_that_cannot_be_made() {
+        let server = Server::start();
+        let admin = server.admin();
+        let host = Host::join(&server, &admin, "box");
+        let error = admin.fail(&["bay", "create", "work", "--type", "vm", "--from", "localhost:1/no/image"]);
+        assert!(error.contains("localhost:1"), "{error}");
+        assert!(admin.fail(&["bay", "create", "work", "--type", "vm", "--memory", "9000G"]).contains("The host has only"));
+        assert_eq!((admin.names(&["bay", "list", "--json"]).len(), host.bays()), (0, 0));
+        // Its name can be used again.
+        create(&admin, "work");
+    }
+}
+
+/// The programs and bays are outside of homes and folders for temporary files, which bays don't have.
+#[cfg(target_os = "linux")]
+mod confined {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn shell(script: &str) -> String {
+        let output = Command::new("bash").args(["-c", script]).output().unwrap();
+        assert!(output.status.success(), "{script}: {}", text(&output.stderr));
+        text(&output.stdout).trim().to_owned()
+    }
+
+    /// The service of a machine, as systemd runs it.
+    struct Service {
+        folder: String,
+    }
+
+    impl Service {
+        fn start(&self) {
+            let Self { folder } = self;
+            shell(&format!("systemd-run --quiet --collect --unit hangar-host-test {folder}/hangar-host run --data {folder}/data"));
+        }
+    }
+
+    impl Drop for Service {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                eprintln!("{}", shell("journalctl --unit 'hangar-*' --since -3min --output cat | tail -50"));
+            }
+            let Self { folder } = self;
+            // The templates stay for the next time, as they take a while to make.
+            shell(&format!(
+                "systemctl stop hangar-host-test
+                 for bay in {folder}/data/bays/*.json; do systemctl stop hangar-bay-$(basename $bay .json); done
+                 rm -rf /var/lib/hangar-test-templates
+                 mv {folder}/data/templates /var/lib/hangar-test-templates; rm -rf {folder}"
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root, systemd and a kernel, and to be allowed virtual machines"]
+    fn a_bay_finds_nothing_but_itself() {
+        let server = Server::start();
+        let admin = server.admin();
+        let folder = format!("/var/lib/hangar-test-{}", std::process::id());
+        let programs = program("hangar-host").parent().unwrap().to_str().unwrap().to_owned();
+        let architecture = std::env::consts::ARCH;
+        shell(&format!(
+            "mkdir -p {folder}/data; cd {programs}; cp hangar-host hangar-krun {folder}
+             cp ../{architecture}-unknown-linux-musl/debug/hangar-agent {folder}/hangar-agent-{architecture}
+             cp ../kernel/{architecture}/kernel {folder}/hangar-kernel-{architecture}
+             if [ -d /var/lib/hangar-test-templates ]; then mv /var/lib/hangar-test-templates {folder}/data/templates; fi"
+        ));
+        let service = Service { folder: folder.clone() };
+        let output = admin.succeed(&["admin", "host", "add", "box"]);
+        let code = output.split(&server.address()).nth(1).unwrap().split_whitespace().next().unwrap();
+        shell(&format!("{folder}/hangar-host join {} {code} --data {folder}/data", server.address()));
+        service.start();
+        let wait_for_host = || {
+            wait_until("the host is connected", || admin.json(&["admin", "host", "list", "--json"])[0]["is_connected"] == true);
+        };
+        wait_for_host();
+        for name in ["one", "two"] {
+            admin.succeed(&["bay", "create", name, "--type", "vm", "--memory", "1G", "--cpus", "2"]);
+        }
+
+        // Neither this machine nor its networks can be reached, by none of their addresses.
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || listener.incoming().flatten().for_each(|mut stream| drop(stream.write_all(b"reached\n"))));
+        let read = |address: &str| format!("timeout 2 bash -c 'cat < /dev/tcp/{address}/{port}' 2> /dev/null || true");
+        assert_eq!(shell(&read("127.0.0.1")), "reached");
+        for address in shell("hostname -I; echo 192.168.127.254").split_whitespace().filter(|address| !address.contains(':')) {
+            assert_eq!(admin.succeed(&["bay", "run", "one", "--", "bash", "-c", &read(address)]), "", "{address}");
+        }
+
+        // Who breaks out of a VM is a user without privileges, which is another one for each bay, and has only the bay's files.
+        let mut users = vec![];
+        for process in shell("pgrep --full hangar-krun").split_whitespace() {
+            let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+            let value =
+                |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).unwrap().split_whitespace().collect::<Vec<_>>();
+            assert!(value("Uid:").iter().all(|user| user.parse::<u32>().unwrap() > 1_900_000_000), "{status}");
+            for capabilities in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+                assert_eq!(value(capabilities), ["0000000000000000"], "{status}");
+            }
+            assert_eq!((value("NoNewPrivs:"), value("Seccomp:")), (vec!["1"], vec!["2"]), "{status}");
+            users.push(value("Uid:")[0].to_owned());
+        }
+        users.sort();
+        users.dedup();
+        assert_eq!(users.len(), 2);
+        let folders = shell(&format!("stat --format '%u %a' $(find {folder}/data/bays -mindepth 1 -maxdepth 1 -type d) | sort"));
+        assert_eq!(folders, format!("{} 700\n{} 700", users[0], users[1]));
+        let user = &users[0];
+        let as_user = format!("setpriv --reuid {user} --regid {user} --clear-groups --");
+        shell(&format!("! {as_user} ls {folder}/data/bays && ! {as_user} cat {folder}/data/host.json"));
+
+        // Bays go on when the service ends.
+        admin.succeed(&["bay", "run", "one", "--", "sudo", "systemd-run", "--quiet", "--unit", "counting", "sleep", "1000"]);
+        shell("systemctl kill --signal KILL hangar-host-test; while systemctl is-active hangar-host-test; do sleep 0.1; done");
+        service.start();
+        wait_for_host();
+        wait_until("the bay is connected", || {
+            admin.command(&["bay", "run", "one", "--", "systemctl", "is-active", "counting"]).output().unwrap().status.success()
+        });
+
+        for name in ["one", "two"] {
+            admin.succeed(&["bay", "remove", name, "--yes"]);
+        }
+        assert_eq!(shell(&format!("ls {folder}/data/bays")), "");
+        // The pattern doesn't match itself.
+        shell(&format!("! pgrep --full '[h]angar-(host bay|krun).*{folder}'"));
+    }
+}

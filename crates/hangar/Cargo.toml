@@ -11,11 +11,14 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hangar-bay.workspace = true
+hangar-link.workspace = true
 hangar-proto.workspace = true
-nix = { workspace = true, features = ["poll", "term"] }
+hangar-types.workspace = true
+nix = { workspace = true, features = ["hostname", "poll", "term"] }
 serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

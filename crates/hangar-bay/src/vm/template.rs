@@ -25,7 +25,7 @@ const TIME_TO_START: Duration = Duration::from_secs(120);
 
 impl Machines {
     /// The folder of the template's disks, which are made if there are none.
-    pub(super) fn template(&self, name: &str, progress: Progress) -> Result<PathBuf> {
+    pub fn template(&self, name: &str, progress: Progress) -> Result<PathBuf> {
         let architecture = std::env::consts::ARCH;
         let (image_name, scripts, mut image, id) = match built_in(name) {
             Some(dockerfile) => {
