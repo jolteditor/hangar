@@ -53,6 +53,12 @@ spec:
               value: /settings/kubernetes.json
             - name: HANGAR_KEEP_RECORD
               value: {{ .Values.keepRecord | quote }}
+            - name: HANGAR_BACKUP_EVERY
+              value: {{ .Values.backups.everyHours | quote }}
+            - name: HANGAR_KEEP_BACKUPS
+              value: {{ .Values.backups.keep | quote }}
+            - name: HANGAR_KEEP_BACKUPS_OF_DELETED
+              value: {{ .Values.backups.keepOfDeletedDays | quote }}
             - name: HANGAR_ONLY_NAMED_TEMPLATES
               value: {{ .Values.templates.onlyNamed | quote }}
             {{- if .Values.templates.registries }}

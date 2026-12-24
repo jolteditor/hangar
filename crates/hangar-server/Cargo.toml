@@ -19,6 +19,7 @@ getrandom.workspace = true
 hangar-link.workspace = true
 hangar-types.workspace = true
 log.workspace = true
+object_store.workspace = true
 rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true

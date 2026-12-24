@@ -1,6 +1,7 @@
 //! Whose bays there are, and on which host. What a bay is, its host knows best, and tells.
 
 mod moving;
+mod saving;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,7 @@ use sqlx::types::Json;
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::{sleep, timeout};
 
+use crate::backups::Backups;
 use crate::cluster::{Cluster, Settings, State, Wanted};
 use crate::db::{Db, Transaction};
 use crate::error::{Result, refuse};
@@ -25,6 +27,8 @@ use crate::people::Caller;
 use crate::record::{Actor, note};
 use crate::secrets;
 use crate::templates::Source;
+
+pub use saving::Backup;
 
 /// What a bay gets if nobody says, unless its host has less. It takes only as much memory as it uses.
 const USUAL_SIZE: Size = Size { memory: 4 << 30, processors: 4, disk: Some(100 << 30) };
@@ -82,6 +86,27 @@ pub struct Bays {
     noted: Mutex<HashMap<(i64, String), Instant>>,
     /// Those that are being moved to another host.
     moving: Mutex<HashSet<String>>,
+    /// Those of which a backup is being made.
+    saving: Mutex<HashSet<String>>,
+    backups: Backups,
+}
+
+/// Holds that something is being done with a bay, which nobody else can begin to do until this is dropped.
+struct Claim<'a> {
+    claimed: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl<'a> Claim<'a> {
+    fn new(claimed: &'a Mutex<HashSet<String>>, id: &str) -> Option<Self> {
+        claimed.lock().unwrap().insert(id.to_owned()).then(|| Self { claimed, id: id.to_owned() })
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.claimed.lock().unwrap().remove(&self.id);
+    }
 }
 
 /// A connected machine.
@@ -134,6 +159,8 @@ pub struct Row {
     /// Whether it is in the cluster, and if so, has no pod.
     is_cluster: bool,
     is_parked: bool,
+    /// When its last backup was made, in seconds since 1970.
+    backup: Option<i64>,
 }
 
 impl Row {
@@ -158,8 +185,31 @@ impl Row {
 }
 
 const SELECT: &str = "select bays.id, host, hosts.name as host_name, owner, people.name as owner_name, bays.name, report,
-        memory, processors, disk, is_container, bays.template, is_cluster, is_parked
-    from bays join people on people.id = owner join hosts on hosts.id = host where state = 'made'";
+        memory, processors, disk, is_container, bays.template, is_cluster, is_parked,
+        (select extract(epoch from max(backups.created))::bigint from backups where bay = bays.id and backups.state = 'made') as backup
+    from bays join people on people.id = owner join hosts on hosts.id = host where bays.state = 'made'";
+
+/// Whom a bay is for.
+pub struct Owner {
+    pub id: i64,
+    pub name: String,
+}
+
+/// What a bay is made from.
+pub enum Origin {
+    Template(Source),
+    Backup(Backup),
+}
+
+impl Origin {
+    /// The name of the template that the bay's system is from.
+    fn template(&self) -> &str {
+        match self {
+            Self::Template(source) => &source.name,
+            Self::Backup(backup) => backup.template(),
+        }
+    }
+}
 
 /// A bay that is being made. Its name is taken.
 pub struct Creation {
@@ -167,13 +217,14 @@ pub struct Creation {
     token: String,
     host: i64,
     size: Size,
-    by: Caller,
+    by: Actor,
+    owner: Owner,
     new: NewBay,
-    source: Source,
+    origin: Origin,
 }
 
 impl Bays {
-    pub fn new(db: Db, cluster: Option<InCluster>) -> Self {
+    pub fn new(db: Db, cluster: Option<InCluster>, backups: Backups) -> Self {
         Self {
             db,
             hosts: Peers::default(),
@@ -186,13 +237,16 @@ impl Bays {
             turns: Mutex::default(),
             noted: Mutex::default(),
             moving: Mutex::default(),
+            saving: Mutex::default(),
+            backups,
         }
     }
 
-    /// Gives up the bays that were being made or moved to when the server ended.
+    /// Gives up the bays and backups that were being made, and the copies of bays that were being moved, when the server ended.
     pub async fn tidy(&self) -> Result<()> {
         let mut tx = self.db.begin().await?;
         sqlx::query("update bays set state = 'removing' where state in ('creating', 'copying')").execute(&mut *tx).await?;
+        sqlx::query("update backups set state = 'removing' where state = 'making'").execute(&mut *tx).await?;
         Ok(tx.commit().await?)
     }
 
@@ -229,11 +283,9 @@ impl Bays {
     /// Keeps what the bay's host says.
     pub async fn reported(&self, id: &str, owner: i64, report: &Report) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        let changed = sqlx::query("update bays set report = $1 where id = $2 and report is distinct from $1")
-            .bind(Json(report))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        let is_running = report.bay.as_ref().is_some_and(|bay| bay.status == BayStatus::Running);
+        let update = "update bays set report = $1, is_changed = is_changed or $3 where id = $2 and report is distinct from $1";
+        let changed = sqlx::query(update).bind(Json(report)).bind(id).bind(is_running).execute(&mut *tx).await?;
         tx.commit().await?;
         if changed.rows_affected() > 0 {
             self.changed(owner);
@@ -307,7 +359,7 @@ impl Bays {
         let rows = self.rows(None).await?;
         let owned = |row: Row| {
             let bay = self.bay(&row)?;
-            Some(OwnedBay { owner: row.owner_name, host: row.host_name, bay })
+            Some(OwnedBay { owner: row.owner_name, host: row.host_name, backup: row.backup.map(|time| time as u64), bay })
         };
         Ok(rows.into_iter().filter_map(owned).collect())
     }
@@ -511,7 +563,7 @@ impl Bays {
     }
 
     /// Checks that the bay can be made, and takes its name.
-    pub async fn begin(&self, caller: &Caller, new: NewBay, source: Source) -> Result<Creation> {
+    pub async fn begin(&self, by: &Actor, owner: Owner, new: NewBay, origin: Origin) -> Result<Creation> {
         check_name(&new.name)?;
         let types = self.cluster.as_ref().map_or(&[BayType::Vm][..], |cluster| &cluster.cluster.settings.types);
         if !types.contains(&new.bay_type) {
@@ -523,21 +575,29 @@ impl Bays {
         let (id, token) = (secrets::id()?, secrets::token("bay")?);
         let mut tx = self.db.begin().await?;
         let hosts = self.hosts_with_room(&mut tx).await?;
-        sqlx::query("select from people where id = $1 for share").bind(caller.id).execute(&mut *tx).await?;
+        sqlx::query("select from people where id = $1 for share").bind(owner.id).execute(&mut *tx).await?;
         // Which node a bay is on is for the cluster to say.
-        let roomiest = || hosts.iter().find(|host| host.is_open).map(|host| host.id);
-        let Some(host) = self.cluster.as_ref().map(|cluster| cluster.id).or_else(roomiest) else {
-            refuse!(SERVICE_UNAVAILABLE, "No host is connected that could have the bay");
+        let cluster = self.cluster.as_ref().map(|cluster| cluster.id);
+        let roomiest = |architecture: Option<&String>| {
+            let fits =
+                |host: &&HostWithRoom| host.is_open && (architecture.is_none() || self.architecture(host.id).as_ref() == architecture);
+            hosts.iter().find(fits).map(|host| host.id)
         };
+        let host = match &origin {
+            Origin::Template(_) => cluster.or_else(|| roomiest(None)),
+            Origin::Backup(backup) if backup.is_snapshot() => cluster,
+            Origin::Backup(backup) => roomiest(backup.architecture.as_ref()),
+        };
+        let Some(host) = host else { refuse!(SERVICE_UNAVAILABLE, "No host is connected that could have the bay") };
         let size = size(self.usual(host, new.size), self.most(host).context("The host was connected")?)?;
-        limits::check(&mut tx, caller.id, &id, None, size).await?;
+        limits::check(&mut tx, owner.id, &id, None, size).await?;
         let added = sqlx::query(
             "insert into bays (id, owner, host, name, state, token, memory, processors, disk, is_container, template)
              values ($1, $2, $3, $4, 'creating', $5, $6, $7, $8, $9, $10)
              on conflict do nothing",
         )
         .bind(&id)
-        .bind(caller.id)
+        .bind(owner.id)
         .bind(host)
         .bind(&new.name)
         .bind(secrets::hash(&token))
@@ -545,14 +605,14 @@ impl Bays {
         .bind(i16::from(size.processors))
         .bind(size.disk.map(|disk| disk as i64))
         .bind(new.bay_type == BayType::Container)
-        .bind(&source.name)
+        .bind(origin.template())
         .execute(&mut *tx)
         .await?;
         if added.rows_affected() == 0 {
             refuse!(CONFLICT, "There is already a bay named {}", new.name);
         }
         tx.commit().await?;
-        Ok(Creation { id, token, host, size, by: caller.clone(), new, source })
+        Ok(Creation { id, token, host, size, by: by.clone(), owner, new, origin })
     }
 
     /// The connected machines, that with the most memory first that isn't promised to bays. Until the transaction ends, bays are given to
@@ -603,25 +663,38 @@ impl Bays {
         let mut tx = self.db.begin().await?;
         sqlx::query("update bays set state = $1 where id = $2").bind(state).bind(&creation.id).execute(&mut *tx).await?;
         if result.is_ok() {
-            let Creation { by, new, source, .. } = &creation;
+            let Creation { by, owner, new, origin, .. } = &creation;
             let kind = if new.bay_type == BayType::Vm { "A VM" } else { "A container" };
-            note(&mut tx, &by.actor(), "bay.create", &format!("{}/{}", by.name, new.name), &format!("{kind} from {}", source.name)).await?;
+            let (action, details) = match origin {
+                Origin::Template(source) => ("bay.create", format!("{kind} from {}", source.name)),
+                Origin::Backup(backup) => ("bay.restore", format!("From the backup {} of {}", backup.id(), backup.full_name())),
+            };
+            note(&mut tx, by, action, &format!("{}/{}", owner.name, new.name), &details).await?;
         }
         tx.commit().await?;
         if result.is_err() {
             self.clear(&creation.id, creation.host).await?;
         }
-        self.changed(creation.by.id);
+        self.changed(creation.owner.id);
         result
     }
 
     async fn make(&self, creation: &Creation, progress: &mut (impl FnMut(String) + Send)) -> Result<()> {
-        let Creation { id, token, host, size, by, new, source } = creation;
-        let user = &by.name;
+        let Creation { id, token, host, size, owner, new, origin, .. } = creation;
+        let user = &owner.name;
         let mut files = None;
         let bay = if let Some(cluster) = self.cluster_of(*host) {
             let wanted = Wanted { id, name: &new.name, owner: user, bay_type: new.bay_type, size: *size };
-            cluster.add(&wanted, token).await?;
+            let source = match origin {
+                Origin::Template(source) => source,
+                Origin::Backup(backup) => {
+                    cluster.add(&wanted, token, Some(backup.id())).await?;
+                    // Which tells what is on the volume.
+                    let bay = self.wait_for_pod(cluster, &wanted, progress).await?;
+                    return bay.ask(&BayTask::Report)?.done(|_| ()).await;
+                }
+            };
+            cluster.add(&wanted, token, None).await?;
             // The pod starts in the meantime.
             let templates = self.prepare_template(new.bay_type, source, progress).await?;
             let bay = self.wait_for_pod(cluster, &wanted, progress).await?;
@@ -631,12 +704,18 @@ impl Bays {
             bay
         } else {
             let Some(host) = self.hosts.get(host) else { refuse!(SERVICE_UNAVAILABLE, "The host for the bay isn't connected any more") };
-            host.ask(&prepare(source))?.done(&mut *progress).await?;
+            if let Origin::Template(source) = origin {
+                host.ask(&prepare(source))?.done(&mut *progress).await?;
+            }
             host.ask(&HostTask::Add { id: id.clone(), token: token.clone(), size: *size })?.done(|_| ()).await?;
             let Ok(bay) = timeout(TIME_TO_DIAL, self.connected.wait(id)).await else {
                 refuse!(BAD_GATEWAY, "The bay's process on the host didn't connect. The host's log may say why");
             };
             bay
+        };
+        let source = match origin {
+            Origin::Template(source) => source,
+            Origin::Backup(backup) => return self.load(backup, &bay, (id, &new.name, *size), progress).await,
         };
         let create = BayTask::Create { name: new.name.clone(), template: source.image.clone(), size: *size, user: user.clone(), files };
         bay.ask(&create)?.done(progress).await

@@ -78,6 +78,9 @@ pub struct Settings {
     /// What part of a bay's memory and processors is kept free for it.
     requested_memory: f64,
     requested_processors: f64,
+    /// Has backups be snapshots of volumes.
+    #[serde(default)]
+    pub snapshots: Option<Snapshots>,
     /// Whether a pod checks that it can't reach the cluster, before its bay starts.
     check_network: bool,
     /// What else pods are to have, such as `nodeSelector`.
@@ -86,6 +89,23 @@ pub struct Settings {
     /// For the groups that own `/dev/kvm` on nodes.
     #[serde(default)]
     groups: Vec<u32>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshots {
+    /// The class of the snapshots. The cluster's default if there is none.
+    #[serde(default)]
+    class: Option<String>,
+}
+
+/// How a snapshot is.
+pub enum Snapshot {
+    /// A volume can be made from it.
+    Ready,
+    Waiting,
+    /// It can't be made, but Kubernetes goes on trying.
+    Failing(String),
 }
 
 /// A bay as it is to be.
@@ -181,7 +201,7 @@ impl Cluster {
             Some(secret) => String::from_utf8(BASE64.decode(secret["data"]["token"].as_str().unwrap_or_default())?)?,
             None => {
                 let token = secrets::token("host")?;
-                self.keep(name, &labels, &token, self.settings.templates_disk).await?;
+                self.keep(name, &labels, &token, self.settings.templates_disk, None).await?;
                 token
             }
         };
@@ -200,10 +220,34 @@ impl Cluster {
         Ok(token)
     }
 
-    /// Makes all that a new bay needs.
-    pub async fn add(&self, bay: &Wanted<'_>, token: &str) -> Result<()> {
-        self.keep(&name(bay.id), &labels(bay.id), token, self.disk(bay)).await?;
+    /// Makes all that a new bay needs. Its volume has what is in the snapshot, if there is one.
+    pub async fn add(&self, bay: &Wanted<'_>, token: &str, snapshot: Option<&str>) -> Result<()> {
+        self.keep(&name(bay.id), &labels(bay.id), token, self.disk(bay), snapshot).await?;
         self.wake(bay).await
+    }
+
+    /// Has there be a snapshot of the bay's volume as it is now.
+    pub async fn take_snapshot(&self, bay: &str, id: &str) -> Result<()> {
+        let mut spec = json!({ "source": { "persistentVolumeClaimName": name(bay) } });
+        if let Some(class) = self.settings.snapshots.as_ref().and_then(|snapshots| snapshots.class.as_ref()) {
+            spec["volumeSnapshotClassName"] = class.as_str().into();
+        }
+        let snapshot = json!({ "metadata": { "labels": labels(bay) }, "spec": spec });
+        self.client.apply(Kind::Snapshot, &snapshot_name(id), snapshot).await
+    }
+
+    pub async fn snapshot(&self, id: &str) -> Result<Snapshot> {
+        let snapshot = self.client.get(Kind::Snapshot, &snapshot_name(id)).await?.context("The snapshot was deleted")?;
+        let status = &snapshot["status"];
+        Ok(match status["error"]["message"].as_str() {
+            _ if status["readyToUse"] == true => Snapshot::Ready,
+            Some(error) => Snapshot::Failing(error.to_owned()),
+            None => Snapshot::Waiting,
+        })
+    }
+
+    pub async fn remove_snapshot(&self, id: &str) -> Result<()> {
+        self.client.delete(Kind::Snapshot, &snapshot_name(id)).await
     }
 
     fn disk(&self, bay: &Wanted<'_>) -> u64 {
@@ -217,13 +261,16 @@ impl Cluster {
     }
 
     /// Makes what outlives a pod: the token and a volume.
-    async fn keep(&self, name: &str, labels: &Value, token: &str, disk: u64) -> Result<()> {
+    async fn keep(&self, name: &str, labels: &Value, token: &str, disk: u64, snapshot: Option<&str>) -> Result<()> {
         let mut claim = json!({
             "accessModes": ["ReadWriteOnce"],
             "resources": { "requests": { "storage": disk.to_string() } },
         });
         if let Some(class) = &self.settings.storage_class {
             claim["storageClassName"] = class.as_str().into();
+        }
+        if let Some(id) = snapshot {
+            claim["dataSource"] = json!({ "apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": snapshot_name(id) });
         }
         self.client.apply(Kind::Volume, name, json!({ "metadata": { "labels": labels }, "spec": claim })).await?;
         // Last, as it tells that all is there.
@@ -427,6 +474,10 @@ fn labels(id: &str) -> Value {
 
 fn name(id: &str) -> String {
     format!("hangar-bay-{id}")
+}
+
+fn snapshot_name(id: &str) -> String {
+    format!("hangar-backup-{id}")
 }
 
 fn pod(id: &str) -> String {

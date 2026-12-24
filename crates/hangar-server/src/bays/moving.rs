@@ -7,23 +7,11 @@ use anyhow::Context as _;
 use hangar_link::host::{BayTask, HostTask};
 use tokio::time::timeout;
 
-use super::{Bays, Dialler, Row, TIME_TO_CONNECT, TIME_TO_DIAL};
+use super::{Bays, Claim, Dialler, Row, TIME_TO_CONNECT, TIME_TO_DIAL};
 use crate::error::{Error, Result, refuse};
 use crate::hub::{Peer, join};
 use crate::record::{Actor, note};
 use crate::secrets;
-
-/// Has a bay be left alone while it is moved.
-struct Move<'a> {
-    bays: &'a Bays,
-    id: &'a str,
-}
-
-impl Drop for Move<'_> {
-    fn drop(&mut self) {
-        self.bays.moving.lock().unwrap().remove(self.id);
-    }
-}
 
 /// The bay on the other host.
 struct Copy {
@@ -48,10 +36,9 @@ impl Bays {
             refuse!(BAD_REQUEST, "The bay is in the cluster, which finds nodes for bays itself");
         }
         let from = self.host(row)?;
-        if !self.moving.lock().unwrap().insert(row.id.clone()) {
+        let Some(_claim) = Claim::new(&self.moving, &row.id) else {
             refuse!(CONFLICT, "The bay {} is being moved already", row.name);
-        }
-        let _move = Move { bays: self, id: &row.id };
+        };
         // It may have changed since it was looked up.
         let row = self.find(row.owner, &row.name).await?;
         let copy = self.begin_copy(&row, host).await?;
@@ -65,7 +52,9 @@ impl Bays {
             // If it has taken the bay's place after all, and only the database's answer was lost, it is the one to keep.
             if self.give_up(&copy).await? {
                 self.go_on(&row, &from).await;
-                self.clear(&copy.id, copy.host).await?;
+                if let Err(error) = self.clear(&copy.id, copy.host).await {
+                    log::warn!("Couldn't delete what the host {} has of it: {}", copy.host_name, error.text());
+                }
                 return Err(error);
             }
         }
@@ -162,7 +151,7 @@ impl Bays {
         let (sending, sender) = self.expect(Dialler::Bay(row.id.clone()))?;
         let (receiving, receiver) = self.expect(Dialler::Bay(copy.id.clone()))?;
         let received = to.ask(&BayTask::Receive { connection: receiving, name: row.name.clone(), size })?;
-        let sent = from.ask(&BayTask::Send { connection: sending })?;
+        let sent = from.ask(&BayTask::Send { connection: sending, keep_running: false })?;
         let joined = async {
             if let Ok(Ok((sender, receiver))) = timeout(TIME_TO_CONNECT, async { tokio::try_join!(sender, receiver) }).await {
                 join(sender, receiver).await;
@@ -184,6 +173,7 @@ impl Bays {
         let mut tx = self.db.begin().await?;
         sqlx::query("update bays set state = 'removing' where id = $1").bind(&row.id).execute(&mut *tx).await?;
         sqlx::query("update bays set state = 'made' where id = $1").bind(&copy.id).execute(&mut *tx).await?;
+        sqlx::query("update backups set bay = $1 where bay = $2").bind(&copy.id).bind(&row.id).execute(&mut *tx).await?;
         let details = format!("From {} to {}", row.host_name, copy.host_name);
         note(&mut tx, by, "bay.move", &row.full_name(), &details).await?;
         Ok(tx.commit().await.context("Couldn't keep where the bay is now")?)

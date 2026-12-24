@@ -11,6 +11,8 @@ use clap::{Subcommand, ValueEnum};
 use hangar_bay::{Follow, Found, New, Size, Status, Type};
 use hangar_proto::{Reply, Request, Run};
 use hangar_types::{Bay, TerminalInfo};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde::Serialize;
 
@@ -313,4 +315,10 @@ pub fn print_table<const N: usize>(head: [&str; N], rows: Vec<[String; N]>) {
         let line: String = row.iter().zip(widths).map(|(cell, width)| format!("{cell:width$}  ")).collect();
         println!("{}", line.trim_end());
     }
+}
+
+/// A time in seconds since 1970, as the person's own clock shows it.
+pub fn time(seconds: u64) -> String {
+    let time = Timestamp::from_second(seconds as i64).unwrap_or_default().to_zoned(TimeZone::system());
+    time.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }

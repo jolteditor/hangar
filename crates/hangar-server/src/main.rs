@@ -2,6 +2,7 @@
 //!
 //! It knows who people are and where each bay is, and passes connections on. Bays are on hosts, which dial the server.
 
+mod backups;
 mod bays;
 mod cluster;
 mod db;
@@ -32,6 +33,7 @@ use hangar_types::api::Code;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::interval;
 
+use backups::Backups;
 use bays::{Bays, InCluster};
 use cluster::Cluster;
 use db::Db;
@@ -91,6 +93,8 @@ struct Options {
     #[arg(long, env = "HANGAR_ONLY_NAMED_TEMPLATES")]
     only_named_templates: bool,
     #[command(flatten)]
+    backups: backups::Options,
+    #[command(flatten)]
     oidc: oidc::Options,
     /// Let only these people sign in with a password, for when the provider doesn't work. All others need the provider
     #[arg(long, env = "HANGAR_PASSWORDS_FOR", value_name = "NAMES", value_delimiter = ',')]
@@ -136,6 +140,7 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         return Ok(());
     }
 
+    let backups = Backups::new(options.backups)?;
     let hosts = Hosts::new(db.clone());
     let cluster = match &options.kubernetes {
         Some(settings) => {
@@ -157,7 +162,7 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         teams: Teams::new(db.clone()),
         limits: Limits::new(db.clone()),
         templates: Templates::open(db.clone(), options.registries, options.only_named_templates).map_err(failed)?,
-        bays: Bays::new(db, cluster),
+        bays: Bays::new(db, cluster, backups),
         has_proxy: options.proxy,
     });
     app.bays.tidy().await.map_err(failed)?;
@@ -191,6 +196,10 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
     tokio::spawn({
         let app = app.clone();
         async move { app.bays.stop_unused().await }
+    });
+    tokio::spawn({
+        let app = app.clone();
+        async move { app.bays.look_after_backups().await }
     });
     tokio::spawn({
         let app = app.clone();

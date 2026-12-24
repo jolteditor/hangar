@@ -17,6 +17,11 @@ rules:
   - apiGroups: [""]
     resources: [persistentvolumeclaims, secrets]
     verbs: [create, patch, delete]
+  {{- if .Values.backups.enabled }}
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots]
+    verbs: [get, create, patch, delete]
+  {{- end }}
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, delete]

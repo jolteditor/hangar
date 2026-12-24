@@ -316,7 +316,7 @@ impl Host {
     async fn work(&self, task: BayTask, answer: Answer) -> Result<()> {
         let connection = match &task {
             BayTask::Create { files, .. } | BayTask::Rebuild { files, .. } => files.as_ref(),
-            BayTask::Send { connection } | BayTask::Receive { connection, .. } => Some(connection),
+            BayTask::Send { connection, .. } | BayTask::Receive { connection, .. } => Some(connection),
             _ => None,
         };
         let Some(connection) = connection else { return self.do_now(task, None, answer).await };
@@ -346,8 +346,8 @@ impl Host {
     }
 
     fn do_task(&self, task: BayTask, mut files: Option<std::os::unix::net::UnixStream>, progress: &mut dyn FnMut(&str)) -> Result<()> {
-        if let (BayTask::Send { .. }, Some(to)) = (&task, &mut files) {
-            return self.bays.send(&self.name()?, to, progress);
+        if let (BayTask::Send { keep_running, .. }, Some(to)) = (&task, &mut files) {
+            return self.bays.send(&self.name()?, *keep_running, to, progress);
         }
         let files = files.as_mut().map(|files| files as &mut dyn Read);
         match task {
@@ -380,6 +380,7 @@ impl Host {
                 let size = Size { memory: Some(size.memory), processors: Some(size.processors), disk: size.disk };
                 self.bays.receive(&name, size, files.context("There is no connection")?)
             }
+            BayTask::Sync => self.bays.sync(&self.name()?),
             BayTask::Send { .. } | BayTask::Report | BayTask::Connect { .. } => Ok(()),
         }
     }

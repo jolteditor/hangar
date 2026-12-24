@@ -27,6 +27,8 @@ pub enum Kind {
     Pod,
     Secret,
     Volume,
+    /// Of a volume. It is no part of Kubernetes itself, so not every cluster has them.
+    Snapshot,
     Set,
 }
 
@@ -36,6 +38,7 @@ impl Kind {
             Self::Pod => ("api/v1", "pods"),
             Self::Secret => ("api/v1", "secrets"),
             Self::Volume => ("api/v1", "persistentvolumeclaims"),
+            Self::Snapshot => ("apis/snapshot.storage.k8s.io/v1", "volumesnapshots"),
             Self::Set => ("apis/apps/v1", "statefulsets"),
         }
     }
@@ -46,6 +49,7 @@ impl Kind {
             Self::Pod => ("v1", "Pod"),
             Self::Secret => ("v1", "Secret"),
             Self::Volume => ("v1", "PersistentVolumeClaim"),
+            Self::Snapshot => ("snapshot.storage.k8s.io/v1", "VolumeSnapshot"),
             Self::Set => ("apps/v1", "StatefulSet"),
         }
     }

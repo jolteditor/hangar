@@ -343,6 +343,31 @@ pub struct ChangeHost {
     pub is_open: bool,
 }
 
+/// A backup of a bay: `GET /backups`, or everyone's for administrators, `GET /all-backups`. `POST /bays/{name}/backup` makes one, and answers
+/// with events.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Backup {
+    pub id: String,
+    /// The name of the person whom it belongs to.
+    pub owner: String,
+    /// The name of the bay when it was made.
+    pub bay: String,
+    /// What the bay's system was from.
+    pub template: String,
+    /// When it was made, in seconds since 1970.
+    pub created: u64,
+    /// How many bytes it takes. None if only the cluster knows.
+    pub size: Option<u64>,
+}
+
+/// `POST /backups/{id}/restore`, or `/all-backups/{id}/restore` for administrators. Makes a new bay of it for whom it belongs to, and answers
+/// with events.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Restore {
+    /// What to call the bay. As it was called if none is given.
+    pub name: Option<String>,
+}
+
 /// `POST /all-bays/{owner}/{name}/move`, for administrators. Answers with events. The bay is stopped for as long as that takes.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct MoveBay {
@@ -357,6 +382,9 @@ pub struct OwnedBay {
     pub owner: String,
     /// The name of the host that it is on.
     pub host: String,
+    /// When its last backup was made, in seconds since 1970.
+    #[serde(default)]
+    pub backup: Option<u64>,
     #[serde(flatten)]
     pub bay: Bay,
 }

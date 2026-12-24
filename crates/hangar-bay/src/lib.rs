@@ -17,7 +17,7 @@ mod watch;
 
 use std::fs::{self, DirBuilder, File};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
@@ -29,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{EnvironmentInfo, EnvironmentStatus, Message, Reply, Request, Shared, User};
 use hangar_types::{Bay, Environment};
+use lz4_flex::frame::{BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -154,6 +155,15 @@ const LEAST_MEMORY: u64 = 512 << 20;
 /// Enough for the system and what an environment needs to start.
 const LEAST_DISK: u64 = 2 << 30;
 
+/// A folder with copies of a bay's files, which is deleted with this.
+struct Copy(PathBuf);
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// What is sent of a bay before its files.
 #[derive(Deserialize, Serialize)]
 struct About {
@@ -239,14 +249,20 @@ trait Runner: Send + Sync {
         bail!("Docker has its own images")
     }
 
-    /// Writes a bay's files, for [`Runner::receive`].
-    fn send(&self, _: &Settings, _: &mut dyn Write, _: Progress) -> Result<()> {
-        bail!("Only a VM can be moved")
+    /// Copies a bay's files as they are at this moment, which takes no time, and no space until the bay changes them. None if the file
+    /// system can't do that.
+    fn copy(&self, _: &Settings) -> Result<Option<Copy>> {
+        Ok(None)
+    }
+
+    /// Writes a bay's files, or those of a copy, for [`Runner::receive`].
+    fn send(&self, _: &Settings, _: Option<&Copy>, _: &mut dyn Write, _: Progress) -> Result<()> {
+        bail!("Only a VM can be copied")
     }
 
     /// Makes a bay's files of what [`Runner::send`] wrote.
     fn receive(&self, _: &Settings, _: &mut dyn Read) -> Result<()> {
-        bail!("Only a VM can be moved")
+        bail!("Only a VM can be copied")
     }
 
     /// Writes a template, for [`New::files`]. It is made ready first if it isn't.
@@ -409,18 +425,45 @@ impl Bays {
         self.remove_system(&old)
     }
 
-    /// Writes a bay with all its files, for [`Bays::receive`] elsewhere. It is stopped first, and nothing starts it while this goes on.
-    pub fn send(&self, name: &str, to: &mut dyn Write, progress: Progress) -> Result<()> {
+    /// Writes a bay with all its files, for [`Bays::receive`]. One that runs is stopped first, or goes on if it is to `keep_running`: then what
+    /// is written is how it is now. That fails if the file system can't copy files at once.
+    pub fn send(&self, name: &str, keep_running: bool, to: &mut dyn Write, progress: Progress) -> Result<()> {
         self.settings(name)?;
-        let _turn = self.turn(name)?;
+        let turn = self.turn(name)?;
         let settings = self.settings(name)?;
+        let runner = self.runner(settings.bay_type);
         // If it runs, it knows best. If it doesn't answer, there is what it last said.
         let _ = self.environments_now(name, Status::Running);
-        self.stop_now(&settings)?;
-        let about = serde_json::to_vec(&About { settings: settings.clone(), environments: self.remembered(name)? })?;
+        if !keep_running {
+            runner.stop(&settings)?;
+        }
+        let is_running = runner.process(&settings).is_some();
+        // The agent of a bay that has run for long may not know of this. The copy then lacks what was written in the last seconds.
+        let _ = self.sync(name);
+        let copy = if keep_running { runner.copy(&settings)? } else { None };
+        if is_running && copy.is_none() {
+            bail!("The file system that the bay {name} is on can't copy a bay that runs, as XFS and Btrfs can. Stop the bay first");
+        }
+        let environments = self.remembered(name)?;
+        // Nothing starts the bay while its own files are read.
+        let _turn = copy.is_none().then_some(turn);
+
+        let mut to = FrameEncoder::with_frame_info(FrameInfo::new().block_size(BlockSize::Max4MB).content_checksum(true), to);
+        let about = serde_json::to_vec(&About { settings: settings.clone(), environments })?;
         to.write_all(&u32::try_from(about.len())?.to_le_bytes())?;
         to.write_all(&about)?;
-        self.runner(settings.bay_type).send(&settings, to, progress)
+        runner.send(&settings, copy.as_ref(), &mut to, progress)?;
+        to.finish()?;
+        Ok(())
+    }
+
+    /// Has what programs in the bay wrote be on its disks, and on those of this computer. Nothing is done if it doesn't run.
+    pub fn sync(&self, name: &str) -> Result<()> {
+        if let Some(connection) = self.connect_running(&self.settings(name)?)? {
+            connection.ask(Request::Sync, &mut |_| ())?;
+            nix::unistd::sync();
+        }
+        Ok(())
     }
 
     /// Makes a bay with this name and size of what [`Bays::send`] wrote. It isn't started.
@@ -432,6 +475,7 @@ impl Bays {
             bail!("There is already a bay named {name}");
         }
         size.check()?;
+        let mut from = FrameDecoder::new(from);
         let mut length = [0; 4];
         from.read_exact(&mut length).context("Nothing was sent")?;
         let length = u64::from(u32::from_le_bytes(length));
@@ -439,14 +483,20 @@ impl Bays {
             bail!("It isn't a bay");
         }
         let mut about = vec![];
-        (&mut *from).take(length).read_to_end(&mut about)?;
+        (&mut from).take(length).read_to_end(&mut about)?;
         let About { settings: sent, environments } = serde_json::from_slice(&about).context("It isn't a bay")?;
         if sent.architecture != std::env::consts::ARCH {
             bail!("The bay is for another processor, {}", sent.architecture);
         }
         // What becomes part of paths, or lets it reach something here, isn't for the sender to say.
         let settings = Settings { name: name.to_owned(), id: new_id(), system: new_id(), size, shared: vec![], ..sent };
-        self.runner(settings.bay_type).receive(&settings, from)?;
+        let runner = self.runner(settings.bay_type);
+        runner.receive(&settings, &mut from)?;
+        // It is checked at the end whether all is as it was sent.
+        if let Err(error) = io::copy(&mut from, &mut io::sink()) {
+            runner.remove(&settings)?;
+            return Err(error).context("The bay's files are damaged");
+        }
         self.remember(name, &environments)?;
         self.keep(&settings)
     }

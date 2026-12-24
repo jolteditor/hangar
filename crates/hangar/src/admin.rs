@@ -7,14 +7,13 @@ use clap::{Args, Subcommand};
 use hangar_types::BayStatus;
 use hangar_types::api::{
     ChangeHost, ChangeLimits, ChangePerson, ChangeTeam, Code, Entry, Host, LimitsOf, MoveBay, NewHost, NewPerson, NewTeam, OwnedBay,
-    Person, Search, SetTemplate, Team, Ways, Whom,
+    Person, Restore, Search, SetTemplate, Team, Ways, Whom,
 };
-use jiff::Timestamp;
-use jiff::tz::TimeZone;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::bays::{confirm, plain, print_table};
+use crate::backups;
+use crate::bays::{confirm, plain, print_table, time};
 use crate::environments::memory;
 use crate::location::Remote;
 use crate::servers;
@@ -30,6 +29,9 @@ pub enum Command {
     /// Manage everyone's bays
     #[command(subcommand)]
     Bay(Bay),
+    /// Manage backups of everyone's bays
+    #[command(subcommand)]
+    Backup(BackupCommand),
     /// Manage teams, whose people have limits together
     #[command(subcommand)]
     Team(TeamCommand),
@@ -235,6 +237,27 @@ pub enum Bay {
     },
 }
 
+#[derive(Subcommand)]
+pub enum BackupCommand {
+    /// List the backups of everyone's bays, the newest last
+    List(Format),
+    /// Make a new bay from a backup, for whom that belongs to
+    Restore {
+        /// The backup's ID, from the list
+        id: String,
+        /// What to call the new bay. Otherwise it has the name of the one that the backup is of
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Delete a backup
+    Remove {
+        id: String,
+        /// Don't ask
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 #[derive(Args)]
 pub struct Format {
     /// Write JSON, for programs
@@ -259,6 +282,7 @@ pub fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
             remote.ask("PUT", &format!("/templates/{name}"), &SetTemplate { image })?
         }
         Command::Template(TemplateCommand::Remove { name }) => remote.ask("DELETE", &format!("/templates/{name}"), &())?,
+        Command::Backup(command) => backups(command, &remote)?,
         Command::Record { by, about, action, limit, before, format } => {
             record(&Search { who: by, about, action, before, limit: Some(limit) }, &format, &remote)?;
         }
@@ -368,14 +392,15 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
     match command {
         Bay::List(format) => {
             let bays: Vec<OwnedBay> = remote.ask("GET", "/all-bays", &())?;
-            write(&format, &bays, ["NAME", "STATUS", "HOST", "MEMORY", "FROM"], |owned| {
+            write(&format, &bays, ["NAME", "STATUS", "HOST", "MEMORY", "BACKUP", "FROM"], |owned| {
                 let status = match owned.bay.status {
                     BayStatus::Running => "running",
                     BayStatus::Stopped => "stopped",
                     BayStatus::Unavailable => "unavailable",
                 };
                 let memory = owned.bay.size.map_or_else(|| "-".into(), |size| format!("{}M", size.memory >> 20));
-                [format!("{}/{}", owned.owner, owned.bay.name), status.into(), owned.host.clone(), memory, owned.bay.template.clone()]
+                let name = format!("{}/{}", owned.owner, owned.bay.name);
+                [name, status.into(), owned.host.clone(), memory, owned.backup.map_or_else(|| "-".into(), time), owned.bay.template.clone()]
             })?;
         }
         Bay::Stop { bay: (owner, name) } => remote.follow(&format!("/all-bays/{owner}/{name}/stop"), &())?,
@@ -389,6 +414,16 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn backups(command: BackupCommand, remote: &Remote) -> Result<()> {
+    match command {
+        BackupCommand::List(format) => {
+            backups::list(remote, "/all-backups", format.json, |backup| format!("{}/{}", backup.owner, backup.bay))
+        }
+        BackupCommand::Restore { id, name } => remote.follow(&format!("/all-backups/{id}/restore"), &Restore { name }),
+        BackupCommand::Remove { id, yes } => backups::remove(remote, "/all-backups", &id, yes),
+    }
 }
 
 fn teams(command: TeamCommand, remote: &Remote) -> Result<()> {
@@ -459,12 +494,6 @@ fn record(search: &Search, format: &Format, remote: &Remote) -> Result<()> {
         let details = entry.details.clone().unwrap_or_default();
         [time(entry.time), text(&entry.who), text(&entry.address), entry.action.clone(), text(&entry.about), details]
     })
-}
-
-/// As the person's own clock shows it.
-fn time(seconds: u64) -> String {
-    let time = Timestamp::from_second(seconds as i64).unwrap_or_default().to_zoned(TimeZone::system());
-    time.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// For a part of an address.

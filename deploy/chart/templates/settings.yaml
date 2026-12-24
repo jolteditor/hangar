@@ -20,6 +20,13 @@
 {{- with .Values.bays.containerClass }}
 {{- $_ := set $settings "containerClass" . }}
 {{- end }}
+{{- if .Values.backups.enabled }}
+{{- $snapshots := dict }}
+{{- with .Values.backups.class }}
+{{- $_ := set $snapshots "class" . }}
+{{- end }}
+{{- $_ := set $settings "snapshots" $snapshots }}
+{{- end }}
 {{- $pod := deepCopy (.Values.bays.pod | default dict) }}
 {{- with include "hangar.pullSecrets" . }}
 {{- $_ := set $pod "imagePullSecrets" (fromYamlArray .) }}

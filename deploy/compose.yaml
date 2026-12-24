@@ -30,12 +30,19 @@ services:
       HANGAR_OIDC_CLIENT: ${HANGAR_OIDC_CLIENT:-}
       HANGAR_OIDC_SECRET: ${HANGAR_OIDC_SECRET:-}
       HANGAR_OIDC_ADD_PEOPLE: ${HANGAR_OIDC_ADD_PEOPLE:-false}
+      # Where backups of bays go. For a folder, also mount it below. For storage like S3, see example.env.
+      HANGAR_BACKUPS: ${HANGAR_BACKUPS:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL:-}
+      AWS_REGION: ${AWS_REGION:-}
       # Logins for the registries of your own templates, as `docker login` writes them. Mount the file below for it.
       # HANGAR_REGISTRIES: /registries.json
       # HANGAR_ONLY_NAMED_TEMPLATES: "true"
     volumes:
       - ./certificate:/certificate:ro
       # - ./registries.json:/registries.json:ro
+      # - /srv/hangar-backups:/backups
     ports:
       - ${HANGAR_PORT:-443}:7070
     read_only: true

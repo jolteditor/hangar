@@ -23,7 +23,10 @@ use nix::unistd::{Pid, getuid};
 use crate::agent::Agent;
 use crate::registry::Login;
 use crate::templates::Templates;
-use crate::{Connection, Files, Progress, Runner, Settings, process};
+use crate::{Connection, Copy, Files, Progress, Runner, Settings, process};
+
+/// Where a copy of the bay's disks is while it is sent, in the bay's folder.
+const COPY: &str = "copy";
 
 /// How often it is told how a copy goes.
 const TIME_TO_TELL: Duration = Duration::from_secs(2);
@@ -132,8 +135,26 @@ impl Runner for Machines {
         process::open(&self.folder(settings)).with_context(|| format!("Couldn't connect to the bay {}", settings.name))
     }
 
-    fn send(&self, settings: &Settings, to: &mut dyn Write, progress: Progress) -> Result<()> {
+    fn copy(&self, settings: &Settings) -> Result<Option<Copy>> {
         let folder = self.folder(settings);
+        let copy = folder.join(COPY);
+        // One may be left from when this ended in the middle.
+        process::delete(&copy)?;
+        fs::create_dir(&copy).context("Couldn't make a folder for a copy of the bay")?;
+        let copy = Copy(copy);
+        for disk in [system(settings), machine::DATA.to_owned()] {
+            if let Err(error) = disk::clone(&folder.join(&disk), &copy.0.join(&disk)) {
+                if error.kind() == io::ErrorKind::NotFound {
+                    return Err(error).context("The bay's files are gone");
+                }
+                return Ok(None);
+            }
+        }
+        Ok(Some(copy))
+    }
+
+    fn send(&self, settings: &Settings, copy: Option<&Copy>, to: &mut dyn Write, progress: Progress) -> Result<()> {
+        let folder = copy.map_or_else(|| self.folder(settings), |copy| copy.0.clone());
         let disks = [system(settings), machine::DATA.to_owned()].map(|disk| folder.join(disk));
         let size = |disk: &PathBuf| fs::metadata(disk).map(|data| data.blocks() * 512);
         let total = disks.iter().map(size).sum::<io::Result<u64>>().context("The bay's files are gone")?;

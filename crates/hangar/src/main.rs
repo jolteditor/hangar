@@ -1,6 +1,7 @@
 //! The `hangar` command.
 
 mod admin;
+mod backups;
 mod bays;
 mod browser;
 mod environments;
@@ -34,6 +35,9 @@ enum Command {
     /// See what bays can be made from
     #[command(subcommand)]
     Template(templates::Command),
+    /// Manage backups of bays that are on a server
+    #[command(subcommand)]
+    Backup(backups::Command),
     #[command(flatten)]
     Environments(environments::Command),
     /// Show what bays and environments use
@@ -71,6 +75,7 @@ fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
         Command::Bay(command) => return bays::run(command, &servers::location(server)?),
         Command::Environments(command) => return environments::run(command, &servers::location(server)?),
         Command::Template(command) => templates::run(command, &servers::location(server)?)?,
+        Command::Backup(command) => backups::run(command, &servers::location(server)?)?,
         Command::Stats(options) => return stats::run(options, &servers::location(server)?),
         Command::Login(options) => servers::login(options)?,
         Command::Logout { name, everywhere } => servers::logout(name.or_else(|| server.map(str::to_owned)), everywhere)?,

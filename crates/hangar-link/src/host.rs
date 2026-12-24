@@ -131,10 +131,15 @@ pub enum BayTask {
     StopUnused {
         since: u64,
     },
-    /// Stops the bay, and dials the server for a connection to which it writes all that there is of the bay.
+    /// Dials the server for a connection, and writes all that there is of the bay to it.
     Send {
         connection: String,
+        /// Has a bay that runs go on, and writes how it is at this moment. It fails if the file system can't do that. Otherwise the bay is
+        /// stopped.
+        keep_running: bool,
     },
+    /// Has what programs wrote be on the volume that the bay is on, for a copy of it.
+    Sync,
     /// Dials the server for a connection with what another host wrote for [`BayTask::Send`], and makes the bay of it. It isn't started.
     Receive {
         connection: String,

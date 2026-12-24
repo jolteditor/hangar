@@ -1101,6 +1101,91 @@ mod bays {
     }
 
     #[test]
+    #[ignore = "needs a kernel, to be allowed virtual machines, and a file system that can copy files at once, as APFS and XFS can"]
+    fn bays_are_backed_up() {
+        let storage = tempfile::Builder::new().prefix("backups-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let place = storage.path().to_str().unwrap();
+        let server = Server::start_with(&["--backups", place, "--keep-backups", "2"]);
+        let admin = server.admin();
+        let mut one = Host::join(&server, &admin, "one");
+        let ana = server.person(&admin, "ana");
+        let ben = server.person(&admin, "ben");
+        let backups = |person: &Person| -> Vec<String> {
+            let list = person.json(&["backup", "list", "--json"]);
+            list.as_array().unwrap().iter().map(|backup| backup["id"].as_str().unwrap().to_owned()).collect()
+        };
+        let files = || fs::read_dir(place).unwrap().count();
+        assert!(ana.fail(&["--server", "local", "backup", "list"]).contains("Only servers keep backups"));
+        create(&ana, "work");
+        ana.succeed(&["create", "api"]);
+        let write = |text: &str| drop(ana.succeed(&["run", "api", "--", "sh", "-c", &format!("echo {text} > file")]));
+        let read = |bay: &str| ana.succeed(&["run", "--bay", bay, "api", "--", "cat", "file"]).trim().to_owned();
+        write("first");
+        ana.succeed(&["bay", "run", "work", "--", "sudo", "systemd-run", "--quiet", "--unit", "counting", "sleep", "1000"]);
+        ana.succeed(&["backup", "create"]);
+        // The bay went on meanwhile.
+        ana.succeed(&["bay", "run", "work", "--", "systemctl", "is-active", "counting"]);
+        write("second");
+        let first = backups(&ana).remove(0);
+
+        // It has what the bay had then, beside the bay.
+        assert!(ana.fail(&["backup", "restore", &first]).contains("already a bay named work"));
+        ana.succeed(&["backup", "restore", &first, "--as", "old"]);
+        assert_eq!(ana.names(&["bay", "list", "--json"]), ["old", "work"]);
+        assert_eq!((read("old"), read("work")), ("first".into(), "second".into()));
+        ana.succeed(&["bay", "remove", "old", "--yes"]);
+
+        // It is only for whom it belongs to, and within their limits.
+        assert!(backups(&ben).is_empty());
+        assert!(ben.fail(&["backup", "restore", &first]).contains("There is no backup"));
+        assert!(ben.fail(&["backup", "remove", &first, "--yes"]).contains("There is no backup"));
+        assert!(ben.fail(&["admin", "backup", "list"]).contains("administrator"));
+        admin.succeed(&["admin", "limit", "set", "--user", "ana", "--bays", "1"]);
+        assert!(ana.fail(&["backup", "restore", &first, "--as", "old"]).contains("can have 1 bay"));
+        admin.succeed(&["admin", "limit", "set", "--user", "ana", "--bays", "none"]);
+
+        // Of one that is damaged, nothing is left.
+        let file = storage.path().join(format!("{first}.bay"));
+        let whole = fs::read(&file).unwrap();
+        let mut damaged = whole.clone();
+        damaged[whole.len() / 2] ^= 1;
+        fs::write(&file, damaged).unwrap();
+        assert!(!ana.fail(&["backup", "restore", &first, "--as", "old"]).is_empty());
+        fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+        assert!(!ana.fail(&["backup", "restore", &first, "--as", "old"]).is_empty());
+        fs::write(&file, whole).unwrap();
+        assert_eq!((ana.names(&["bay", "list", "--json"]), one.bays()), (vec!["work".to_owned()], 1));
+
+        // The server makes them by itself, and keeps only the last ones.
+        let days_pass = |days: u32| {
+            for table in ["bays", "backups"] {
+                server.change(&format!("update {table} set created = created - interval '{days} days'"));
+            }
+        };
+        days_pass(2);
+        wait_until("there is another backup", || backups(&ana).len() == 2);
+        days_pass(2);
+        wait_until("the first is gone", || files() == 2 && !backups(&ana).contains(&first));
+
+        // The machine breaks, and another takes its place.
+        let last = backups(&ana).pop().unwrap();
+        one.end();
+        admin.succeed(&["admin", "bay", "remove", "ana/work", "--yes"]);
+        admin.succeed(&["admin", "host", "remove", "one"]);
+        let two = Host::join(&server, &admin, "two");
+        admin.succeed(&["admin", "backup", "restore", &last]);
+        assert_eq!(read("work"), "second");
+        assert_eq!(two.bays(), 1);
+        ana.succeed(&["backup", "remove", &last, "--yes"]);
+        assert_eq!(files(), 1);
+        // That of a bay that is gone.
+        server.change("update backups set orphaned = now() - interval '31 days'");
+        wait_until("the last is gone", || files() == 0);
+        assert!(backups(&ana).is_empty());
+        assert_eq!(record(&admin, &["--action", "bay.restore"]), ["ana bay.restore ana/old", "admin bay.restore ana/work"]);
+    }
+
+    #[test]
     #[ignore = "needs a kernel, and to be allowed virtual machines"]
     fn administrators_give_images_names() {
         let mut registry = Registry::start();
@@ -1237,7 +1322,8 @@ mod confined {
     #[test]
     #[ignore = "needs root, systemd and a kernel, and to be allowed virtual machines"]
     fn a_bay_finds_nothing_but_itself() {
-        let server = Server::start();
+        let backups = tempfile::tempdir().unwrap();
+        let server = Server::start_with(&["--backups", backups.path().to_str().unwrap()]);
         let admin = server.admin();
         let folder = format!("/var/lib/hangar-test-{}", std::process::id());
         let programs = program("hangar-host").parent().unwrap().to_str().unwrap().to_owned();
@@ -1302,7 +1388,19 @@ mod confined {
             admin.command(&["bay", "run", "one", "--", "systemctl", "is-active", "counting"]).output().unwrap().status.success()
         });
 
-        for name in ["one", "two"] {
+        // All of it can be copied all the same. Whether that works while it runs is up to the file system.
+        admin.succeed(&["bay", "run", "one", "--", "sh", "-c", "echo mine > file"]);
+        let output = admin.command(&["backup", "create", "one"]).output().unwrap();
+        if !output.status.success() {
+            assert!(text(&output.stderr).contains("can't copy a bay that runs"), "{}", text(&output.stderr));
+            admin.succeed(&["bay", "stop", "one"]);
+            admin.succeed(&["backup", "create", "one"]);
+        }
+        let id = admin.json(&["backup", "list", "--json"])[0]["id"].as_str().unwrap().to_owned();
+        admin.succeed(&["backup", "restore", &id, "--as", "three"]);
+        assert_eq!(admin.succeed(&["bay", "run", "three", "--", "cat", "file"]), "mine\n");
+
+        for name in ["one", "two", "three"] {
             admin.succeed(&["bay", "remove", name, "--yes"]);
         }
         assert_eq!(shell(&format!("ls {folder}/data/bays")), "");
@@ -1324,6 +1422,10 @@ mod cluster {
     impl Cluster {
         /// With this kind of bays. None if there is no cluster to test with.
         fn install(bay_type: &str) -> Option<Self> {
+            Self::install_with(bay_type, "backups.enabled=false")
+        }
+
+        fn install_with(bay_type: &str, setting: &str) -> Option<Self> {
             let Ok(values) = std::env::var("HANGAR_TEST_CLUSTER") else {
                 eprintln!("Nothing is tested without HANGAR_TEST_CLUSTER");
                 return None;
@@ -1337,7 +1439,9 @@ mod cluster {
             cluster.kubectl(&["label", "namespace", &cluster.namespace, &label]);
             let mut command = Command::new("helm");
             command.args(["install", "test", "--namespace", &cluster.namespace, "--values", &values, "--wait"]);
-            command.args(["--set", &format!("address=http://localhost,database.own.enabled=true,bays.types={{{bay_type}}}")]).arg(chart);
+            command
+                .args(["--set", &format!("address=http://localhost,database.own.enabled=true,bays.types={{{bay_type}}},{setting}")])
+                .arg(chart);
             let output = command.output().unwrap();
             assert!(output.status.success(), "{}", text(&output.stderr));
             Some(cluster)
@@ -1454,6 +1558,53 @@ mod cluster {
         for kind in ["statefulsets", "pods", "persistentvolumeclaims", "secrets"] {
             wait_until("nothing is left of the bay", || cluster.of_bays(kind).is_empty());
         }
+    }
+
+    fn snapshots_are_backups(bay_type: &str) {
+        let Some(mut cluster) = Cluster::install_with(bay_type, "backups.enabled=true") else { return };
+        let admin = Person { home: tempfile::tempdir().unwrap(), address: cluster.forward() };
+        admin.redeem(&code(&cluster.kubectl(&["logs", "deployment/test"])), PASSWORD);
+        let run = |bay: &str, script: &str| admin.succeed(&["bay", "run", bay, "--", "sh", "-c", script]);
+        admin.succeed(&["bay", "create", "work", "--type", bay_type, "--memory", "1G", "--cpus", "1", "--disk", "10G"]);
+        run("work", "echo first > file; sudo systemd-run --quiet --unit counting sleep 1000");
+        admin.succeed(&["backup", "create"]);
+        assert_eq!(run("work", "echo second > file; systemctl is-active counting"), "active\n");
+
+        let backups = || admin.json(&["backup", "list", "--json"]).as_array().unwrap().clone();
+        let id = backups()[0]["id"].as_str().unwrap().to_owned();
+        admin.succeed(&["backup", "restore", &id, "--as", "old"]);
+        assert_eq!((run("old", "cat file"), run("work", "cat file")), ("first\n".into(), "second\n".into()));
+
+        // A bay that is stopped needs no pod for it.
+        admin.succeed(&["bay", "remove", "old", "--yes"]);
+        admin.succeed(&["bay", "stop", "work"]);
+        wait_until("the pods have ended", || cluster.of_bays("pods").is_empty());
+        admin.succeed(&["backup", "create"]);
+        assert!(cluster.of_bays("pods").is_empty());
+
+        // They outlive their bay.
+        admin.succeed(&["bay", "remove", "work", "--yes"]);
+        wait_until("the volumes are gone", || cluster.of_bays("persistentvolumeclaims").is_empty());
+        let last = backups()[1]["id"].as_str().unwrap().to_owned();
+        admin.succeed(&["backup", "restore", &last]);
+        assert_eq!(run("work", "cat file"), "second\n");
+        for id in [id, last] {
+            admin.succeed(&["backup", "remove", &id, "--yes"]);
+        }
+        wait_until("no snapshot is left", || cluster.of_bays("volumesnapshots").is_empty());
+        admin.succeed(&["bay", "remove", "work", "--yes"]);
+    }
+
+    #[test]
+    #[ignore = "needs a Kubernetes cluster with /dev/kvm, whose volumes can have snapshots"]
+    fn a_snapshot_is_a_backup() {
+        snapshots_are_backups("vm");
+    }
+
+    #[test]
+    #[ignore = "needs a Kubernetes cluster with a runtime class for containers, whose volumes can have snapshots"]
+    fn a_snapshot_is_a_backup_of_a_container() {
+        snapshots_are_backups("container");
     }
 
     #[test]

@@ -109,6 +109,18 @@ passwordsFor: []
 # For how many days the record of what people did is kept
 keepRecord: 365
 
+# Makes backups of bays: snapshots of their volumes. The cluster needs a storage driver that can make them, and the snapshot controller with
+# its kinds of objects, which many clusters come with
+backups:
+  enabled: false
+  # The VolumeSnapshotClass. The cluster's default if empty
+  class: ""
+  # After how many hours a bay gets another one, if it ran in the meantime
+  everyHours: 24
+  # How many of each bay are kept, and for how many days those of a bay that was deleted
+  keep: 7
+  keepOfDeletedDays: 30
+
 # For the server itself.
 resources:
   requests:

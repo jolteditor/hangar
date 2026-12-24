@@ -110,8 +110,9 @@ fn next_part(disk: &File, position: u64) -> io::Result<Option<(u64, u64)>> {
     Ok(Some((start, end - start)))
 }
 
+/// Copies a file at once. Both share what neither has changed. It fails where the file system can't do that.
 #[cfg(target_os = "macos")]
-fn clone(from: &Path, to: &Path) -> io::Result<()> {
+pub fn clone(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -124,8 +125,9 @@ fn clone(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Copies a file at once. Both share what neither has changed. It fails where the file system can't do that.
 #[cfg(target_os = "linux")]
-fn clone(from: &Path, to: &Path) -> io::Result<()> {
+pub fn clone(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     let (from, to) = (File::open(from)?, File::create(to)?);

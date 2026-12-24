@@ -15,16 +15,16 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use hangar_link::host::{BAY, CONNECTIONS, FromHost, HOST, Join, Joined};
 use hangar_types::api::{
-    BeginSignIn, ChangeHost, ChangeLimits, ChangePassword, ChangePerson, ChangeTeam, Code, Entry, Event, Everything, Failure, FinishSignIn,
-    GoTo, Host, LimitsOf, MoveBay, NewBay, NewHost, NewPerson, NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search,
-    Session, SetTemplate, SignIn, SignOut, Team, Ways,
+    Backup, BeginSignIn, ChangeHost, ChangeLimits, ChangePassword, ChangePerson, ChangeTeam, Code, Entry, Event, Everything, Failure,
+    FinishSignIn, GoTo, Host, LimitsOf, MoveBay, NewBay, NewHost, NewPerson, NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild,
+    Redeem, Restore, Search, Session, SetTemplate, SignIn, SignOut, Team, Ways,
 };
 use hangar_types::{Bay, Template};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{interval, sleep};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::bays::{Bays, Dialler};
+use crate::bays::{Bays, Dialler, Origin, Owner};
 use crate::error::{Error, Result, refuse};
 use crate::hosts::Hosts;
 use crate::hub::join;
@@ -75,7 +75,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/bays/{name}/stop", post(stop_bay))
         .route("/bays/{name}/rebuild", post(rebuild_bay))
         .route("/bays/{name}/size", put(resize_bay))
+        .route("/bays/{name}/backup", post(back_up_bay))
         .route("/bays/{name}/connection", get(connect_bay))
+        .route("/backups", get(backups))
+        .route("/backups/{id}", delete(remove_backup))
+        .route("/backups/{id}/restore", post(restore_backup))
         .route("/people", get(people).post(add_person))
         .route("/people/{name}", patch(change_person).delete(remove_person))
         .route("/people/{name}/code", post(new_code))
@@ -92,6 +96,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
         .route("/all-bays/{owner}/{name}/stop", post(stop_any_bay))
         .route("/all-bays/{owner}/{name}/move", post(move_bay))
+        .route("/all-backups", get(all_backups))
+        .route("/all-backups/{id}", delete(remove_any_backup))
+        .route("/all-backups/{id}/restore", post(restore_any_backup))
         .merge(for_hosts());
     let browsers = Router::new().route(RETURN, get(return_from_provider));
     Router::new().route("/health", get(|| async { "ok" })).merge(browsers).nest(PATH, api).fallback(unknown).with_state(app)
@@ -309,7 +316,8 @@ fn to(sender: UnboundedSender<Event>) -> impl FnMut(String) + Send {
 
 async fn create_bay(State(app): Shared, caller: Caller, Json(new): Json<NewBay>) -> Result<Response> {
     let source = app.templates.find(&new.template).await?;
-    let creation = app.bays.begin(&caller, new, source).await?;
+    let owner = Owner { id: caller.id, name: caller.name.clone() };
+    let creation = app.bays.begin(&caller.actor(), owner, new, Origin::Template(source)).await?;
     Ok(follow(move |sender| async move { app.bays.create(creation, to(sender)).await }))
 }
 
@@ -331,6 +339,41 @@ async fn stop_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) 
 
 async fn resize_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, Json(size): Json<NewSize>) -> Result<Json<Bay>> {
     Ok(Json(app.bays.resize(&caller.actor(), &app.bays.find(caller.id, &name).await?, size).await?))
+}
+
+async fn back_up_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
+    let row = app.bays.find(caller.id, &name).await?;
+    Ok(follow(move |sender| async move { app.bays.back_up(&caller.actor(), &row, to(sender)).await }))
+}
+
+async fn backups(State(app): Shared, caller: Caller) -> Result<Json<Vec<Backup>>> {
+    Ok(Json(app.bays.backups(Some(caller.id)).await?))
+}
+
+async fn all_backups(State(app): Shared, _: Admin) -> Result<Json<Vec<Backup>>> {
+    Ok(Json(app.bays.backups(None).await?))
+}
+
+async fn restore(app: Arc<App>, by: Caller, owner: Option<i64>, id: &str, body: Restore) -> Result<Response> {
+    let creation = app.bays.begin_from(&by.actor(), app.bays.find_backup(owner, id).await?, body.name).await?;
+    Ok(follow(move |sender| async move { app.bays.create(creation, to(sender)).await }))
+}
+
+async fn restore_backup(State(app): Shared, caller: Caller, Path(id): Path<String>, Json(body): Json<Restore>) -> Result<Response> {
+    let owner = caller.id;
+    restore(app, caller, Some(owner), &id, body).await
+}
+
+async fn restore_any_backup(State(app): Shared, Admin(by): Admin, Path(id): Path<String>, Json(body): Json<Restore>) -> Result<Response> {
+    restore(app, by, None, &id, body).await
+}
+
+async fn remove_backup(State(app): Shared, caller: Caller, Path(id): Path<String>) -> Result<Json<()>> {
+    Ok(Json(app.bays.remove_backup(&caller.actor(), &app.bays.find_backup(Some(caller.id), &id).await?).await?))
+}
+
+async fn remove_any_backup(State(app): Shared, Admin(by): Admin, Path(id): Path<String>) -> Result<Json<()>> {
+    Ok(Json(app.bays.remove_backup(&by.actor(), &app.bays.find_backup(None, &id).await?).await?))
 }
 
 async fn remove_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Json<()>> {

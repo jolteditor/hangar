@@ -159,6 +159,8 @@ pub enum Request {
     WatchUsage,
     /// Answers with [`Reply::ProcessorTime`].
     ProcessorTime,
+    /// Has what programs wrote be on the bay's disks, for a copy of them.
+    Sync,
     CreateEnvironment {
         name: String,
         folder: String,
