@@ -1,4 +1,4 @@
-//! Downloads images from their registries, as a VM box needs no Docker here.
+//! Downloads images from their registries, as a VM bay needs no Docker here.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};

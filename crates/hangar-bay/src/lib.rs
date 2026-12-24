@@ -1,7 +1,7 @@
-//! The boxes on this computer: Linux systems that hold environments.
+//! The bays on this computer: Linux systems that hold environments.
 //!
-//! A box's files are with what runs it: in Docker's volumes, or on the disks of a VM. Besides, there is a file with
-//! each box's settings.
+//! A bay's files are with what runs it: in Docker's volumes, or on the disks of a VM. Besides, there is a file with
+//! each bay's settings.
 
 mod agent;
 mod container;
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use vm::Machines;
 pub use vm::machine;
 
-/// What a box is made of.
+/// What a bay is made of.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Type {
@@ -40,16 +40,16 @@ pub enum Type {
 pub enum Status {
     Running,
     Stopped,
-    /// What runs the box can't be asked, as when Docker isn't running.
+    /// What runs the bay can't be asked, as when Docker isn't running.
     Unavailable,
 }
 
-/// What is kept of a box on this computer.
+/// What is kept of a bay on this computer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
     pub name: String,
     #[serde(rename = "type")]
-    pub box_type: Type,
+    pub bay_type: Type,
     /// What its system was made from: the name of one of Hangar's own templates, or an image.
     pub template: String,
     /// Its processor's, as Rust names it.
@@ -75,7 +75,7 @@ pub struct Size {
 /// Told what is being done, for the person who waits.
 pub type Progress<'a> = &'a mut dyn FnMut(&str);
 
-/// A connection to a box's agent, which has said that it is ready.
+/// A connection to a bay's agent, which has said that it is ready.
 pub struct Connection {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
@@ -111,22 +111,22 @@ impl Connection {
                 Some(Message::Reply(Reply::Progress(text))) => progress(&text),
                 Some(Message::Reply(Reply::Failed(error))) => bail!(error),
                 Some(Message::Reply(reply)) => return Ok(reply),
-                _ => bail!("The box closed the connection"),
+                _ => bail!("The bay closed the connection"),
             }
         }
     }
 }
 
-pub struct Boxes {
-    /// Holds a file for each box.
+pub struct Bays {
+    /// Holds a file for each bay.
     folder: PathBuf,
-    /// Holds a file for each box with the environments that it last had.
+    /// Holds a file for each bay with the environments that it last had.
     environments: PathBuf,
     machines: Machines,
 }
 
-impl Boxes {
-    /// The boxes of this user: in `$HANGAR_HOME`, or where the system keeps data of programs.
+impl Bays {
+    /// The bays of this user: in `$HANGAR_HOME`, or where the system keeps data of programs.
     pub fn open() -> Result<Self> {
         let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
         let home = set("HANGAR_HOME")
@@ -134,20 +134,20 @@ impl Boxes {
             .or_else(|| set("HOME").map(|folder| folder.join(".local/share/hangar")))
             .context("There is no home folder: HOME is not set")?;
         let home = std::path::absolute(home)?;
-        Ok(Self { folder: home.join("boxes"), environments: home.join("environments"), machines: Machines::new(&home) })
+        Ok(Self { folder: home.join("bays"), environments: home.join("environments"), machines: Machines::new(&home) })
     }
 
-    /// Makes a box from a template, and starts it.
-    pub fn create(&self, name: &str, box_type: Type, template: &str, size: Size, progress: Progress) -> Result<()> {
+    /// Makes a bay from a template, and starts it.
+    pub fn create(&self, name: &str, bay_type: Type, template: &str, size: Size, progress: Progress) -> Result<()> {
         check_name(name)?;
         if self.path(name).exists() {
-            bail!("There is already a box named {name}");
+            bail!("There is already a bay named {name}");
         }
         let settings = Settings {
             name: name.to_owned(),
-            box_type,
+            bay_type,
             template: template.to_owned(),
-            architecture: match box_type {
+            architecture: match bay_type {
                 Type::Vm => std::env::consts::ARCH.to_owned(),
                 Type::Container => container::architecture()?,
             },
@@ -156,38 +156,38 @@ impl Boxes {
             size,
         };
         fs::create_dir_all(&self.folder).with_context(|| format!("Couldn't make the folder {}", self.folder.display()))?;
-        match box_type {
+        match bay_type {
             Type::Vm => self.machines.create(&settings, progress)?,
             Type::Container => container::create(&settings, progress)?,
         }
-        fs::write(self.path(name), serde_json::to_string_pretty(&settings)? + "\n").context("Couldn't keep the box's settings")?;
+        fs::write(self.path(name), serde_json::to_string_pretty(&settings)? + "\n").context("Couldn't keep the bay's settings")?;
         self.start(name, progress)
     }
 
-    /// All boxes, by name.
+    /// All bays, by name.
     pub fn list(&self) -> Result<Vec<(Settings, Status)>> {
-        let boxes = self.all()?;
-        let has_containers = boxes.iter().any(|settings| settings.box_type == Type::Container);
+        let bays = self.all()?;
+        let has_containers = bays.iter().any(|settings| settings.bay_type == Type::Container);
         let running = if has_containers { container::running().ok() } else { None };
-        let status = |settings: &Settings| match (settings.box_type, &running) {
+        let status = |settings: &Settings| match (settings.bay_type, &running) {
             (Type::Vm, _) if self.machines.is_running(&settings.name) => Status::Running,
             (Type::Container, Some(running)) if running.contains(&settings.name) => Status::Running,
             (Type::Container, None) => Status::Unavailable,
             _ => Status::Stopped,
         };
-        Ok(boxes.into_iter().map(|settings| (settings.clone(), status(&settings))).collect())
+        Ok(bays.into_iter().map(|settings| (settings.clone(), status(&settings))).collect())
     }
 
-    /// The box with this name, or the only one if none is given.
+    /// The bay with this name, or the only one if none is given.
     pub fn find(&self, name: Option<&str>) -> Result<String> {
         if let Some(name) = name {
             return Ok(self.settings(name)?.name);
         }
         let names: Vec<_> = self.all()?.into_iter().map(|settings| settings.name).collect();
         match names.as_slice() {
-            [] => bail!("There is no box yet. Make one with: hangar box create NAME --type vm (or container)"),
+            [] => bail!("There is no bay yet. Make one with: hangar bay create NAME --type vm (or container)"),
             [name] => Ok(name.clone()),
-            _ => bail!("Say which box: {}", names.join(", ")),
+            _ => bail!("Say which bay: {}", names.join(", ")),
         }
     }
 
@@ -198,38 +198,38 @@ impl Boxes {
 
     pub fn stop(&self, name: &str) -> Result<()> {
         let settings = self.settings(name)?;
-        match settings.box_type {
+        match settings.bay_type {
             Type::Vm => self.machines.stop(&settings),
             Type::Container => container::stop(name),
         }
     }
 
-    /// Removes the box and all files in it.
+    /// Removes the bay and all files in it.
     pub fn remove(&self, name: &str) -> Result<()> {
         let settings = self.settings(name)?;
-        match settings.box_type {
+        match settings.bay_type {
             Type::Vm => self.machines.remove(name)?,
             Type::Container => container::remove(name)?,
         }
         let _ = fs::remove_file(self.environments.join(format!("{name}.json")));
-        fs::remove_file(self.path(name)).context("Couldn't remove the box's settings")
+        fs::remove_file(self.path(name)).context("Couldn't remove the bay's settings")
     }
 
-    /// Connects to the box's agent. The box is started if it is stopped.
+    /// Connects to the bay's agent. The bay is started if it is stopped.
     pub fn connect(&self, name: &str, progress: Progress) -> Result<Connection> {
         let settings = self.settings(name)?;
-        match settings.box_type {
+        match settings.bay_type {
             Type::Vm => self.machines.connect(&settings, progress),
             Type::Container => container::connect(&settings, progress),
         }
     }
 
-    /// The box's environments. A box that is stopped isn't started for it: they are those that it last had.
+    /// The bay's environments. A bay that is stopped isn't started for it: they are those that it last had.
     pub fn environments(&self, name: &str, status: Status) -> Result<Vec<EnvironmentInfo>> {
         let file = self.environments.join(format!("{name}.json"));
         if status == Status::Running {
             let Reply::Environments(environments) = self.connect(name, &mut |_| ())?.ask(Request::Environments, &mut |_| ())? else {
-                bail!("Unexpected answer from the box {name}");
+                bail!("Unexpected answer from the bay {name}");
             };
             fs::create_dir_all(&self.environments)?;
             let new = file.with_extension(format!("{}.new", std::process::id()));
@@ -252,24 +252,24 @@ impl Boxes {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(vec![]),
             files => files?,
         };
-        let mut boxes = vec![];
+        let mut bays = vec![];
         for file in files {
             let path = file?.path();
             if let Some(name) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".json")) {
-                boxes.push(self.settings(name)?);
+                bays.push(self.settings(name)?);
             }
         }
-        boxes.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(boxes)
+        bays.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(bays)
     }
 
     fn settings(&self, name: &str) -> Result<Settings> {
         check_name(name)?;
         let text = match fs::read_to_string(self.path(name)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => bail!("There is no box named {name}"),
-            text => text.with_context(|| format!("Couldn't read the settings of the box {name}"))?,
+            Err(error) if error.kind() == ErrorKind::NotFound => bail!("There is no bay named {name}"),
+            text => text.with_context(|| format!("Couldn't read the settings of the bay {name}"))?,
         };
-        serde_json::from_str(&text).with_context(|| format!("The settings of the box {name} are damaged"))
+        serde_json::from_str(&text).with_context(|| format!("The settings of the bay {name} are damaged"))
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -282,16 +282,16 @@ fn short_hash(bytes: impl AsRef<[u8]>) -> String {
     Sha256::digest(bytes).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// A box's name is its host name too.
+/// A bay's name is its host name too.
 fn check_name(name: &str) -> Result<()> {
     let is_plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
     if name.is_empty() || name.len() > 40 || name.starts_with('-') || name.ends_with('-') || !name.bytes().all(is_plain) {
-        bail!("A box's name has up to 40 small letters, digits and '-', and doesn't start or end with '-'");
+        bail!("A bay's name has up to 40 small letters, digits and '-', and doesn't start or end with '-'");
     }
     Ok(())
 }
 
-/// The user that a person gets in their boxes: their name and ID here, unless they are `root`.
+/// The user that a person gets in their bays: their name and ID here, unless they are `root`.
 fn person() -> Result<User> {
     let id = nix::unistd::getuid();
     if id.is_root() {

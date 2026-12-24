@@ -1,4 +1,4 @@
-//! What a VM box needs that a container has from Docker: a first process, a way in, and the time.
+//! What a VM bay needs that a container has from Docker: a first process, a way in, and the time.
 
 use std::convert::Infallible;
 use std::fs::{self, File, Permissions};
@@ -77,7 +77,7 @@ nix::ioctl_write_ptr!(resize, b'f', 16, u64);
 /// Never returns: the process becomes the system's `init`.
 fn boot_machine(boot: &Boot) -> Result<Infallible> {
     prepare_system(boot)?;
-    // They take memory until the box stops.
+    // They take memory until the bay stops.
     for file in [INIT, START] {
         fs::remove_file(file)?;
     }
@@ -122,7 +122,7 @@ fn add_services(agent: &str) -> Result<()> {
 pub fn power_off_system() -> Result<()> {
     let output = Command::new("systemctl").arg("poweroff").output().context("Couldn't run systemctl")?;
     if !output.status.success() {
-        bail!("The box can't shut down: {}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!("The bay can't shut down: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(())
 }

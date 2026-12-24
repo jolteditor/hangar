@@ -1,6 +1,6 @@
 [package]
-name = "hangar-box"
-description = "The boxes on this computer: Linux systems that hold environments."
+name = "hangar-bay"
+description = "The bays on this computer: Linux systems that hold environments."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

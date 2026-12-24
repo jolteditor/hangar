@@ -3,7 +3,7 @@
 A hangar for your coding agents: isolated environments on your own machine, or on one you reach over
 SSH.
 
-> **Status:** early. Environments work on this computer, in boxes that are VMs or containers. VMs have been tried
+> **Status:** early. Environments work on this computer, in bays that are VMs or containers. VMs have been tried
 > only on a Mac with Apple silicon. Other computers are to come.
 
 Several agents working at once get in each other's way: they fight over ports, containers and
@@ -23,26 +23,26 @@ with `x86_64`.
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
-cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # Hangar's part inside a box
+cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # Hangar's part inside a bay
 cargo build
 kernel/build.sh                                                  # the kernel of VMs
 alias hangar="$PWD/target/debug/hangar"
 
-hangar box create work --type vm          # a Linux system for environments, or --type container
-hangar create api --dir src/api           # an environment in it, for this folder in the box
+hangar bay create work --type vm          # a Linux system for environments, or --type container
+hangar create api --dir src/api           # an environment in it, for this folder in the bay
 hangar shell api                          # a terminal, which outlives its window
 hangar run api -- docker run -d -p 3000:80 nginx
 hangar forward api 3000                   # http://localhost:3000, until interrupted
 hangar list
-hangar remove api                         # with its containers; the box's files stay
-hangar box remove work                    # with all files in it
+hangar remove api                         # with its containers; the bay's files stay
+hangar bay remove work                    # with all files in it
 ```
 
 ## Building
 
 ```sh
 cargo test                           # runs the tests that need nothing else
-cargo test -p hangar -- --ignored    # runs those with real boxes; or only container:: or vm::
+cargo test -p hangar -- --ignored    # runs those with real bays; or only container:: or vm::
 cargo fmt                            # formats the code; run before every commit
 ```
 

@@ -1,4 +1,4 @@
-//! Runs the `hangar` command with real boxes of both types. Hangar's other parts have to be built first:
+//! Runs the `hangar` command with real bays of both types. Hangar's other parts have to be built first:
 //!
 //! ```sh
 //! cargo build -p hangar-agent --target aarch64-unknown-linux-musl   # or x86_64
@@ -26,10 +26,10 @@ use tempfile::TempDir;
 /// In Cargo's target folder.
 const KERNEL: &str = if cfg!(target_arch = "aarch64") { "kernel/aarch64/kernel" } else { "kernel/x86_64/kernel" };
 
-/// How long anything here may take, a box's start included.
+/// How long anything here may take, a bay's start included.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// Makes a test for each type of box.
+/// Makes a test for each type of bay.
 macro_rules! for_both_types {
     ($($test:ident)*) => {
         mod container {
@@ -42,8 +42,8 @@ macro_rules! for_both_types {
 }
 
 for_both_types! {
-    a_box_is_a_whole_system
-    files_stay_when_a_box_stops_and_go_when_it_is_removed
+    a_bay_is_a_whole_system
+    files_stay_when_a_bay_stops_and_go_when_it_is_removed
     programs_run_as_if_they_were_here
     a_program_ends_with_its_command
     a_terminal_outlives_its_connections
@@ -54,21 +54,21 @@ for_both_types! {
     environments_have_dockers_that_store_images_once
 }
 
-/// A box that is removed at the end of the test.
-struct TestBox {
-    box_type: &'static str,
+/// A bay that is removed at the end of the test.
+struct TestBay {
+    bay_type: &'static str,
     name: String,
     home: TempDir,
     program: PathBuf,
 }
 
-impl TestBox {
-    fn create(box_type: &'static str, template: &str) -> Self {
+impl TestBay {
+    fn create(bay_type: &'static str, template: &str) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-        let made = Self { box_type, name, home: home(), program: env!("CARGO_BIN_EXE_hangar").into() };
-        let mut arguments = vec!["create", &made.name, "--type", box_type, "--from", template];
-        if box_type == "vm" {
+        let made = Self { bay_type, name, home: home(), program: env!("CARGO_BIN_EXE_hangar").into() };
+        let mut arguments = vec!["create", &made.name, "--type", bay_type, "--from", template];
+        if bay_type == "vm" {
             // Many run at once.
             arguments.extend(["--memory", "2G", "--cpus", "4"]);
         }
@@ -79,13 +79,13 @@ impl TestBox {
 
     /// Whether anything is left of its files.
     fn has_files(&self) -> bool {
-        has_files(self.box_type, &self.home, &self.name)
+        has_files(self.bay_type, &self.home, &self.name)
     }
 
-    /// `hangar box` with these arguments.
+    /// `hangar bay` with these arguments.
     fn hangar(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
-        command.env("HANGAR_HOME", self.home.path()).arg("box").args(arguments).stdin(Stdio::null());
+        command.env("HANGAR_HOME", self.home.path()).arg("bay").args(arguments).stdin(Stdio::null());
         command
     }
 
@@ -140,8 +140,8 @@ impl TestBox {
     }
 
     fn status(&self) -> String {
-        let boxes: serde_json::Value = serde_json::from_str(&self.succeed(&["list", "--json"])).unwrap();
-        boxes[0]["status"].as_str().unwrap().to_owned()
+        let bays: serde_json::Value = serde_json::from_str(&self.succeed(&["list", "--json"])).unwrap();
+        bays[0]["status"].as_str().unwrap().to_owned()
     }
 
     fn shell(&self, terminal: &str) -> Window {
@@ -172,7 +172,7 @@ impl TestBox {
     }
 }
 
-/// A new place for boxes, which shares what takes long to make with all others.
+/// A new place for bays, which shares what takes long to make with all others.
 fn home() -> TempDir {
     // Longer than the paths of sockets may be.
     let home = tempfile::Builder::new().prefix(&"long-".repeat(20)).tempdir().unwrap();
@@ -184,16 +184,16 @@ fn home() -> TempDir {
     home
 }
 
-fn has_files(box_type: &str, home: &TempDir, name: &str) -> bool {
-    if box_type == "vm" {
+fn has_files(bay_type: &str, home: &TempDir, name: &str) -> bool {
+    if bay_type == "vm" {
         return home.path().join("machines").join(name).exists();
     }
-    let filter = format!("label=dev.hangar.box={name}");
+    let filter = format!("label=dev.hangar.bay={name}");
     let volumes = Command::new("docker").args(["volume", "ls", "--quiet", "--filter", &filter]).output().unwrap();
     !volumes.stdout.is_empty()
 }
 
-impl Drop for TestBox {
+impl Drop for TestBay {
     fn drop(&mut self) {
         let _ = self.hangar(&["remove", &self.name, "--yes"]).output();
     }
@@ -282,9 +282,9 @@ fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
-fn a_box_is_a_whole_system(box_type: &'static str) {
+fn a_bay_is_a_whole_system(bay_type: &'static str) {
     for template in ["ubuntu", "rocky"] {
-        let made = TestBox::create(box_type, template);
+        let made = TestBay::create(bay_type, template);
         assert_eq!(made.read("systemctl is-system-running"), "running", "{template}");
         assert_eq!(made.read("systemctl --user is-system-running"), "running", "{template}");
         assert_eq!(made.read("hostname"), made.name);
@@ -296,8 +296,8 @@ fn a_box_is_a_whole_system(box_type: &'static str) {
     }
 }
 
-fn files_stay_when_a_box_stops_and_go_when_it_is_removed(box_type: &'static str) {
-    let made = TestBox::create(box_type, "ubuntu");
+fn files_stay_when_a_bay_stops_and_go_when_it_is_removed(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
     made.read("echo mine > ~/file; sudo sh -c 'echo tool > /usr/local/bin/tool'; sudo sh -c 'echo set > /etc/setting'");
     let id = made.read("cat /etc/machine-id");
     assert_eq!(made.status(), "running");
@@ -316,8 +316,8 @@ fn files_stay_when_a_box_stops_and_go_when_it_is_removed(box_type: &'static str)
     assert_eq!(made.succeed(&["list", "--json"]).trim(), "[]");
 }
 
-fn programs_run_as_if_they_were_here(box_type: &'static str) {
-    let made = TestBox::create(box_type, "ubuntu");
+fn programs_run_as_if_they_were_here(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
     let output = made.run("echo out; echo error >&2; exit 3");
     assert_eq!((text(&output.stdout).as_str(), text(&output.stderr).as_str(), output.status.code()), ("out\n", "error\n", Some(3)));
     assert_eq!(made.run("kill -9 $$").status.code(), Some(137));
@@ -347,8 +347,8 @@ fn programs_run_as_if_they_were_here(box_type: &'static str) {
     assert!(output.stdout[4..] == sent, "the bytes differ");
 }
 
-fn a_program_ends_with_its_command(box_type: &'static str) {
-    let made = TestBox::create(box_type, "ubuntu");
+fn a_program_ends_with_its_command(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
     let is_running = |program: &str| made.run(&format!("pgrep -f '^{program}$'")).status.success();
 
     let mut interrupted = made.hangar(&["run", &made.name, "--", "sleep", "1001"]).stdin(Stdio::piped()).spawn().unwrap();
@@ -372,8 +372,8 @@ fn a_program_ends_with_its_command(box_type: &'static str) {
     assert!(start.elapsed() < Duration::from_secs(10));
 }
 
-fn a_terminal_outlives_its_connections(box_type: &'static str) {
-    let made = TestBox::create(box_type, "ubuntu");
+fn a_terminal_outlives_its_connections(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
     let mut first = made.shell("work");
     first.expect("$ ");
     first.enter("export KEPT=yes; stty size; seq 100; echo end-$((40+2))");
@@ -414,8 +414,8 @@ fn strip(screen: &str) -> String {
     screen.replace("\x1b[m", "")
 }
 
-fn an_update_ends_nothing(box_type: &'static str) {
-    let mut made = TestBox::create(box_type, "ubuntu");
+fn an_update_ends_nothing(bay_type: &'static str) {
+    let mut made = TestBay::create(bay_type, "ubuntu");
     let mut before = made.shell("work");
     before.expect("$ ");
     before.enter("export KEPT=yes; echo ready-$((1+1))");
@@ -442,21 +442,21 @@ fn an_update_ends_nothing(box_type: &'static str) {
     assert_eq!(made.read("cat ~/file; ls /run/hangar | grep -c agent-"), "mine\n1");
 }
 
-fn an_image_that_cannot_start_is_refused(box_type: &'static str) {
+fn an_image_that_cannot_start_is_refused(bay_type: &'static str) {
     let home = home();
     let hangar = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_hangar")).env("HANGAR_HOME", home.path()).arg("box").args(arguments).output().unwrap()
+        Command::new(env!("CARGO_BIN_EXE_hangar")).env("HANGAR_HOME", home.path()).arg("bay").args(arguments).output().unwrap()
     };
     let name = format!("test-{}-refused", std::process::id());
-    let output = hangar(&["create", &name, "--type", box_type, "--from", "ubuntu:26.04"]);
+    let output = hangar(&["create", &name, "--type", bay_type, "--from", "ubuntu:26.04"]);
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("it has no "), "{}", text(&output.stderr));
     assert_eq!(text(&hangar(&["list", "--json"]).stdout).trim(), "[]");
-    assert!(!has_files(box_type, &home, &name));
+    assert!(!has_files(bay_type, &home, &name));
 }
 
-fn environments_keep_apart(box_type: &'static str) {
-    let made = TestBox::create(box_type, "ubuntu");
+fn environments_keep_apart(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
     made.change(&["create", "one", "--dir", "src/one"]);
     made.change(&["create", "number-two"]);
     assert_eq!(made.list(), ["number-two running", "one running"]);
@@ -502,7 +502,7 @@ fn environments_keep_apart(box_type: &'static str) {
     assert_eq!(made.read_in("number-two", "curl -sm 5 localhost:3000"), "number-two");
     assert_eq!(made.read_in("one", "ls /tmp; pgrep -c perl || true"), "0");
 
-    // What is frozen doesn't hold up the box.
+    // What is frozen doesn't hold up the bay.
     made.change(&["freeze", "one"]);
     let start = Instant::now();
     made.succeed(&["stop", &made.name]);
@@ -515,8 +515,8 @@ fn environments_keep_apart(box_type: &'static str) {
     assert_eq!(made.read("ls -d ~/src/one; grep -c one /etc/hosts || true"), format!("{home}/src/one\n0"));
 }
 
-fn environments_have_limits_terminals_and_reachable_ports(box_type: &'static str) {
-    let made = TestBox::create(box_type, "rocky");
+fn environments_have_limits_terminals_and_reachable_ports(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "rocky");
     made.change(&["create", "api"]);
     let hog = "head -c 200M /dev/zero | tail | wc -c";
     assert_eq!(made.read_in("api", hog), "209715200");
@@ -595,8 +595,8 @@ s.ThreadingTCPServer(('127.0.0.1', 4000), Echo).serve_forever()";
     server.wait().unwrap();
 }
 
-fn environments_have_dockers_that_store_images_once(box_type: &'static str) {
-    let made = TestBox::create(box_type, "ubuntu");
+fn environments_have_dockers_that_store_images_once(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
     for name in ["one", "two"] {
         made.change(&["create", name]);
     }
@@ -643,13 +643,13 @@ fn mistakes_are_explained() {
     let home = TempDir::new().unwrap();
     let error = |arguments: &[&str], path: &Path| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hangar"));
-        let output = command.env("HANGAR_HOME", home.path()).env("PATH", path).arg("box").args(arguments).output().unwrap();
+        let output = command.env("HANGAR_HOME", home.path()).env("PATH", path).arg("bay").args(arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(125), "{arguments:?}");
         text(&output.stderr)
     };
-    assert!(error(&["run", "--", "true"], home.path()).contains("hangar box create"));
-    assert!(error(&["start", "none"], home.path()).contains("no box named none"));
-    assert!(error(&["start", "../none"], home.path()).contains("A box's name"));
-    assert!(error(&["create", "Capital", "--type", "container"], home.path()).contains("A box's name"));
+    assert!(error(&["run", "--", "true"], home.path()).contains("hangar bay create"));
+    assert!(error(&["start", "none"], home.path()).contains("no bay named none"));
+    assert!(error(&["start", "../none"], home.path()).contains("A bay's name"));
+    assert!(error(&["create", "Capital", "--type", "container"], home.path()).contains("A bay's name"));
     assert!(error(&["create", "work", "--type", "container"], home.path()).contains("Docker isn't installed"));
 }

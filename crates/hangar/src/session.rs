@@ -1,4 +1,4 @@
-//! Connects a program in a box to this process's own streams, or to the terminal it runs in.
+//! Connects a program in a bay to this process's own streams, or to the terminal it runs in.
 
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::net::TcpListener;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context as _, Result, bail};
-use hangar_box::Connection;
+use hangar_bay::Connection;
 use hangar_proto::{INPUT_WINDOW, Links, Message, Reply, Request, Run, Signal, Size, Terminal, Window};
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
@@ -39,7 +39,7 @@ fn size() -> Size {
     if size.ws_col == 0 || size.ws_row == 0 { Size { columns: 80, rows: 24 } } else { Size { columns: size.ws_col, rows: size.ws_row } }
 }
 
-/// What a program in the box is told of this terminal.
+/// What a program in the bay is told of this terminal.
 pub fn variables(in_terminal: bool) -> Vec<(String, String)> {
     let names: &[&str] = if in_terminal { &["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"] } else { &[] };
     names.iter().filter_map(|&name| Some((name.to_owned(), std::env::var(name).ok()?))).collect()
@@ -50,7 +50,7 @@ pub fn run(connection: Connection, run: Run) -> Result<ExitCode> {
     let in_terminal = run.size.is_some();
     match serve(connection, Request::Run(run), in_terminal, true)?.1 {
         End::Exited(code) => Ok(code),
-        End::Lost => bail!("The connection to the box was lost"),
+        End::Lost => bail!("The connection to the bay was lost"),
     }
 }
 
@@ -77,16 +77,16 @@ pub fn forward(mut connection: Connection, environment: String, listeners: Vec<(
     match Message::read(&mut connection.reader)? {
         Some(Message::Reply(Reply::Started { .. })) => {}
         Some(Message::Reply(Reply::Failed(error))) => bail!(error),
-        _ => bail!("The connection to the box was lost"),
+        _ => bail!("The connection to the bay was lost"),
     }
     let links = Links::new(std::mem::replace(&mut connection.writer, Box::new(io::sink())));
     for (listener, port) in listeners {
         let links = links.clone();
         thread::spawn(move || listener.incoming().flatten().for_each(|stream| links.carry(stream, port)));
     }
-    let nothing = |_| Err("The box can't connect to this computer".to_owned());
+    let nothing = |_| Err("The bay can't connect to this computer".to_owned());
     links.serve(&mut connection.reader, nothing, |error| eprintln!("hangar: {error}"));
-    bail!("The connection to the box was lost")
+    bail!("The connection to the bay was lost")
 }
 
 enum End {

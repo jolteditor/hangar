@@ -1,4 +1,4 @@
-//! Docker's programs, which a box downloads once.
+//! Docker's programs, which a bay downloads once.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -58,11 +58,11 @@ pub fn programs() -> PathBuf {
     Path::new(FOLDER).join(VERSION).join("docker")
 }
 
-/// Puts them into the box unless they are there. Other versions stay, as environments may be using them.
+/// Puts them into the bay unless they are there. Other versions stay, as environments may be using them.
 pub fn install(progress: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
     let folder = Path::new(FOLDER).join(VERSION);
     if !folder.exists() {
-        progress("Downloading Docker, once for this box")?;
+        progress("Downloading Docker, once for this bay")?;
         let new = Path::new(FOLDER).join("new");
         let _ = fs::remove_dir_all(&new);
         fs::create_dir_all(new.join("plugins"))?;

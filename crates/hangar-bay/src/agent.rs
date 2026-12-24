@@ -1,4 +1,4 @@
-//! The parts of Hangar beside the command. One is the agent that it puts into boxes.
+//! The parts of Hangar beside the command. One is the agent that it puts into bays.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// The agent for boxes of this architecture, as Rust names it.
+    /// The agent for bays of this architecture, as Rust names it.
     pub fn find(architecture: &str) -> Result<Self> {
         let path = find(
             &format!("hangar-agent-{architecture}"),
@@ -26,7 +26,7 @@ impl Agent {
         Ok(Self { program, id })
     }
 
-    /// Where it is in a running box. Several builds may be side by side.
+    /// Where it is in a running bay. Several builds may be side by side.
     pub fn path(&self) -> String {
         format!("/run/hangar/agent-{}", self.id)
     }

@@ -31,20 +31,20 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// The most bytes that a message carries.
 pub const MAX_PAYLOAD: usize = 1 << 20;
 
-/// The vsock port of a VM box at which its agents are reached. It must stay the same.
+/// The vsock port of a VM bay at which its agents are reached. It must stay the same.
 pub const AGENT_PORT: u32 = 1024;
 
 /// What the agent is to do as a virtual machine's first process.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Start {
-    /// Start the box on its disks.
+    /// Start the bay on its disks.
     Boot(Boot),
     /// Wait for [`Request::Install`].
     Install,
 }
 
-/// A system to put on an empty disk, for boxes to be copied from it.
+/// A system to put on an empty disk, for bays to be copied from it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Install {
     /// The sizes of the image's layers: tar archives, one after the other on the machine's third disk.
@@ -58,10 +58,10 @@ pub struct Install {
     pub name_server: String,
 }
 
-/// How a box is to start, given to the agent that starts it.
+/// How a bay is to start, given to the agent that starts it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Boot {
-    /// The box's host name.
+    /// The bay's host name.
     pub host_name: String,
     /// Where the agent puts itself, for the command to find.
     pub agent_path: String,
@@ -70,7 +70,7 @@ pub struct Boot {
     pub name_server: Option<String>,
 }
 
-/// The person's user in a box.
+/// The person's user in a bay.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct User {
     pub name: String,
@@ -88,13 +88,13 @@ pub struct Size {
 pub enum Request {
     /// Fills a VM's empty disks. Only an agent that was started for it does.
     Install(Install),
-    /// Shuts a VM box down. The answer comes before it does.
+    /// Shuts a VM bay down. The answer comes before it does.
     PowerOff,
     /// Runs a program, which ends with the connection.
     Run(Run),
     /// Attaches to a terminal, which is started if there is none of that name.
     Terminal(Terminal),
-    /// Lists the terminals of an environment, or of the box itself.
+    /// Lists the terminals of an environment, or of the bay itself.
     Terminals {
         environment: Option<String>,
     },
@@ -166,11 +166,11 @@ pub enum EnvironmentStatus {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Run {
-    /// The environment to run it in, which is started if it is stopped, or none for the box itself.
+    /// The environment to run it in, which is started if it is stopped, or none for the bay itself.
     pub environment: Option<String>,
     /// The program and its arguments.
     pub command: Vec<String>,
-    /// The folder it starts in. If none, it is the environment's, or the user's home in the box itself.
+    /// The folder it starts in. If none, it is the environment's, or the user's home in the bay itself.
     pub folder: Option<String>,
     /// Added to the program's environment.
     pub variables: Vec<(String, String)>,

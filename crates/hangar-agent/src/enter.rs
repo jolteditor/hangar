@@ -33,8 +33,8 @@ pub struct Launch {
 
 /// Never returns: the process becomes the program.
 pub fn enter(launch: &Launch) -> Result<Infallible> {
-    let name = fs::read_to_string(USER_FILE).context("The box has no user")?;
-    let user = User::from_name(&name)?.with_context(|| format!("The box has no user {name}"))?;
+    let name = fs::read_to_string(USER_FILE).context("The bay has no user")?;
+    let user = User::from_name(&name)?.with_context(|| format!("The bay has no user {name}"))?;
     unistd::initgroups(&CString::new(name)?, user.gid)?;
     unistd::setgid(user.gid)?;
     unistd::setuid(user.uid)?;
@@ -109,7 +109,7 @@ fn variables(user: &User, shell: &Path, launch: &Launch) -> BTreeMap<String, Str
     variables
 }
 
-/// Whether programs in the box can look up what the terminal can do. New ones are often missing.
+/// Whether programs in the bay can look up what the terminal can do. New ones are often missing.
 fn knows_terminal(name: &str) -> bool {
     let folders = ["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo"];
     name.chars().next().is_some_and(|first| folders.iter().any(|folder| Path::new(folder).join(first.to_string()).join(name).exists()))

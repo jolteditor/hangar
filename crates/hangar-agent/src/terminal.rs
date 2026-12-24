@@ -34,7 +34,7 @@ use crate::enter::Launch;
 use crate::environment;
 use crate::program::{self, SLICE, exit_code, notify_ready, read_output, resize, spawn_in_terminal, unit_name};
 
-/// Has the sockets of the box's own terminals.
+/// Has the sockets of the bay's own terminals.
 const FOLDER: &str = "/run/hangar/terminals";
 
 /// How many lines above the screen a client that attaches is sent.
@@ -207,7 +207,7 @@ pub fn hold(hold: Hold) -> Result<()> {
     let path = hold.socket;
     let listener = UnixListener::bind(&path).context("Couldn't make the terminal's socket")?;
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-    // In the box itself, the service's own will do.
+    // In the bay itself, the service's own will do.
     let group = hold.launch.environment.as_deref().map(environment::group).transpose()?;
     let (mut child, terminal) = spawn_in_terminal(program::enter(&hold.launch)?, &hold.launch, group.as_ref(), size)?;
     let holder = Arc::new(Holder {

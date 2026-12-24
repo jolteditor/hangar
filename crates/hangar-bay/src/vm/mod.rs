@@ -1,6 +1,6 @@
-//! Boxes that are virtual machines, each run by a process of its own, `hangar-krun`.
+//! Bays that are virtual machines, each run by a process of its own, `hangar-krun`.
 //!
-//! A box is a folder with two disks: one for its system, and one for what is kept when that is replaced. The kernel
+//! A bay is a folder with two disks: one for its system, and one for what is kept when that is replaced. The kernel
 //! and the agent come from Hangar at each start.
 
 mod disk;
@@ -24,12 +24,12 @@ use nix::sys::signal::{Signal, kill};
 use crate::agent::Agent;
 use crate::{Carrier, Connection, Progress, Settings};
 
-/// How long a box may take to start, and to stop by itself.
+/// How long a bay may take to start, and to stop by itself.
 const TIME_TO_START: Duration = Duration::from_secs(30);
 const TIME_TO_STOP: Duration = Duration::from_secs(30);
 
 pub struct Machines {
-    /// Holds a folder for each box.
+    /// Holds a folder for each bay.
     folder: PathBuf,
     /// Holds a folder for each template, with the same disks.
     templates: PathBuf,
@@ -50,7 +50,7 @@ impl Machines {
         check_computer()?;
         let folder = self.folder(&settings.name);
         if folder.exists() {
-            bail!("There is already a folder {}, which may be of an earlier box. Delete it if you don't need its files", folder.display());
+            bail!("There is already a folder {}, which may be of an earlier bay. Delete it if you don't need its files", folder.display());
         }
         let template = self.template(&settings.template, progress)?;
         fs::create_dir_all(&folder).with_context(|| format!("Couldn't make the folder {}", folder.display()))?;
@@ -90,14 +90,14 @@ impl Machines {
     pub fn remove(&self, name: &str) -> Result<()> {
         let folder = self.folder(name);
         end(&folder)?;
-        machine::delete(&folder).context("Couldn't delete the box's files")
+        machine::delete(&folder).context("Couldn't delete the bay's files")
     }
 
     pub fn connect(&self, settings: &Settings, progress: Progress) -> Result<Connection> {
         let agent = Agent::find(&settings.architecture)?;
         let folder = self.folder(&settings.name);
         if !folder.join(machine::DISKS[0]).exists() {
-            bail!("The box's files are gone: there is no folder {}", folder.display());
+            bail!("The bay's files are gone: there is no folder {}", folder.display());
         }
         if machine::process(&folder).is_some() {
             return wait_for_connection(settings, &folder, &agent);
@@ -106,7 +106,7 @@ impl Machines {
         let turn = File::create(folder.join("starting"))?;
         turn.lock()?;
         if machine::process(&folder).is_none() {
-            progress(&format!("Starting the box {}", settings.name));
+            progress(&format!("Starting the bay {}", settings.name));
             let boot = Boot {
                 host_name: settings.name.clone(),
                 agent_path: agent.path(),
@@ -122,14 +122,14 @@ impl Machines {
 /// Says what is missing if this computer can't run virtual machines.
 fn check_computer() -> Result<()> {
     if cfg!(all(target_os = "macos", not(target_arch = "aarch64"))) {
-        bail!("VMs need a Mac with Apple silicon. This one can have container boxes");
+        bail!("VMs need a Mac with Apple silicon. This one can have container bays");
     }
     if cfg!(target_os = "linux") {
         match File::options().read(true).write(true).open("/dev/kvm") {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 bail!("You may not run VMs on this computer. To be allowed to, run: sudo usermod -aG kvm $USER, and sign in again")
             }
-            Err(error) => bail!("This computer can't run VMs, but it can have container boxes. /dev/kvm: {error}"),
+            Err(error) => bail!("This computer can't run VMs, but it can have container bays. /dev/kvm: {error}"),
             Ok(_) => {}
         }
     }
@@ -143,13 +143,13 @@ fn wait_for_connection(settings: &Settings, folder: &Path, agent: &Agent) -> Res
             return Ok(connection);
         }
         if machine::process(folder).is_none() || start.elapsed() > TIME_TO_START {
-            bail!("The box {} didn't start. {}", settings.name, machine::problem(folder));
+            bail!("The bay {} didn't start. {}", settings.name, machine::problem(folder));
         }
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// None if the box doesn't answer, as while it starts.
+/// None if the bay doesn't answer, as while it starts.
 fn try_connect(folder: &Path, agent: &Agent) -> Option<Connection> {
     let mut socket = machine::open(folder).ok()?;
     // macOS doesn't let it be set once the other end is gone, which is an answer too.

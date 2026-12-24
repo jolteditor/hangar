@@ -1,4 +1,4 @@
-//! Environments: parts of the box with a network, process IDs, a `/tmp` and a Docker of their own.
+//! Environments: parts of the bay with a network, process IDs, a `/tmp` and a Docker of their own.
 //!
 //! Each is a systemd slice, which holds:
 //!
@@ -126,7 +126,7 @@ pub fn limit(name: &str, limits: Limits) -> Result<()> {
     apply_limits(&settings)
 }
 
-/// Takes effect at once. systemd forgets it when the box stops.
+/// Takes effect at once. systemd forgets it when the bay stops.
 fn apply_limits(Settings { name, limits, .. }: &Settings) -> Result<()> {
     let memory = limits.memory.map_or("infinity".to_owned(), |memory| memory.to_string());
     let swap = if limits.memory.is_some() { "0" } else { "infinity" };
@@ -190,8 +190,8 @@ pub fn start(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// What is frozen can't end by itself, and would hold up the box when that stops. So there is a unit that
-/// thaws it when stopped, which the box does before it stops the environment.
+/// What is frozen can't end by itself, and would hold up the bay when that stops. So there is a unit that
+/// thaws it when stopped, which the bay does before it stops the environment.
 fn freeze(name: &str) -> Result<()> {
     match status(name) {
         EnvironmentStatus::Stopped => bail!("The environment {name} is stopped"),
@@ -384,8 +384,8 @@ fn lock() -> Result<File> {
 }
 
 fn person() -> Result<User> {
-    let name = fs::read_to_string(USER_FILE).context("The box has no user")?;
-    User::from_name(&name)?.with_context(|| format!("The box has no user {name}"))
+    let name = fs::read_to_string(USER_FILE).context("The bay has no user")?;
+    User::from_name(&name)?.with_context(|| format!("The bay has no user {name}"))
 }
 
 /// Makes the folder, and those above it, as the person's own.
@@ -400,7 +400,7 @@ fn make_folder(folder: &Path, user: &User) -> Result<()> {
     Ok(())
 }
 
-/// Has Docker's usual address lead to the environment's own Docker. In the box itself it leads nowhere.
+/// Has Docker's usual address lead to the environment's own Docker. In the bay itself it leads nowhere.
 fn link_docker() -> Result<()> {
     let usual = Path::new("/run/docker.sock");
     if fs::symlink_metadata(usual).is_err() {

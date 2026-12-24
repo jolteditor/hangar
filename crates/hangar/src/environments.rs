@@ -7,28 +7,28 @@ use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use hangar_box::{Boxes, Size, Status, Type};
+use hangar_bay::{Bays, Size, Status, Type};
 use hangar_proto::{Change, EnvironmentInfo, EnvironmentStatus, Limits, Reply, Request, Run};
 use serde::Serialize;
 
-use crate::boxes::{confirm, connect, folder, list_terminals, print_table, progress};
+use crate::bays::{confirm, connect, folder, list_terminals, print_table, progress};
 use crate::session;
 
-/// The box that someone without one is offered.
-const FIRST_BOX: &str = "main";
+/// The bay that someone without one is offered.
+const FIRST_BAY: &str = "main";
 
 #[derive(Subcommand)]
 pub enum Command {
     /// Make an environment and start it
     Create {
         name: String,
-        /// The folder in the box that it is for, which is made if needed. The home if left out
+        /// The folder in the bay that it is for, which is made if needed. The home if left out
         #[arg(long)]
         dir: Option<String>,
         #[command(flatten)]
         place: Place,
     },
-    /// List the environments of all boxes
+    /// List the environments of all bays
     List {
         /// Write JSON, for programs
         #[arg(long)]
@@ -42,7 +42,7 @@ pub enum Command {
     Freeze(Named),
     /// Go on with a frozen environment
     Thaw(Named),
-    /// Delete an environment, with its containers and volumes. The box's files stay
+    /// Delete an environment, with its containers and volumes. The bay's files stay
     Remove {
         #[command(flatten)]
         named: Named,
@@ -104,9 +104,9 @@ pub enum Command {
 
 #[derive(Args)]
 pub struct Place {
-    /// The box, which may be left out if there is only one
-    #[arg(long = "box", env = "HANGAR_BOX", value_name = "BOX")]
-    box_name: Option<String>,
+    /// The bay, which may be left out if there is only one
+    #[arg(long = "bay", env = "HANGAR_BAY", value_name = "BAY")]
+    bay_name: Option<String>,
 }
 
 #[derive(Args)]
@@ -131,8 +131,8 @@ pub struct LimitOptions {
 /// An environment as programs read it. The format is stable.
 #[derive(Serialize)]
 struct Listed {
-    #[serde(rename = "box")]
-    box_name: String,
+    #[serde(rename = "bay")]
+    bay_name: String,
     name: String,
     folder: String,
     status: EnvironmentStatus,
@@ -141,103 +141,103 @@ struct Listed {
 }
 
 pub fn run(command: Command) -> Result<ExitCode> {
-    let boxes = Boxes::open()?;
+    let bays = Bays::open()?;
     match command {
         Command::Create { name, dir, place } => {
-            if place.box_name.is_none() && boxes.list()?.is_empty() {
-                offer_box(&boxes)?;
+            if place.bay_name.is_none() && bays.list()?.is_empty() {
+                offer_bay(&bays)?;
             }
             let folder = dir.map(folder).unwrap_or_default();
-            change(&boxes, &place, Request::CreateEnvironment { name, folder })?;
+            change(&bays, &place, Request::CreateEnvironment { name, folder })?;
         }
-        Command::List { json } => list(&boxes, json)?,
-        Command::Start(named) => change_to(&boxes, named, Change::Start)?,
-        Command::Stop(named) => change_to(&boxes, named, Change::Stop)?,
-        Command::Freeze(named) => change_to(&boxes, named, Change::Freeze)?,
-        Command::Thaw(named) => change_to(&boxes, named, Change::Thaw)?,
+        Command::List { json } => list(&bays, json)?,
+        Command::Start(named) => change_to(&bays, named, Change::Start)?,
+        Command::Stop(named) => change_to(&bays, named, Change::Stop)?,
+        Command::Freeze(named) => change_to(&bays, named, Change::Freeze)?,
+        Command::Thaw(named) => change_to(&bays, named, Change::Thaw)?,
         Command::Remove { named, yes } => {
             if !yes {
-                confirm("the environment with its containers and volumes, but not the box's files", &named.name)?;
+                confirm("the environment with its containers and volumes, but not the bay's files", &named.name)?;
             }
-            change_to(&boxes, named, Change::Remove)?;
+            change_to(&bays, named, Change::Remove)?;
         }
         Command::Run { named, dir, command } => {
-            let connection = connect(&boxes, named.place.box_name.as_deref())?.1;
+            let connection = connect(&bays, named.place.bay_name.as_deref())?.1;
             let size = session::terminal_size();
             let (environment, folder) = (Some(named.name), dir.map(folder));
             return session::run(connection, Run { environment, command, folder, variables: session::variables(size.is_some()), size });
         }
         Command::Shell { named: Named { name, place }, terminal, dir } => {
-            let connection = connect(&boxes, place.box_name.as_deref())?.1;
+            let connection = connect(&bays, place.bay_name.as_deref())?.1;
             let hint = |terminal: &str| format!("hangar shell {name} --terminal {terminal}");
             return session::shell(connection, Some(name.clone()), terminal, dir.map(folder), hint);
         }
-        Command::Terminals { named, json } => match ask(&boxes, &named.place, Request::Terminals { environment: Some(named.name) })? {
+        Command::Terminals { named, json } => match ask(&bays, &named.place, Request::Terminals { environment: Some(named.name) })? {
             Reply::Terminals(terminals) => list_terminals(&terminals, json)?,
-            _ => bail!("Unexpected answer from the box"),
+            _ => bail!("Unexpected answer from the bay"),
         },
         Command::Close { named, terminal } => {
-            ask(&boxes, &named.place, Request::CloseTerminal { environment: Some(named.name), name: terminal })?;
+            ask(&bays, &named.place, Request::CloseTerminal { environment: Some(named.name), name: terminal })?;
         }
         Command::Limit { named, limits: LimitOptions { memory, cpus } } => {
             let limits = Limits { memory, processors: cpus };
-            change(&boxes, &named.place, Request::LimitEnvironment { name: named.name, limits })?;
+            change(&bays, &named.place, Request::LimitEnvironment { name: named.name, limits })?;
         }
-        Command::Forward { named, ports } => forward(&boxes, named, &ports)?,
+        Command::Forward { named, ports } => forward(&bays, named, &ports)?,
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn ask(boxes: &Boxes, place: &Place, request: Request) -> Result<Reply> {
-    connect(boxes, place.box_name.as_deref())?.1.ask(request, &mut progress)
+fn ask(bays: &Bays, place: &Place, request: Request) -> Result<Reply> {
+    connect(bays, place.bay_name.as_deref())?.1.ask(request, &mut progress)
 }
 
-/// Also has this computer know of the box's environments when the box is stopped.
-fn change(boxes: &Boxes, place: &Place, request: Request) -> Result<()> {
-    let (name, connection) = connect(boxes, place.box_name.as_deref())?;
+/// Also has this computer know of the bay's environments when the bay is stopped.
+fn change(bays: &Bays, place: &Place, request: Request) -> Result<()> {
+    let (name, connection) = connect(bays, place.bay_name.as_deref())?;
     connection.ask(request, &mut progress)?;
-    boxes.environments(&name, Status::Running)?;
+    bays.environments(&name, Status::Running)?;
     Ok(())
 }
 
-fn change_to(boxes: &Boxes, named: Named, change_to: Change) -> Result<()> {
-    change(boxes, &named.place, Request::ChangeEnvironment { name: named.name, change: change_to })
+fn change_to(bays: &Bays, named: Named, change_to: Change) -> Result<()> {
+    change(bays, &named.place, Request::ChangeEnvironment { name: named.name, change: change_to })
 }
 
-fn offer_box(boxes: &Boxes) -> Result<()> {
+fn offer_bay(bays: &Bays) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        bail!("There is no box yet, which holds environments. Make one with: hangar box create {FIRST_BOX} --type vm (or container)");
+        bail!("There is no bay yet, which holds environments. Make one with: hangar bay create {FIRST_BAY} --type vm (or container)");
     }
-    eprintln!("There is no box yet, which holds environments. One with Ubuntu can be made now, of either type:");
+    eprintln!("There is no bay yet, which holds environments. One with Ubuntu can be made now, of either type:");
     eprintln!("  vm         a virtual machine, which keeps what runs in it away from this computer");
     eprintln!("  container  a privileged Docker container, which is lighter and prevents only accidents");
     eprint!("Type: ");
     std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
-    let box_type = match answer.trim() {
+    let bay_type = match answer.trim() {
         "vm" => Type::Vm,
         "container" => Type::Container,
-        _ => bail!("No box was made. For all choices, see: hangar box create --help"),
+        _ => bail!("No bay was made. For all choices, see: hangar bay create --help"),
     };
-    boxes.create(FIRST_BOX, box_type, "ubuntu", Size::default(), &mut progress)
+    bays.create(FIRST_BAY, bay_type, "ubuntu", Size::default(), &mut progress)
 }
 
-fn list(boxes: &Boxes, json: bool) -> Result<()> {
+fn list(bays: &Bays, json: bool) -> Result<()> {
     let found = thread::scope(|scope| {
-        let boxes_and_threads: Vec<_> = boxes
+        let bays_and_threads: Vec<_> = bays
             .list()?
             .into_iter()
             .map(|(settings, status)| {
                 let name = settings.name.clone();
-                (settings.name, scope.spawn(move || boxes.environments(&name, status)))
+                (settings.name, scope.spawn(move || bays.environments(&name, status)))
             })
             .collect();
         let mut found = vec![];
-        for (box_name, thread) in boxes_and_threads {
-            let environments = thread.join().map_err(|_| anyhow::anyhow!("Couldn't ask the box {box_name}"))??;
+        for (bay_name, thread) in bays_and_threads {
+            let environments = thread.join().map_err(|_| anyhow::anyhow!("Couldn't ask the bay {bay_name}"))??;
             found.extend(environments.into_iter().map(|EnvironmentInfo { name, folder, status, created, limits }| Listed {
-                box_name: box_name.clone(),
+                bay_name: bay_name.clone(),
                 name,
                 folder,
                 status,
@@ -257,9 +257,9 @@ fn list(boxes: &Boxes, json: bool) -> Result<()> {
             EnvironmentStatus::Frozen => "frozen",
             EnvironmentStatus::Stopped => "stopped",
         };
-        [listed.name, status.into(), listed.box_name, listed.folder]
+        [listed.name, status.into(), listed.bay_name, listed.folder]
     });
-    print_table(["NAME", "STATUS", "BOX", "FOLDER"], rows.collect());
+    print_table(["NAME", "STATUS", "BAY", "FOLDER"], rows.collect());
     Ok(())
 }
 
@@ -271,7 +271,7 @@ fn ports(text: &str) -> Result<(u16, u16), String> {
     }
 }
 
-fn forward(boxes: &Boxes, named: Named, ports: &[(u16, u16)]) -> Result<()> {
+fn forward(bays: &Bays, named: Named, ports: &[(u16, u16)]) -> Result<()> {
     let mut listeners = vec![];
     for &(here, there) in ports {
         // Programs that look up `localhost` may try either.
@@ -285,7 +285,7 @@ fn forward(boxes: &Boxes, named: Named, ports: &[(u16, u16)]) -> Result<()> {
             }
         }
     }
-    let connection = connect(boxes, named.place.box_name.as_deref())?.1;
+    let connection = connect(bays, named.place.bay_name.as_deref())?.1;
     for (here, there) in ports {
         eprintln!("localhost:{here} leads to port {there} of {}", named.name);
     }

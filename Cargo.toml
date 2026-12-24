@@ -10,7 +10,7 @@ repository = "https://github.com/jolteditor/hangar"
 publish = false
 
 [workspace.dependencies]
-hangar-box = { path = "crates/hangar-box" }
+hangar-bay = { path = "crates/hangar-bay" }
 hangar-proto = { path = "crates/hangar-proto" }
 
 anyhow = "1"

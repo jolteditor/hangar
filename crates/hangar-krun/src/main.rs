@@ -1,5 +1,5 @@
 //! Runs one virtual machine, which is this process: `hangar-krun FOLDER`, with the files that
-//! [`hangar_box::machine`] tells of. It ends when the machine does.
+//! [`hangar_bay::machine`] tells of. It ends when the machine does.
 //!
 //! A program of its own, as macOS lets only one that is signed for it use the hypervisor.
 

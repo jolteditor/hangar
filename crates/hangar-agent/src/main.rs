@@ -1,9 +1,9 @@
-//! Hangar's part inside a box. Linux only.
+//! Hangar's part inside a bay. Linux only.
 //!
-//! - `boot` is a container box's first process, and `init` a virtual machine's. They start the box's system.
-//! - `connect` gives a connection to a VM box to the agent that it wants, and `clock` keeps such a box's time.
+//! - `boot` is a container bay's first process, and `init` a virtual machine's. They start the bay's system.
+//! - `connect` gives a connection to a VM bay to the agent that it wants, and `clock` keeps such a bay's time.
 //! - `serve` serves one connection of the `hangar` command, over its standard streams. Nothing of the
-//!   agent keeps running between connections, so there is nothing to update in a running box.
+//!   agent keeps running between connections, so there is nothing to update in a running bay.
 //! - `hold` holds a terminal, so that it outlives connections.
 //! - `environment` holds an environment, and `docker` runs its Docker.
 //! - `images` keeps Docker's images, for all environments.
@@ -66,5 +66,5 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("hangar-agent runs in a box, on Linux");
+    eprintln!("hangar-agent runs in a bay, on Linux");
 }

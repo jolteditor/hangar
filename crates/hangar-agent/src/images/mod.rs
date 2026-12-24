@@ -25,7 +25,7 @@ use crate::program::notify_ready;
 use downloads::Downloads;
 use layers::Layers;
 
-/// In the box's data, so that images stay when its system is replaced.
+/// In the bay's data, so that images stay when its system is replaced.
 const FOLDER: &str = "/var/lib/hangar/images";
 
 const SOCKETS: &str = "/run/hangar/images";

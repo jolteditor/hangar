@@ -1,7 +1,7 @@
-//! How a connection to a VM box gets to the agent that the command brings.
+//! How a connection to a VM bay gets to the agent that the command brings.
 //!
-//! The box may have been started by another version of Hangar, so this must stay as it is. The command
-//! says which agent it wants, by ID, on a line. The box answers with [`HAS`] or [`NEEDS`]. In the second case
+//! The bay may have been started by another version of Hangar, so this must stay as it is. The command
+//! says which agent it wants, by ID, on a line. The bay answers with [`HAS`] or [`NEEDS`]. In the second case
 //! the command sends the agent: its size, as 8 bytes from the lowest, and the program.
 
 use std::io::{self, Error, ErrorKind, Read, Write};
@@ -27,7 +27,7 @@ pub fn introduce(connection: &mut (impl Read + Write), id: &str, program: &[u8])
     }
 }
 
-/// The box's part. Reads nothing that is for the agent. The agent, if it is new, goes to `keep`.
+/// The bay's part. Reads nothing that is for the agent. The agent, if it is new, goes to `keep`.
 pub fn meet(
     connection: &mut (impl Read + Write),
     has: impl FnOnce(&str) -> bool,

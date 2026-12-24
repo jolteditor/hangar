@@ -23,7 +23,7 @@ const NETWORK: &str = "10.213.0.0/16";
 /// How many environments there are addresses for.
 pub const MOST: u16 = 1 << 14;
 
-/// The address of the box and that of the environment, in the network that only they share.
+/// The address of the bay and that of the environment, in the network that only they share.
 fn addresses(number: u16) -> [String; 2] {
     [1, 2].map(|host| {
         let address = number * 4 + host;
@@ -65,7 +65,7 @@ pub fn hold(settings: &Settings) -> Result<()> {
     }
 }
 
-/// Joins the environment's network to the box's.
+/// Joins the environment's network to the bay's.
 fn connect(settings: &Settings, child: i32) -> Result<()> {
     let (interface, [own, _]) = (format!("hangar{}", settings.number), addresses(settings.number));
     // Left by one that didn't stop properly.
@@ -74,7 +74,7 @@ fn connect(settings: &Settings, child: i32) -> Result<()> {
     ip(&["address", "add", &format!("{own}/30"), "dev", &interface])?;
     ip(&["link", "set", &interface, "up"])?;
     fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
-    // A Docker of the box itself would refuse what isn't its own.
+    // A Docker of the bay itself would refuse what isn't its own.
     rule(&["FORWARD", "--source", NETWORK, "--jump", "ACCEPT"], "filter")?;
     rule(&["FORWARD", "--destination", NETWORK, "--jump", "ACCEPT"], "filter")?;
     rule(&["POSTROUTING", "--source", NETWORK, "!", "--destination", NETWORK, "--jump", "MASQUERADE"], "nat")
@@ -99,7 +99,7 @@ fn rule(rule: &[&str], table: &str) -> Result<()> {
 
 /// Runs in the new namespaces.
 fn set_up(settings: &Settings) -> Result<()> {
-    // What is mounted in the box later comes here too, but not the other way around.
+    // What is mounted in the bay later comes here too, but not the other way around.
     mount_at(None, "/", None, MsFlags::MS_SLAVE | MsFlags::MS_REC, None)?;
     let own = running(&settings.name);
     mount_at(own.to_str(), OWN, None, MsFlags::MS_BIND, None)?;

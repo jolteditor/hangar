@@ -1,4 +1,4 @@
-//! The commands for boxes: `hangar box`.
+//! The commands for bays: `hangar bay`.
 
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use hangar_box::{Boxes, Connection, Settings, Size, Status, Type};
+use hangar_bay::{Bays, Connection, Settings, Size, Status, Type};
 use hangar_proto::{Reply, Request, Run, TerminalInfo};
 use serde::Serialize;
 
@@ -15,7 +15,7 @@ use crate::session;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Make a box and start it
+    /// Make a bay and start it
     Create {
         name: String,
         /// What to make it from: `ubuntu`, `rocky`, or an OCI image with systemd
@@ -23,7 +23,7 @@ pub enum Command {
         from: String,
         /// What it is, which can't be changed later
         #[arg(long = "type", value_enum)]
-        box_type: BoxType,
+        bay_type: BayType,
         /// The most memory that a VM takes, as in `8G`. Half of this computer's if left out
         #[arg(long, value_parser = memory)]
         memory: Option<u64>,
@@ -31,26 +31,26 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
         cpus: Option<u8>,
     },
-    /// List the boxes
+    /// List the bays
     List {
         /// Write JSON, for programs
         #[arg(long)]
         json: bool,
     },
-    /// Start a box. Other commands do so too, when they need it
+    /// Start a bay. Other commands do so too, when they need it
     Start { name: String },
-    /// Stop a box and all that runs in it
+    /// Stop a bay and all that runs in it
     Stop { name: String },
-    /// Delete a box and all files in it, its home included
+    /// Delete a bay and all files in it, its home included
     Remove {
         name: String,
         /// Don't ask
         #[arg(long)]
         yes: bool,
     },
-    /// Run a program in a box, outside its environments
+    /// Run a program in a bay, outside its environments
     Run {
-        /// The box, which may be left out if there is only one
+        /// The bay, which may be left out if there is only one
         name: Option<String>,
         /// The folder to run it in, rather than the home
         #[arg(long)]
@@ -58,9 +58,9 @@ pub enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Open a terminal in a box. It stays when the connection ends
+    /// Open a terminal in a bay. It stays when the connection ends
     Shell {
-        /// The box, which may be left out if there is only one
+        /// The bay, which may be left out if there is only one
         name: Option<String>,
         /// The terminal to go back to, or a name for a new one
         #[arg(long)]
@@ -69,77 +69,77 @@ pub enum Command {
         #[arg(long)]
         dir: Option<String>,
     },
-    /// List a box's terminals
+    /// List a bay's terminals
     Terminals {
-        /// The box, which may be left out if there is only one
+        /// The bay, which may be left out if there is only one
         name: Option<String>,
         /// Write JSON, for programs
         #[arg(long)]
         json: bool,
     },
-    /// Close a box's terminal and the shell in it
+    /// Close a bay's terminal and the shell in it
     Close { name: String, terminal: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-pub enum BoxType {
+pub enum BayType {
     /// A virtual machine, which keeps what runs in it away from this computer
     Vm,
     /// A privileged Docker container, which is lighter and prevents only accidents
     Container,
 }
 
-/// A box as programs read it. The format is stable.
+/// A bay as programs read it. The format is stable.
 #[derive(Serialize)]
 struct Listed {
     name: String,
     #[serde(rename = "type")]
-    box_type: Type,
+    bay_type: Type,
     template: String,
     status: Status,
     created: u64,
 }
 
 pub fn run(command: Command) -> Result<ExitCode> {
-    let boxes = Boxes::open()?;
+    let bays = Bays::open()?;
     match command {
-        Command::Create { name, from, box_type, memory, cpus } => {
-            let box_type = match box_type {
-                BoxType::Vm => Type::Vm,
-                BoxType::Container if memory.is_some() || cpus.is_some() => bail!("Only a VM has a size. A container uses what there is"),
-                BoxType::Container => Type::Container,
+        Command::Create { name, from, bay_type, memory, cpus } => {
+            let bay_type = match bay_type {
+                BayType::Vm => Type::Vm,
+                BayType::Container if memory.is_some() || cpus.is_some() => bail!("Only a VM has a size. A container uses what there is"),
+                BayType::Container => Type::Container,
             };
-            boxes.create(&name, box_type, &from, Size { memory, processors: cpus }, &mut progress)?;
+            bays.create(&name, bay_type, &from, Size { memory, processors: cpus }, &mut progress)?;
         }
-        Command::List { json } => list(boxes.list()?, json)?,
-        Command::Start { name } => boxes.start(&name, &mut progress)?,
-        Command::Stop { name } => boxes.stop(&name)?,
+        Command::List { json } => list(bays.list()?, json)?,
+        Command::Start { name } => bays.start(&name, &mut progress)?,
+        Command::Stop { name } => bays.stop(&name)?,
         Command::Remove { name, yes } => {
-            let name = boxes.find(Some(&name))?;
+            let name = bays.find(Some(&name))?;
             if !yes {
-                confirm("the box and all files in it, its home included", &name)?;
+                confirm("the bay and all files in it, its home included", &name)?;
             }
-            boxes.remove(&name)?;
+            bays.remove(&name)?;
         }
         Command::Run { name, dir, command } => {
-            let connection = connect(&boxes, name.as_deref())?.1;
+            let connection = connect(&bays, name.as_deref())?.1;
             let size = session::terminal_size();
             let run = Run { environment: None, command, folder: dir.map(folder), variables: session::variables(size.is_some()), size };
             return session::run(connection, run);
         }
         Command::Shell { name, terminal, dir } => {
-            let (name, connection) = connect(&boxes, name.as_deref())?;
-            let hint = |terminal: &str| format!("hangar box shell {name} --terminal {terminal}");
+            let (name, connection) = connect(&bays, name.as_deref())?;
+            let hint = |terminal: &str| format!("hangar bay shell {name} --terminal {terminal}");
             return session::shell(connection, None, terminal, dir.map(folder), hint);
         }
         Command::Terminals { name, json } => {
-            match connect(&boxes, name.as_deref())?.1.ask(Request::Terminals { environment: None }, &mut progress)? {
+            match connect(&bays, name.as_deref())?.1.ask(Request::Terminals { environment: None }, &mut progress)? {
                 Reply::Terminals(terminals) => list_terminals(&terminals, json)?,
-                _ => bail!("Unexpected answer from the box"),
+                _ => bail!("Unexpected answer from the bay"),
             }
         }
         Command::Close { name, terminal } => {
-            connect(&boxes, Some(&name))?.1.ask(Request::CloseTerminal { environment: None, name: terminal }, &mut progress)?;
+            connect(&bays, Some(&name))?.1.ask(Request::CloseTerminal { environment: None, name: terminal }, &mut progress)?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -149,14 +149,14 @@ pub fn progress(text: &str) {
     eprintln!("{text}...");
 }
 
-pub fn connect(boxes: &Boxes, name: Option<&str>) -> Result<(String, Connection)> {
-    let name = boxes.find(name)?;
-    let connection = boxes.connect(&name, &mut progress)?;
+pub fn connect(bays: &Bays, name: Option<&str>) -> Result<(String, Connection)> {
+    let name = bays.find(name)?;
+    let connection = bays.connect(&name, &mut progress)?;
     Ok((name, connection))
 }
 
-/// The folder in the box that the person means. Shells replace `~` by the home on this computer, for which
-/// the box has the person's home there.
+/// The folder in the bay that the person means. Shells replace `~` by the home on this computer, for which
+/// the bay has the person's home there.
 pub fn folder(folder: String) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     match Path::new(&folder).strip_prefix(&home) {
@@ -180,26 +180,26 @@ pub fn confirm(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn list(boxes: Vec<(Settings, Status)>, json: bool) -> Result<()> {
-    let boxes: Vec<_> = boxes
+fn list(bays: Vec<(Settings, Status)>, json: bool) -> Result<()> {
+    let bays: Vec<_> = bays
         .into_iter()
-        .map(|(Settings { name, box_type, template, created, .. }, status)| Listed { name, box_type, template, status, created })
+        .map(|(Settings { name, bay_type, template, created, .. }, status)| Listed { name, bay_type, template, status, created })
         .collect();
     if json {
-        println!("{}", serde_json::to_string(&boxes)?);
+        println!("{}", serde_json::to_string(&bays)?);
         return Ok(());
     }
-    let rows = boxes.iter().map(|listed| {
+    let rows = bays.iter().map(|listed| {
         let status = match listed.status {
             Status::Running => "running",
             Status::Stopped => "stopped",
             Status::Unavailable => "unavailable",
         };
-        let box_type = match listed.box_type {
+        let bay_type = match listed.bay_type {
             Type::Vm => "vm",
             Type::Container => "container",
         };
-        [listed.name.clone(), status.into(), box_type.into(), listed.template.clone()]
+        [listed.name.clone(), status.into(), bay_type.into(), listed.template.clone()]
     });
     print_table(["NAME", "STATUS", "TYPE", "FROM"], rows.collect());
     Ok(())

@@ -1,4 +1,4 @@
-//! What a box's system is made from: an OCI image that can start systemd.
+//! What a bay's system is made from: an OCI image that can start systemd.
 
 /// Hangar's own, by name, as `Dockerfile`s.
 const BUILT_IN: [(&str, &str); 2] =
@@ -28,22 +28,22 @@ pub fn read(dockerfile: &str) -> (&str, Vec<String>) {
     (image, scripts)
 }
 
-/// Shell commands that end with an error if the system that they run in can't become a box.
+/// Shell commands that end with an error if the system that they run in can't become a bay.
 pub const CHECK: &str = r#"
 set -e
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 for program in /sbin/init systemd-run useradd bash curl gzip ip iptables tar; do
-    command -v $program > /dev/null || { echo "The image can't start a box: it has no $program" >&2; exit 1; }
+    command -v $program > /dev/null || { echo "The image can't start a bay: it has no $program" >&2; exit 1; }
 done
 "#;
 
-/// Shell commands that make a box's system of the one in the current folder. Its homes go to `/.hangar/data`.
+/// Shell commands that make a bay's system of the one in the current folder. Its homes go to `/.hangar/data`.
 pub const FINISH: &str = r#"
 rm -f .dockerenv
 cp -a home /.hangar/data/
 rm -rf home
 mkdir home
-# So that each box gets an ID of its own.
+# So that each bay gets an ID of its own.
 : > etc/machine-id
 : > etc/hosts
 "#;

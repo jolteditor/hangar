@@ -42,7 +42,7 @@ fn output<S: AsRef<std::ffi::OsStr>>(arguments: impl IntoIterator<Item = S>, inp
 
 pub fn not_started(error: std::io::Error) -> anyhow::Error {
     if error.kind() == ErrorKind::NotFound {
-        anyhow!("Docker isn't installed, which a container box needs")
+        anyhow!("Docker isn't installed, which a container bay needs")
     } else {
         anyhow!("Couldn't run Docker: {error}")
     }

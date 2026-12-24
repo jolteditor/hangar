@@ -1,6 +1,6 @@
-//! Starts a box's system, as firmware and a boot loader would.
+//! Starts a bay's system, as firmware and a boot loader would.
 //!
-//! What a container or a virtual machine starts with holds only the agent. The box's system is in a volume or
+//! What a container or a virtual machine starts with holds only the agent. The bay's system is in a volume or
 //! disk at `/system`, and what is kept when that is replaced in one at `/data`.
 
 use std::convert::Infallible;
@@ -23,10 +23,10 @@ const OLD_ROOT: &str = "/run/hangar/container";
 /// Holds the name of the person's user.
 pub const USER_FILE: &str = "/run/hangar/user";
 
-/// Holds systemd units that last until the box stops.
+/// Holds systemd units that last until the bay stops.
 pub const UNITS: &str = "/run/systemd/system";
 
-/// Starts a container box. Never returns: the process becomes the system's `init`.
+/// Starts a container bay. Never returns: the process becomes the system's `init`.
 pub fn boot_container(boot: &Boot) -> Result<Infallible> {
     hand_out_controllers()?;
     bind("/", "/", MsFlags::MS_PRIVATE | MsFlags::MS_REC)?;
@@ -35,7 +35,7 @@ pub fn boot_container(boot: &Boot) -> Result<Infallible> {
     unistd::chdir(SYSTEM)?;
     let old_root = format!(".{OLD_ROOT}");
     fs::create_dir_all(&old_root)?;
-    pivot_root(".", old_root.as_str()).context("Couldn't enter the box's system")?;
+    pivot_root(".", old_root.as_str()).context("Couldn't enter the bay's system")?;
     unistd::chdir("/")?;
     umount2(OLD_ROOT, MntFlags::MNT_DETACH)?;
     fs::remove_dir(OLD_ROOT)?;
@@ -55,7 +55,7 @@ pub fn become_init(boot: &Boot, variables: &[(&str, &str)]) -> Result<Infallible
 }
 
 /// Lets control groups limit memory and processors. Only a group without processes can hand that on, and
-/// the box's top one gets those of `docker exec`, unless it has done so before.
+/// the bay's top one gets those of `docker exec`, unless it has done so before.
 fn hand_out_controllers() -> Result<()> {
     let top = Path::new("/sys/fs/cgroup");
     let Ok(controllers) = fs::read_to_string(top.join("cgroup.controllers")) else { return Ok(()) };
@@ -70,7 +70,7 @@ fn hand_out_controllers() -> Result<()> {
     Ok(())
 }
 
-/// Puts what the box has besides its system into it, at `/system`: the data, devices and Hangar's files.
+/// Puts what the bay has besides its system into it, at `/system`: the data, devices and Hangar's files.
 pub fn prepare_system(boot: &Boot) -> Result<()> {
     let within = |path: &str| format!("{SYSTEM}{path}");
     for (data, path) in [("/data/home", "/home"), ("/data/hangar", "/var/lib/hangar")] {

@@ -37,7 +37,7 @@ pub struct Machine {
 /// The description of the machine: a [`Machine`].
 pub const DESCRIPTION: &str = "machine.json";
 
-/// The disks of a box: its system, and what is kept when that is replaced.
+/// The disks of a bay: its system, and what is kept when that is replaced.
 pub const DISKS: [&str; 2] = ["system.img", "data.img"];
 
 /// What the kernel starts with: a cpio archive that holds the agent.
@@ -106,7 +106,7 @@ fn kernel_options() -> String {
         "console=hvc0 quiet panic=-1",
         // The kernel sets the address itself, whatever the system's network manager is.
         &format!("ip={ADDRESS}::{GATEWAY}:{NETWORK_MASK}::eth0:off dummy.numdummies=0"),
-        // Protecting the programs in a box from each other isn't worth the time that it takes.
+        // Protecting the programs in a bay from each other isn't worth the time that it takes.
         "mitigations=off",
         // The console is a file. Nobody can sign in there, or answer systemd's questions about it.
         "systemd.getty_auto=no systemd.tty.term.console=dumb systemd.tty.rows.console=50 systemd.tty.columns.console=200",
@@ -149,7 +149,7 @@ pub fn open(folder: &Path) -> io::Result<UnixStream> {
 }
 
 /// A path to a folder that sockets in it can have. The limit is for the path as it is given, which may go through a link.
-/// The link stays until the box is removed.
+/// The link stays until the bay is removed.
 pub fn short_path(folder: &Path) -> io::Result<PathBuf> {
     if folder.as_os_str().len() <= MAX_FOLDER_PATH {
         return Ok(folder.to_owned());

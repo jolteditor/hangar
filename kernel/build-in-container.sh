@@ -8,7 +8,7 @@ x86_64) arch=x86_64 compiler=x86_64-linux-gnu ;;
 esac
 
 build() { make --silent ARCH=$arch CROSS_COMPILE=$compiler- "$@"; }
-merge() { ./scripts/kconfig/merge_config.sh -m -O "$1" "$1/.config" /kernel/box.config "/kernel/box-$arch.config" > /dev/null 2>&1; }
+merge() { ./scripts/kconfig/merge_config.sh -m -O "$1" "$1/.config" /kernel/bay.config "/kernel/bay-$arch.config" > /dev/null 2>&1; }
 
 # Every option at its default with ours over it, for the second check below.
 mkdir /defaults
@@ -19,7 +19,7 @@ rm -rf include/config include/generated
 build tinyconfig
 merge .
 build olddefconfig
-cat /kernel/box.config "/kernel/box-$arch.config" > /tmp/wanted
+cat /kernel/bay.config "/kernel/bay-$arch.config" > /tmp/wanted
 
 # An option that is unknown, or whose conditions aren't met, is dropped without a word.
 problems=$(

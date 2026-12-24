@@ -100,7 +100,7 @@ fn a_message_too_long_to_be_read_is_not_written() {
     assert!(stream.is_empty());
 }
 
-/// What both sides of an introduction say, byte by byte: a box may have been started by another version of Hangar.
+/// What both sides of an introduction say, byte by byte: a bay may have been started by another version of Hangar.
 #[test]
 fn an_introduction_stays_the_same() {
     let talk = |sent: &[u8], has: bool| {

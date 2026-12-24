@@ -22,7 +22,7 @@ use crate::{environment, machine, terminal};
 /// How long a program has to end by itself once the connection is gone.
 const TIME_TO_END: Duration = Duration::from_secs(5);
 
-/// How long the box's system may take to start.
+/// How long the bay's system may take to start.
 const TIME_TO_BOOT: &str = "30";
 
 type Output = Arc<Mutex<File>>;
@@ -38,7 +38,7 @@ pub fn serve() -> Result<()> {
         None => return Ok(()),
     };
     let result = wait_for_boot().and_then(|()| match request {
-        Request::Install(_) => bail!("This is a box already"),
+        Request::Install(_) => bail!("This is a bay already"),
         Request::PowerOff => {
             reply(&output, Reply::Done)?;
             machine::power_off_system()
@@ -80,7 +80,7 @@ pub fn reply(output: &Mutex<File>, reply: Reply) -> Result<()> {
     send(output, &Message::Reply(reply))
 }
 
-/// Waits until the box's services have started, as someone who logs in to a computer would.
+/// Waits until the bay's services have started, as someone who logs in to a computer would.
 fn wait_for_boot() -> Result<()> {
     let booted = Path::new("/run/hangar/booted");
     if booted.exists() {
@@ -89,7 +89,7 @@ fn wait_for_boot() -> Result<()> {
     while !Path::new("/run/systemd/private").exists() {
         thread::sleep(Duration::from_millis(20));
     }
-    // It fails if some service did, which the person may want to look into, in the box.
+    // It fails if some service did, which the person may want to look into, in the bay.
     Command::new("timeout")
         .args([TIME_TO_BOOT, "systemctl", "is-system-running", "--wait"])
         .stdin(Stdio::null())

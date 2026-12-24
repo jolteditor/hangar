@@ -1,4 +1,4 @@
-//! Puts a system on a VM's empty disks, which boxes are then copied from.
+//! Puts a system on a VM's empty disks, which bays are then copied from.
 
 use std::collections::HashSet;
 use std::convert::Infallible;

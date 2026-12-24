@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use hangar_box::machine::{ADDRESS, GATEWAY};
+use hangar_bay::machine::{ADDRESS, GATEWAY};
 
 /// Where `gvproxy` takes the machine's packets.
 pub const SOCKET: &str = "network.sock";

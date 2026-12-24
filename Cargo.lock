@@ -609,7 +609,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "hangar-box",
+ "hangar-bay",
  "hangar-proto",
  "nix 0.32.0",
  "serde",
@@ -641,7 +641,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hangar-box"
+name = "hangar-bay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -663,7 +663,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "env_logger",
- "hangar-box",
+ "hangar-bay",
  "hangar-proto",
  "libkrun",
  "log",

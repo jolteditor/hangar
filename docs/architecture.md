@@ -3,15 +3,16 @@
 Hangar gives coding agents environments that keep out of each other's way, on this computer or one
 reached over SSH. It is a command-line tool, for people and for programs such as editors.
 
-**Built**, **decided** and **proposed** mark where each part stands. So far there are boxes of both types and
-their environments, on this computer. VM boxes have been tried only on a Mac.
+**Built**, **decided** and **proposed** mark where each part stands. So far there are bays of both types and
+their environments, on this computer. VM bays have been tried only on a Mac.
 
 ## In short
 
-- A **box** is a Linux system you set up as you like. It is a **VM**, or a lighter **container**.
-- A box holds many **environments**. Each has its own network, ports, Docker and processes. Files,
+- A **bay** is a Linux system you set up as you like: a place in the hangar. It is a **VM**, or a lighter
+  **container**.
+- A bay holds many **environments**. Each has its own network, ports, Docker and processes. Files,
   tools and caches are shared.
-- A box starts as a copy of an OCI image, then lives on its own and updates with `apt` or `dnf`.
+- A bay starts as a copy of an OCI image, then lives on its own and updates with `apt` or `dnf`.
 - The `hangar` command is the whole interface. Over SSH it runs itself on the other computer: no daemon,
   accounts or open ports.
 
@@ -31,7 +32,7 @@ What had to be separate was small: ports, containers and processes.
 Environments are what people use daily, so they get the short commands:
 
 ```sh
-hangar create api --dir ~/src/api   # an environment; offers to make a box if there is none
+hangar create api --dir ~/src/api   # an environment; offers to make a bay if there is none
 hangar shell api                    # a terminal in it, which outlives the connection
 hangar run api -- npm test
 hangar forward api 3000             # its port 3000, on this computer
@@ -39,19 +40,19 @@ hangar list
 hangar limit api --memory 8G --cpus 4
 hangar freeze api                   # also: thaw, stop, start, remove, terminals, close
 
-hangar box create work --type vm    # or container, which has to be said; --from ubuntu or rocky
-hangar box list                     # also: start, stop, rebuild, remove
-hangar box shell work               # a terminal in the box itself; also: run, terminals, close
+hangar bay create work --type vm    # or container, which has to be said; --from ubuntu or rocky
+hangar bay list                     # also: start, stop, rebuild, remove
+hangar bay shell work               # a terminal in the bay itself; also: run, terminals, close
 
 hangar --host devbox list           # any command, on another computer
 ```
 
-Someone with one box never has to name it. A command that needs a box or an environment starts it, and thaws
+Someone with one bay never has to name it. A command that needs a bay or an environment starts it, and thaws
 one that is frozen. **Built:** all but `rebuild` and `--host`.
 
-## Boxes
+## Bays
 
-**Decided:** a box is a VM-like Linux system holding many environments. The person chooses its type
+**Decided:** a bay is a VM-like Linux system holding many environments. The person chooses its type
 when making it. There is no default, and Hangar never takes the other type by itself.
 
 | | VM (libkrun 2) | Container |
@@ -64,22 +65,22 @@ when making it. There is no default, and Hangar never takes the other type by it
 
 **Proposed:**
 
-- A box doesn't see the host's files, except folders shared with it.
+- A bay doesn't see the host's files, except folders shared with it.
 
-**Built:** the person's user in the box has their name and user ID, and `sudo` without a password.
+**Built:** the person's user in the bay has their name and user ID, and `sudo` without a password.
 
 ### What is stored where
 
-**Built.** A box has three parts, so that each can be replaced without the others:
+**Built.** A bay has three parts, so that each can be replaced without the others:
 
 | Part | Holds | Replaced by |
 |---|---|---|
-| Hangar's | Kernel, agent | A new Hangar, at the box's next start |
-| System | The distribution, installed packages, `/etc` | `hangar box rebuild`, for a new release or a broken system |
+| Hangar's | Kernel, agent | A new Hangar, at the bay's next start |
+| System | The distribution, installed packages, `/etc` | `hangar bay rebuild`, for a new release or a broken system |
 | Data | `/home`; in `/var/lib/hangar` environments, Docker's images and volumes, Docker itself | Never |
 
-System and data are Docker volumes for a container and disks for a VM. The host keeps only a box's
-settings. Environments are recorded in the box, so a box is complete by itself.
+System and data are Docker volumes for a container and disks for a VM. The host keeps only a bay's
+settings. Environments are recorded in the bay, so a bay is complete by itself.
 
 Nothing a person installs may end up in Hangar's part. That was v1's mistake.
 
@@ -87,15 +88,15 @@ Nothing a person installs may end up in Hangar's part. That was v1's mistake.
 
 **Built:**
 
-- A box starts from an OCI image, which is copied and then has no part in it. A newer one affects only
-  boxes made later.
+- A bay starts from an OCI image, which is copied and then has no part in it. A newer one affects only
+  bays made later.
 - Hangar's own, `ubuntu` and `rocky`, are a `Dockerfile` each (`templates/`): the distribution's image plus
   systemd and common tools. They are built where they are used: by Docker for containers, and by a VM of
   Hangar's for VMs. Any other image with systemd works too.
-- `ENTRYPOINT` and `CMD` are ignored, as systemd starts the box. `ENV` is kept, in
+- `ENTRYPOINT` and `CMD` are ignored, as systemd starts the bay. `ENV` is kept, in
   `/etc/environment`.
 
-### VM boxes
+### VM bays
 
 **Built.** Each VM is a process of its own, `hangar-krun`, which outlives the command that starts it. There is
 no daemon. Its files are in a folder, and whether it runs is told by a lock that it holds there.
@@ -103,19 +104,19 @@ no daemon. Its files are in a folder, and whether it runs is told by a lock that
 - **Start:** the kernel starts the agent, which is all that its first file system holds. The agent mounts the disks
   and becomes the distribution's own `systemd`. So a system needs nothing of Hangar's installed.
 - **Kernel:** Hangar's own (`kernel/`), without modules, so whatever Docker and common tools need is built in.
-- **Disks:** files that seem to be 1 TB and take only the space that is used. What is deleted in the box is given
+- **Disks:** files that seem to be 1 TB and take only the space that is used. What is deleted in the bay is given
   back. They hold ext4.
 - **Templates:** Hangar downloads the image from its registry, without Docker. A VM unpacks it and installs the
-  packages, as macOS can't write ext4. Boxes are copies of the result, which share its space where the file system can
+  packages, as macOS can't write ext4. Bays are copies of the result, which share its space where the file system can
   do that (APFS, Btrfs, XFS).
-- **Memory:** at most half of the computer's, or `--memory`. What the box frees goes back to the computer. So does, over some
+- **Memory:** at most half of the computer's, or `--memory`. What the bay frees goes back to the computer. So does, over some
   minutes, what it keeps of files that it no longer reads.
-- **Network:** `gvproxy`, a separate program, makes the box's connections with the computer's own. A box can't reach
+- **Network:** `gvproxy`, a separate program, makes the bay's connections with the computer's own. A bay can't reach
   services that listen only on the computer's `localhost`. Hangar downloads it at the first use, pinned by hash.
-- **Way in:** a socket on the computer that leads to one in the box (vsock), where systemd starts an agent for each
+- **Way in:** a socket on the computer that leads to one in the bay (vsock), where systemd starts an agent for each
   connection.
-- **Clock:** the box's stands still while the computer sleeps, so a small service follows the computer's.
-- **Reboot:** a box that is rebooted from inside stops, and starts at its next use.
+- **Clock:** the bay's stands still while the computer sleeps, so a small service follows the computer's.
+- **Reboot:** a bay that is rebooted from inside stops, and starts at its next use.
 
 macOS lets only signed programs use its hypervisor. Hangar signs its copy of `hangar-krun` itself, for this
 computer only, which needs no account with Apple.
@@ -124,7 +125,7 @@ computer only, which needs no account with Apple.
 
 **Decided:** they prevent accidents and are not a security boundary. Caches are kept once.
 
-| Each environment's own | Shared by the box |
+| Each environment's own | Shared by the bay |
 |---|---|
 | Network: ports, `localhost`, firewall | Home, projects, tools, sign-ins |
 | Containers, volumes, list of images | Docker's image layers |
@@ -138,8 +139,8 @@ computer only, which needs no account with Apple.
   network, mounts, process IDs, host name.
 - **It doesn't own files.** It has a folder to start in. Two agents on one repository use two git
   worktrees, which Hangar doesn't manage.
-- **Its network** is a pair of addresses from `10.213.0.0/16`, joined to the box's by NAT. It reaches
-  the internet and the box, and is reached by `hangar forward`.
+- **Its network** is a pair of addresses from `10.213.0.0/16`, joined to the bay's by NAT. It reaches
+  the internet and the bay, and is reached by `hangar forward`.
 - **Freezing** pauses programs where they are. Whatever uses the environment next thaws it.
 
 A tool that finds another environment's lock file may think it stale, as the process it names isn't
@@ -166,18 +167,18 @@ environment web    dockerd ── containerd ──┤
   that wants what another has gets it without a download. What the last one removes is deleted.
 - Built images share the layers that they start from. A build cache belongs to one environment.
 
-Docker, buildx and compose are the official builds, of versions that Hangar pins by hash. A box downloads
+Docker, buildx and compose are the official builds, of versions that Hangar pins by hash. A bay downloads
 them when its first environment is made (about 170 MB).
 
 ## The agent
 
-**Built.** `hangar-agent` is Hangar's part in the box. Nothing of it keeps running to serve connections:
+**Built.** `hangar-agent` is Hangar's part in the bay. Nothing of it keeps running to serve connections:
 each connection starts its own (by `docker exec` in a container, by systemd in a VM), serves one request
 and ends.
 
 - **The command brings its own agent.** It asks for the agent it was built with, by a hash of the file, and
-  puts it into the box if it isn't there. So an update needs no restart, two versions of Hangar can use one
-  box, and the protocol needs no versions.
+  puts it into the bay if it isn't there. So an update needs no restart, two versions of Hangar can use one
+  bay, and the protocol needs no versions.
 - **A program ends with its connection.** Each runs in a systemd scope, so all that it started can be ended
   with it.
 - **A terminal outlives connections.** Each is held by a process of its own, a systemd service, which keeps
@@ -189,8 +190,8 @@ and ends.
 - **Programs start through a login shell**, as many tools add themselves to the `PATH` in its startup files.
   What those print is kept out of the program's output.
 
-**Proposed:** the box uses the client's SSH keys while a client is connected, through SSH agent forwarding.
-Keys aren't copied into the box.
+**Proposed:** the bay uses the client's SSH keys while a client is connected, through SSH agent forwarding.
+Keys aren't copied into the bay.
 
 ## Reaching it
 
@@ -201,8 +202,8 @@ so a program that doesn't read never holds up an interrupt.
 **Proposed:** on another computer, the command runs itself:
 
 ```text
-hangar ── the box's agent                     this computer
-hangar ── ssh HOST hangar ── the box's agent  another one
+hangar ── the bay's agent                     this computer
+hangar ── ssh HOST hangar ── the bay's agent  another one
 ```
 
 - The user's own `ssh` brings its configuration, keys and jump hosts. If the other computer has no
@@ -230,25 +231,25 @@ The protocol between the command and the agent stays internal, so it can change 
 
 ## For companies
 
-Later: a server that gives people VM boxes on shared hosts, with sign-in, quotas and an audit log. The
-box, the agent and the protocol stay the same; the server is another way to reach them.
+Later: a server that gives people VM bays on shared hosts, with sign-in, quotas and an audit log. The
+bay, the agent and the protocol stay the same; the server is another way to reach them.
 
 ## Crates
 
 | Crate | Purpose |
 |---|---|
 | `hangar-proto` | The protocol, and carrying many connections over one |
-| `hangar-box` | Boxes on this host: settings, storage, templates, and the two kinds |
-| `hangar-agent` | Runs in a box and holds its environments. Linux only |
-| `hangar-krun` | The process that runs a VM box, with libkrun |
+| `hangar-bay` | Bays on this host: settings, storage, templates, and the two kinds |
+| `hangar-agent` | Runs in a bay and holds its environments. Linux only |
+| `hangar-krun` | The process that runs a VM bay, with libkrun |
 | `hangar` | The command, and reaching other computers over SSH |
 
 Later: `hangar-server`.
 
 ## libkrun
 
-**Built:** VM boxes use upstream's libkrun, 2.0 or newer, as a crate from crates.io, not a fork. v1 had a fork with 49 changes. Those
-that a box needs are in 2.0.0: huge pages, pausing, faster device notifications, and fixes for a network that
+**Built:** VM bays use upstream's libkrun, 2.0 or newer, as a crate from crates.io, not a fork. v1 had a fork with 49 changes. Those
+that a bay needs are in 2.0.0: huge pages, pausing, faster device notifications, and fixes for a network that
 died under fast downloads and for one slow reader that held up all connections. The rest:
 
 | Not in 2.0.0 | For Hangar |
@@ -263,13 +264,13 @@ died under fast downloads and for one slow reader that held up all connections. 
 
 Each step ends with something usable:
 
-1. **A box and a shell.** Built.
+1. **A bay and a shell.** Built.
 2. **Environments.** Built.
-3. **VM boxes.** Built, and tried on a Mac. Next: Linux, on arm64 and x86-64.
+3. **VM bays.** Built, and tried on a Mac. Next: Linux, on arm64 and x86-64.
 4. **Other computers.** `--host`, and installing Hangar there.
 5. **Windows.**
 
-Left out for now: the GPU, a Linux desktop, suspending to disk, saving a box as a template, keeping unused
+Left out for now: the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
 image layers for a while, removing old versions of Docker.
 
 ## To try early
@@ -280,7 +281,7 @@ image layers for a while, removing old versions of Docker.
 
 In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
 
-- **Boxes:** Ubuntu 26.04 and Rocky 10, side by side, each with systemd and two environments. Both
+- **Bays:** Ubuntu 26.04 and Rocky 10, side by side, each with systemd and two environments. Both
   environments ran a container named `web` on port 3000. Freezing or stopping one took its containers
   with it and left the other's running. Replacing the outer container kept files, images and
   containers.
@@ -296,8 +297,8 @@ In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
   The second environment had the image after 1.1 s. When both pulled at once, both downloaded it, and one copy
   was kept.
 - **`hangar forward`** carried 285 MB/s each way over 20 connections, and opened 300 in 0.06 s.
-- **VM boxes:** the first took 14 s to make, its template included. Later ones start in 0.5 s and stop in 0.6 s, and a
-  command takes 0.03 s. A box that does nothing took 0.5% of one processor and 100 to 200 MB of memory. After
+- **VM bays:** the first took 14 s to make, its template included. Later ones start in 0.5 s and stop in 0.6 s, and a
+  command takes 0.03 s. A bay that does nothing took 0.5% of one processor and 100 to 200 MB of memory. After
   work on 170,000 files, 1.7 GB were back to about 0.5 GB within 10 s. Of 1.7 GB of files that were read once, nearly half
   had been given back after seven minutes.
 - **VM and container** were about as fast:
@@ -309,8 +310,8 @@ In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
   | Reading all of it | 0.9 s | 0.8 s |
   | Writing 2 GB | 2.1 s | 2.2 s |
   | 500 small writes, each waited for | 1.4 s | 0.8 s |
-  | Output of `hangar box run` | 950 MB/s | 890 MB/s |
+  | Output of `hangar bay run` | 950 MB/s | 890 MB/s |
 - **Cost:** an environment used 0.5 MB of memory, and its Docker about 60 MB once started.
 
 v1 measured shared folders over virtiofs at 2-7 times slower than a disk for creating and deleting many
-files, and a home over NFS at 4-25 times slower. So projects belong in the box.
+files, and a home over NFS at 4-25 times slower. So projects belong in the bay.

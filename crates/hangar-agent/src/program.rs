@@ -23,7 +23,7 @@ use crate::enter::Launch;
 use crate::environment;
 
 /// Holds all programs outside environments.
-pub const SLICE: &str = "hangar-box.slice";
+pub const SLICE: &str = "hangar-bay.slice";
 
 /// A name for a systemd unit that no other has.
 pub fn unit_name(kind: &str) -> String {
@@ -78,7 +78,7 @@ fn signal_group(group: &Path, signal: i32) {
 }
 
 /// What becomes the program (`enter`), with a control group of its own. In an environment, the group is
-/// in the one that the environment has. In the box itself, systemd makes it: a scope. Without a
+/// in the one that the environment has. In the bay itself, systemd makes it: a scope. Without a
 /// description, systemd would write the program's arguments to its log, which may hold secrets.
 pub fn command(launch: &Launch) -> Result<(Command, Group)> {
     if let Some(environment) = &launch.environment {

@@ -1,8 +1,8 @@
-//! Boxes that are privileged Docker containers.
+//! Bays that are privileged Docker containers.
 //!
 //! The container itself holds only the agent, which starts the system in the volume
-//! `hangar-box-NAME-system`. The volume `hangar-box-NAME-data` has what is kept when that is replaced. So the
-//! container can be made again at any start, which is how a box gets a newer agent.
+//! `hangar-bay-NAME-system`. The volume `hangar-bay-NAME-data` has what is kept when that is replaced. So the
+//! container can be made again at any start, which is how a bay gets a newer agent.
 
 use std::io::{BufReader, Read};
 use std::os::unix::process::CommandExt;
@@ -16,16 +16,16 @@ use hangar_proto::{Boot, Message};
 use crate::agent::Agent;
 use crate::{Carrier, Connection, Progress, Settings, docker, short_hash, template};
 
-/// On a box's container and volumes, with its name.
-const LABEL: &str = "dev.hangar.box";
+/// On a bay's container and volumes, with its name.
+const LABEL: &str = "dev.hangar.bay";
 
-/// On a box's container, with the ID of the agent in it.
+/// On a bay's container, with the ID of the agent in it.
 const AGENT_LABEL: &str = "dev.hangar.agent";
 
-/// How long a box may take to start.
+/// How long a bay may take to start.
 const TIME_TO_START: Duration = Duration::from_secs(30);
 
-/// Between [`template::CHECK`] and [`template::FINISH`]: copies the image that this runs in to the box's volume.
+/// Between [`template::CHECK`] and [`template::FINISH`]: copies the image that this runs in to the bay's volume.
 const COPY: &str = "
 cp -a --one-file-system / /.hangar/system/
 cd /.hangar/system
@@ -33,11 +33,11 @@ rmdir .hangar/system .hangar/data .hangar
 ";
 
 fn container(name: &str) -> String {
-    format!("hangar-box-{name}")
+    format!("hangar-bay-{name}")
 }
 
 fn volumes(name: &str) -> [String; 2] {
-    ["system", "data"].map(|part| format!("hangar-box-{name}-{part}"))
+    ["system", "data"].map(|part| format!("hangar-bay-{name}-{part}"))
 }
 
 pub fn create(settings: &Settings, progress: Progress) -> Result<()> {
@@ -46,7 +46,7 @@ pub fn create(settings: &Settings, progress: Progress) -> Result<()> {
     for volume in &volumes {
         if docker::succeeds(["volume", "inspect", volume])? {
             bail!(
-                "Docker already has a volume {volume}, which may be of an earlier box. To delete it with its files: docker volume rm {volume}"
+                "Docker already has a volume {volume}, which may be of an earlier bay. To delete it with its files: docker volume rm {volume}"
             );
         }
     }
@@ -94,7 +94,7 @@ fn copy(settings: &Settings, image: &str, [system, data]: &[String; 2]) -> Resul
     Ok(())
 }
 
-/// The names of the boxes that run.
+/// The names of the bays that run.
 pub fn running() -> Result<Vec<String>> {
     let format = format!("{{{{.Label {LABEL:?}}}}}");
     let names = docker::run(["ps", "--filter", &format!("label={LABEL}"), "--format", &format])?;
@@ -132,7 +132,7 @@ struct State {
     image: String,
 }
 
-/// None if the box has no container, as before its first start.
+/// None if the bay has no container, as before its first start.
 fn state(name: &str) -> Result<Option<State>> {
     let format = format!("{{{{.State.Running}}}} {{{{index .Config.Labels {AGENT_LABEL:?}}}}} {{{{.Image}}}}");
     let filter = format!("name=^/{}$", container(name));
@@ -147,7 +147,7 @@ fn state(name: &str) -> Result<Option<State>> {
 
 pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
     let agent = Agent::find(&settings.architecture)?;
-    // Nearly always the box runs and has the agent.
+    // Nearly always the bay runs and has the agent.
     if let Some(connection) = try_connect(&settings.name, &agent)? {
         return Ok(connection);
     }
@@ -158,7 +158,7 @@ pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
             }
         }
         state => {
-            progress(&format!("Starting the box {}", settings.name));
+            progress(&format!("Starting the bay {}", settings.name));
             start(settings, &agent, state)?;
         }
     }
@@ -170,7 +170,7 @@ pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
         let is_running = state(&settings.name)?.is_some_and(|state| state.is_running);
         if !is_running || start.elapsed() > TIME_TO_START {
             let log = docker::command(["logs", "--tail", "20", &container(&settings.name)]).output()?;
-            bail!("The box {} didn't start. {}", settings.name, String::from_utf8_lossy(&log.stderr).trim());
+            bail!("The bay {} didn't start. {}", settings.name, String::from_utf8_lossy(&log.stderr).trim());
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -186,7 +186,7 @@ pub fn architecture() -> Result<String> {
     })
 }
 
-/// None if the box doesn't run, or doesn't have this agent.
+/// None if the bay doesn't run, or doesn't have this agent.
 fn try_connect(name: &str, agent: &Agent) -> Result<Option<Connection>> {
     let mut process = docker::command(["exec", "--interactive", &container(name), &agent.path(), "serve"])
         .stdin(Stdio::piped())
@@ -222,10 +222,10 @@ fn make(settings: &Settings, agent: &Agent) -> Result<()> {
     let [system, data] = volumes(&settings.name);
     for volume in [&system, &data] {
         if !docker::succeeds(["volume", "inspect", volume])? {
-            bail!("The box's files are gone: Docker has no volume {volume}");
+            bail!("The bay's files are gone: Docker has no volume {volume}");
         }
     }
-    // It has no name, so boxes that start at the same time don't meet over one.
+    // It has no name, so bays that start at the same time don't meet over one.
     let image = docker::run_with_input(["import", "-"], &archive(&agent.program)?)?;
     let boot = Boot { host_name: settings.name.clone(), agent_path: agent.path(), user: settings.user.clone(), name_server: None };
     let created = docker::run([
@@ -271,11 +271,11 @@ fn archive(program: &[u8]) -> Result<Vec<u8>> {
     Ok(archive.into_inner()?)
 }
 
-/// Puts the agent into a box that another build of Hangar started.
+/// Puts the agent into a bay that another build of Hangar started.
 fn give_agent(name: &str, agent: &Agent) -> Result<()> {
     let path = agent.path();
     let script = format!("cat > {path}.$$ && chmod 755 {path}.$$ && mv {path}.$$ {path}");
     docker::run_with_input(["exec", "--interactive", &container(name), "/bin/sh", "-c", &script], &agent.program)
-        .context("Couldn't update the box's agent")?;
+        .context("Couldn't update the bay's agent")?;
     Ok(())
 }

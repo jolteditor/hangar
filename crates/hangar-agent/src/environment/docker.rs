@@ -86,7 +86,7 @@ fn end(child: &mut Child) -> Result<()> {
 /// The control group for containers, beside the one that this process is in.
 fn containers_group() -> Result<String> {
     let own = fs::read_to_string("/proc/self/cgroup")?;
-    let own = own.trim().strip_prefix("0::").context("The box has no unified control groups")?;
+    let own = own.trim().strip_prefix("0::").context("The bay has no unified control groups")?;
     let service = Path::new(own).parent().context("This isn't a service")?;
     Ok(service.join("containers").to_string_lossy().into_owned())
 }

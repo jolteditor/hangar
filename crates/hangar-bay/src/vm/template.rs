@@ -1,4 +1,4 @@
-//! Makes the disks that boxes are copied from. A machine does it itself, as macOS can't write its file system.
+//! Makes the disks that bays are copied from. A machine does it itself, as macOS can't write its file system.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};

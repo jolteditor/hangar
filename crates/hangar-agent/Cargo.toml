@@ -1,6 +1,6 @@
 [package]
 name = "hangar-agent"
-description = "Starts a box, and runs programs and terminals in it."
+description = "Starts a bay, and runs programs and terminals in it."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

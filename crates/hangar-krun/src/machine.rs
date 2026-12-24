@@ -4,7 +4,7 @@ use std::os::fd::AsFd;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use hangar_box::machine::{AGENT, CONSOLE, DESCRIPTION, Machine, START, become_process, short_path};
+use hangar_bay::machine::{AGENT, CONSOLE, DESCRIPTION, Machine, START, become_process, short_path};
 use hangar_proto::AGENT_PORT;
 use krun::{
     BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, FreePageReportingMode, KernelFormat, MmioDeviceManager,

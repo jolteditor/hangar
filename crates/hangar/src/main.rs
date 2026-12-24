@@ -1,6 +1,6 @@
 //! The `hangar` command.
 
-mod boxes;
+mod bays;
 mod environments;
 mod session;
 
@@ -18,9 +18,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Manage boxes, the Linux systems that hold environments
+    /// Manage bays, the Linux systems that hold environments
     #[command(subcommand)]
-    Box(boxes::Command),
+    Bay(bays::Command),
     #[command(flatten)]
     Environments(environments::Command),
 }
@@ -30,7 +30,7 @@ const FAILED: u8 = 125;
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::Box(command) => boxes::run(command),
+        Command::Bay(command) => bays::run(command),
         Command::Environments(command) => environments::run(command),
     };
     result.unwrap_or_else(|error| {

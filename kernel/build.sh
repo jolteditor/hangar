@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the kernel of VM boxes, in Docker: kernel/build.sh [aarch64 | x86_64]
+# Builds the kernel of VM bays, in Docker: kernel/build.sh [aarch64 | x86_64]
 #
 # The result is target/kernel/ARCHITECTURE/kernel, where the command looks for it, and beside it the options
 # that it was built with. With CHECK=1 it only checks the options.
