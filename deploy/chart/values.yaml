@@ -109,6 +109,12 @@ passwordsFor: []
 # For how many days the record of what people did is kept
 keepRecord: 365
 
+# Has a company's own monitoring read `/metrics` on port 7072, as Prometheus does. Who reaches it can see whose bays there are
+metrics:
+  enabled: false
+  # Of the service for it, by which some find what to read
+  annotations: {}
+
 # Makes backups of bays: snapshots of their volumes. The cluster needs a storage driver that can make them, and the snapshot controller with
 # its kinds of objects, which many clusters come with
 backups:

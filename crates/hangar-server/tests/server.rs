@@ -167,6 +167,7 @@ impl Server {
     /// The first administrator.
     fn admin(&self) -> Person {
         let person = self.nobody();
+        wait_until("the server told its code", || self.first_code().is_some());
         person.redeem(&self.first_code().unwrap(), PASSWORD);
         person
     }
@@ -1221,6 +1222,44 @@ mod bays {
         assert_eq!(template(), "ubuntu");
         let said = record(&admin, &["--about", "node"]);
         assert_eq!(said, ["admin template.set node", "admin template.set node", "admin template.remove node"]);
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn monitoring_reads_what_bays_use() {
+        let server = Server::start_with(&["--listen-metrics", "127.0.0.1:0"]);
+        let admin = server.admin();
+        let _host = Host::join(&server, &admin, "box");
+        let address = server.log().split("Metrics are at ").nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+        let read = |path: &str| {
+            let output = Command::new("curl").args(["--silent", &format!("http://{address}{path}")]).output().unwrap();
+            text(&output.stdout)
+        };
+        let value = |name: &str| -> Option<f64> {
+            let metrics = read("/metrics");
+            metrics.lines().find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
+        };
+        create(&admin, "work");
+        let bay = r#"{owner="admin",bay="work",host="box"}"#;
+        assert_eq!(value(r#"hangar_host_connected{host="box"}"#), Some(1.0));
+        assert_eq!(value(r#"hangar_host_promised_memory_bytes{host="box"}"#), Some(2.0 * f64::from(1 << 30)));
+        assert_eq!(value(&format!("hangar_bay_running{bay}")), Some(1.0));
+        assert_eq!(value(&format!("hangar_bay_processors{bay}")), Some(2.0));
+        wait_until("the bay tells what it uses", || value(&format!("hangar_bay_memory_bytes{bay}")).is_some());
+        let memory = value(&format!("hangar_bay_memory_bytes{bay}")).unwrap();
+        assert!((10e6..2e9).contains(&memory), "{memory}");
+        assert!(value(&format!("hangar_bay_processor_seconds_total{bay}")).unwrap() > 0.1);
+        assert!(value(&format!("hangar_bay_disk_bytes{bay}")).unwrap() > 100e6);
+
+        admin.succeed(&["bay", "stop", "work"]);
+        assert_eq!(value(&format!("hangar_bay_running{bay}")), Some(0.0));
+        assert_eq!(value(&format!("hangar_bay_memory_bytes{bay}")), None);
+        // Nothing else is there, and these aren't where people are.
+        assert_eq!(read("/api/v1/bays"), "");
+        assert!(
+            !text(&Command::new("curl").args(["--silent", &format!("{}/metrics", server.address())]).output().unwrap().stdout)
+                .contains("hangar_bay")
+        );
     }
 
     #[test]

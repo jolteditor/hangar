@@ -46,7 +46,23 @@ pub struct Request {
 pub enum FromHost {
     Machine(Machine),
     Bay(Report),
-    Answer { id: u64, event: Event },
+    /// Every half a minute while the bay runs.
+    Used(Used),
+    Answer {
+        id: u64,
+        event: Event,
+    },
+}
+
+/// What a bay that runs uses.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Used {
+    /// How many seconds of a processor's time it has taken since it started.
+    pub processor_time: f64,
+    /// In bytes, without what is only kept of files.
+    pub memory: u64,
+    /// How many bytes are on its disks. None for a container.
+    pub disk: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

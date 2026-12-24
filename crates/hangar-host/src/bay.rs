@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use hangar_bay::{Bays, Follow, New, Size, Type};
-use hangar_link::host::{BAY, BayTask, CONNECTIONS, FromHost, Report};
+use hangar_link::host::{BAY, BayTask, CONNECTIONS, FromHost, Report, Used};
 use hangar_link::{Server, carry, write};
 use hangar_proto::User;
 use hangar_types::api::Opening;
@@ -123,10 +123,10 @@ struct Host {
     /// How many tasks and connections there are.
     busy: Arc<AtomicUsize>,
     /// How the bay is used.
-    used: Arc<Mutex<Used>>,
+    used: Arc<Mutex<Use>>,
 }
 
-struct Used {
+struct Use {
     /// How many connections there are.
     connections: usize,
     /// When someone or something last used it, in seconds since 1970.
@@ -160,7 +160,7 @@ pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
         environments: Arc::default(),
         known: Arc::default(),
         busy: Arc::default(),
-        used: Arc::new(Mutex::new(Used { connections: 0, last: now(), unused_since: None })),
+        used: Arc::new(Mutex::new(Use { connections: 0, last: now(), unused_since: None })),
     };
     if let (Some(size), Some(bay)) = (size, only(&host.bays)?) {
         host.bays.resize(&bay.name, size)?;
@@ -239,17 +239,21 @@ impl Host {
 
     /// Finds out whether the bay is used.
     fn measure(&self) {
-        let time = || {
+        let used = || {
             let bay = only(&self.bays)?.filter(|bay| bay.status == BayStatus::Running);
-            bay.map_or(Ok(None), |bay| self.bays.processor_time(&bay.name))
+            bay.map_or(Ok(None), |bay| self.bays.used(&bay.name))
         };
         let mut before: Option<(Instant, f64)> = None;
         loop {
             thread::sleep(TIME_TO_MEASURE);
-            let taken = time().unwrap_or_else(|error| {
-                log::warn!("Couldn't ask the bay whether anything works in it: {error:#}");
+            let used = used().unwrap_or_else(|error| {
+                log::warn!("Couldn't ask the bay what it uses: {error:#}");
                 None
             });
+            if let Some(hangar_bay::Used { processor_time, memory, disk }) = used {
+                self.told.tell(FromHost::Used(Used { processor_time, memory, disk }));
+            }
+            let taken = used.map(|used| used.processor_time);
             let at = Instant::now();
             // One that doesn't run isn't unused, and one that has just started isn't yet.
             let is_quiet = before

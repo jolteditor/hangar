@@ -157,8 +157,8 @@ pub enum Request {
     WatchEnvironments,
     /// Answers every second or so with what the bay and its environments use, until the connection ends.
     WatchUsage,
-    /// Answers with [`Reply::ProcessorTime`].
-    ProcessorTime,
+    /// Answers with [`Reply::Used`].
+    Used,
     /// Has what programs wrote be on the bay's disks, for a copy of them.
     Sync,
     CreateEnvironment {
@@ -242,8 +242,15 @@ pub enum Reply {
         bay: Usage,
         environments: Vec<(EnvironmentInfo, Usage)>,
     },
-    /// How many seconds of a processor's time all that runs in the bay has taken since it started.
-    ProcessorTime(f64),
+    /// What all in the bay uses.
+    Used {
+        /// How many seconds of a processor's time it has taken since the bay started.
+        processor_time: f64,
+        /// In bytes, without what is only kept of files.
+        memory: u64,
+        /// How many bytes are on the bay's disks. None for a container, which has none of its own.
+        disk: Option<u64>,
+    },
     /// Not the answer yet: what is being done, for the person who waits.
     Progress(String),
     Done,

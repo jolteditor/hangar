@@ -58,7 +58,7 @@ pub fn serve() -> Result<()> {
         Request::WatchEnvironments => {
             environment::watch(input.into_inner(), |environments| reply(&output, Reply::Environments(environments)))
         }
-        Request::ProcessorTime => reply(&output, Reply::ProcessorTime(usage::processor_time()?)),
+        Request::Used => reply(&output, usage::used()?),
         Request::Sync => {
             nix::unistd::sync();
             reply(&output, Reply::Done)

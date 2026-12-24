@@ -174,6 +174,16 @@ struct About {
 /// The most bytes of that.
 const MOST_ABOUT: u64 = 16 << 20;
 
+/// What all in a bay uses.
+pub struct Used {
+    /// How many seconds of a processor's time it has taken since the bay started.
+    pub processor_time: f64,
+    /// In bytes, without what is only kept of files.
+    pub memory: u64,
+    /// How many bytes are on a VM's disks.
+    pub disk: Option<u64>,
+}
+
 /// Told what is being done, for the person who waits.
 pub type Progress<'a> = &'a mut dyn FnMut(&str);
 
@@ -666,13 +676,13 @@ impl Bays {
         Ok(self.environments_now(name, status)?.into_iter().map(|environment| told(name, environment)).collect())
     }
 
-    /// How many seconds of a processor's time all in the bay has taken since it started. None if it doesn't run.
-    pub fn processor_time(&self, name: &str) -> Result<Option<f64>> {
+    /// What all in the bay uses at this moment. None if it doesn't run.
+    pub fn used(&self, name: &str) -> Result<Option<Used>> {
         let Some(connection) = self.connect_running(&self.settings(name)?)? else { return Ok(None) };
-        let Reply::ProcessorTime(seconds) = connection.ask(Request::ProcessorTime, &mut |_| ())? else {
+        let Reply::Used { processor_time, memory, disk } = connection.ask(Request::Used, &mut |_| ())? else {
             bail!("Unexpected answer from the bay {name}");
         };
-        Ok(Some(seconds))
+        Ok(Some(Used { processor_time, memory, disk }))
     }
 
     fn environments_now(&self, name: &str, status: Status) -> Result<Vec<EnvironmentInfo>> {

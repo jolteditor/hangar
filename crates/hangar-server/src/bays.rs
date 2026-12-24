@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use axum::extract::ws::WebSocket;
-use hangar_link::host::{BayTask, HostTask, Machine, Report};
+use hangar_link::host::{BayTask, HostTask, Machine, Report, Used};
 use hangar_types::api::{Everything, NewBay, NewSize, OwnedBay};
 use hangar_types::{Bay, BayStatus, BayType, EnvironmentStatus, Size};
 use sqlx::FromRow;
@@ -89,6 +89,8 @@ pub struct Bays {
     /// Those of which a backup is being made.
     saving: Mutex<HashSet<String>>,
     backups: Backups,
+    /// What bays said last that they use.
+    used: Mutex<HashMap<String, Used>>,
 }
 
 /// Holds that something is being done with a bay, which nobody else can begin to do until this is dropped.
@@ -239,6 +241,7 @@ impl Bays {
             moving: Mutex::default(),
             saving: Mutex::default(),
             backups,
+            used: Mutex::default(),
         }
     }
 
@@ -291,6 +294,25 @@ impl Bays {
             self.changed(owner);
         }
         Ok(())
+    }
+
+    /// Keeps what the bay uses, for [`Bays::measured`].
+    pub fn uses(&self, id: &str, used: Used) {
+        self.used.lock().unwrap().insert(id.to_owned(), used);
+    }
+
+    /// All bays, with what those that run use.
+    pub async fn measured(&self) -> Result<Vec<(OwnedBay, Size, Option<Used>)>> {
+        let rows = self.rows(None).await?;
+        let mut used = self.used.lock().unwrap();
+        used.retain(|id, _| rows.iter().any(|row| row.id == *id));
+        let measured = |row: Row| {
+            let (id, size) = (row.id.clone(), row.wanted().size);
+            let owned = self.owned(row)?;
+            let used = used.get(&id).copied().filter(|_| owned.bay.status == BayStatus::Running);
+            Some((owned, size, used))
+        };
+        Ok(rows.into_iter().filter_map(measured).collect())
     }
 
     pub fn changed(&self, owner: i64) {
@@ -357,11 +379,12 @@ impl Bays {
 
     pub async fn all(&self) -> Result<Vec<OwnedBay>> {
         let rows = self.rows(None).await?;
-        let owned = |row: Row| {
-            let bay = self.bay(&row)?;
-            Some(OwnedBay { owner: row.owner_name, host: row.host_name, backup: row.backup.map(|time| time as u64), bay })
-        };
-        Ok(rows.into_iter().filter_map(owned).collect())
+        Ok(rows.into_iter().filter_map(|row| self.owned(row)).collect())
+    }
+
+    fn owned(&self, row: Row) -> Option<OwnedBay> {
+        let bay = self.bay(&row)?;
+        Some(OwnedBay { owner: row.owner_name, host: row.host_name, backup: row.backup.map(|time| time as u64), bay })
     }
 
     fn bay(&self, row: &Row) -> Option<Bay> {

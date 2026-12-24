@@ -12,6 +12,7 @@ mod hub;
 mod kubernetes;
 mod limits;
 mod listen;
+mod metrics;
 mod oidc;
 mod people;
 mod record;
@@ -83,6 +84,10 @@ struct Options {
     /// Where to listen for the pods of bays
     #[arg(long, env = "HANGAR_LISTEN_BAYS", default_value = "[::]:7071")]
     listen_bays: SocketAddr,
+    /// Where to listen for a company's own monitoring, which reads `/metrics` there as Prometheus does. Everyone who reaches it can
+    /// see whose bays there are, so it is for a private network. It isn't there unless this is set
+    #[arg(long, env = "HANGAR_LISTEN_METRICS", value_name = "ADDRESS")]
+    listen_metrics: Option<SocketAddr>,
     /// For how many days the record of what people did is kept
     #[arg(long, env = "HANGAR_KEEP_RECORD", value_name = "DAYS", default_value = "365")]
     keep_record: u32,
@@ -213,6 +218,13 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
             async move { app.bays.look_after_cluster().await }
         });
         let service = web::router_for_hosts(app.clone()).into_make_service_with_connect_info::<Client>();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+    }
+
+    if let Some(address) = options.listen_metrics {
+        let listener = Ready::listen(address, None).await?;
+        log::info!("Metrics are at {}", listener.address());
+        let service = web::router_for_metrics(app.clone()).into_make_service();
         tokio::spawn(async move { axum::serve(listener, service).await });
     }
 

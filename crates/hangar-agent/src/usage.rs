@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use hangar_proto::{EnvironmentInfo, Usage};
+use hangar_proto::{EnvironmentInfo, Reply, Usage};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::statvfs::statvfs;
@@ -92,8 +92,13 @@ pub fn watch(mut input: impl Read + AsFd, mut tell: impl FnMut(Usage, Vec<(Envir
     }
 }
 
+/// What all in the bay uses at this moment.
+pub fn used() -> Result<Reply> {
+    Ok(Reply::Used { processor_time: processor_time()?, memory: memory_of_bay()?, disk: (!is_container()).then(on_disks) })
+}
+
 /// The processors' time that all in the bay has taken, in seconds.
-pub fn processor_time() -> Result<f64> {
+fn processor_time() -> Result<f64> {
     Ok(time(Path::new(BAY)).context("The bay's control group doesn't tell its time")?.as_secs_f64())
 }
 
@@ -143,18 +148,23 @@ fn measure(disk: &Mutex<Disk>) {
         let size = size(places, &mounts);
         disk.lock().unwrap().environments.insert(environment.name, size);
     }
-    // systemd makes this file in a container, which has no disks of its own.
-    let bay = if Path::new("/run/systemd/container").exists() {
-        size(["/", "/home", environment::DATA].map(PathBuf::from).to_vec(), &mounts)
-    } else {
-        ["/", environment::DATA].iter().filter_map(|disk| statvfs(*disk).ok()).fold(0, |sum, disk| {
-            // Their types depend on the processor.
-            #[allow(clippy::unnecessary_cast)]
-            let used = (disk.blocks() as u64 - disk.blocks_free() as u64) * disk.fragment_size() as u64;
-            sum + used
-        })
-    };
+    let bay = if is_container() { size(["/", "/home", environment::DATA].map(PathBuf::from).to_vec(), &mounts) } else { on_disks() };
     disk.lock().unwrap().bay = Some(bay);
+}
+
+/// Whether the bay is a container, which has no disks of its own. systemd makes this file in one.
+fn is_container() -> bool {
+    Path::new("/run/systemd/container").exists()
+}
+
+/// How much is on a VM's disks.
+fn on_disks() -> u64 {
+    ["/", environment::DATA].iter().filter_map(|disk| statvfs(*disk).ok()).fold(0, |sum, disk| {
+        // Their types depend on the processor.
+        #[allow(clippy::unnecessary_cast)]
+        let used = (disk.blocks() as u64 - disk.blocks_free() as u64) * disk.fragment_size() as u64;
+        sum + used
+    })
 }
 
 /// Where something is mounted in the bay. A folder that is shared with it can be on the same disk as the bay's own.

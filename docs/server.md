@@ -365,9 +365,13 @@ with a checksum, so machines need no access to the storage.
 storage class whose driver makes snapshots. The cluster keeps them, so they are as safe as that makes them. A bay that is restored with
 another name still has the old one as its host name.
 
-## What larger set-ups need besides
+## Monitoring
 
-- **Measurements** for its own monitoring, from what `hangar stats` uses.
+**Built.** With `HANGAR_LISTEN_METRICS`, or `metrics.enabled` in the chart, a company's own monitoring reads `/metrics` as Prometheus does: which
+hosts are connected and how much of their memory is promised, and for each bay whether it runs, what it uses of what it may use, and when it
+had its last backup. Bays tell what they use twice a minute.
+
+- **It has a port of its own,** for a private network. It isn't encrypted and asks for no login, and tells the names of people and bays.
 
 ## Options that were looked at
 

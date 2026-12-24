@@ -30,6 +30,7 @@ use crate::hosts::Hosts;
 use crate::hub::join;
 use crate::limits::Limits;
 use crate::listen::Client;
+use crate::metrics;
 use crate::oidc::{Answer, Next, RETURN};
 use crate::people::{Caller, People};
 use crate::record::Record;
@@ -102,6 +103,12 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(for_hosts());
     let browsers = Router::new().route(RETURN, get(return_from_provider));
     Router::new().route("/health", get(|| async { "ok" })).merge(browsers).nest(PATH, api).fallback(unknown).with_state(app)
+}
+
+/// Only what a company's own monitoring reads.
+pub fn router_for_metrics(app: Arc<App>) -> Router {
+    let read = async |State(app): Shared| metrics::read(&app).await.map(|text| ([(header::CONTENT_TYPE, metrics::TYPE)], text));
+    Router::new().route("/metrics", get(read)).with_state(app)
 }
 
 /// Only what hosts use, for those that can reach nothing else of this server.
@@ -555,8 +562,10 @@ async fn bay_connection(State(app): Shared, headers: HeaderMap, socket: WebSocke
     let (id, owner) = app.bays.by_token(token(&headers)?).await?;
     Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |socket| {
         let told = async |message| {
-            if let FromHost::Bay(report) = message {
-                app.bays.reported(&id, owner, &report).await?;
+            match message {
+                FromHost::Bay(report) => app.bays.reported(&id, owner, &report).await?,
+                FromHost::Used(used) => app.bays.uses(&id, used),
+                FromHost::Machine(_) | FromHost::Answer { .. } => {}
             }
             Ok(())
         };

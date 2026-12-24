@@ -93,6 +93,10 @@ spec:
             {{- end }}
             - name: HANGAR_PASSWORDS_FOR
               value: {{ join "," .Values.passwordsFor | quote }}
+            {{- if .Values.metrics.enabled }}
+            - name: HANGAR_LISTEN_METRICS
+              value: "[::]:7072"
+            {{- end }}
             {{- if .Values.ingress.enabled }}
             - name: HANGAR_PROXY
               value: "true"
@@ -108,6 +112,10 @@ spec:
               containerPort: 7070
             - name: bays
               containerPort: 7071
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: 7072
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /health
@@ -192,6 +200,23 @@ spec:
     - name: bays
       port: 7071
       targetPort: bays
+{{- if .Values.metrics.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-metrics
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+  {{- with .Values.metrics.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector: {{- include "hangar.server" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 7072
+      targetPort: metrics
+{{- end }}
 {{- if .Values.ingress.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
