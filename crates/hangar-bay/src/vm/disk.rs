@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow};
 use nix::libc;
 use ruzstd::decoding::StreamingDecoder;
 
-/// How large a disk seems to be, which is as much as it can hold.
+/// How large a disk seems to be, which is as much as it can hold. The empty file system is as large.
 const SIZE: u64 = 1 << 40;
 
 const BLOCK: usize = 4096;

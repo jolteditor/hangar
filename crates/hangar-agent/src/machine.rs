@@ -28,7 +28,7 @@ pub const INIT: &str = "/init";
 
 const START: &str = "/start.json";
 
-/// A disk's block size. It is that of the empty file system that Hangar's disks begin with.
+/// The block size of the empty file system that Hangar's disks begin with.
 const BLOCK: u64 = 4096;
 
 /// The first process of a virtual machine, which ends with it.
@@ -59,7 +59,7 @@ fn start() -> Result<Infallible> {
     }
 }
 
-/// Mounts a disk, with its file system as large as it.
+/// Mounts a disk. Its file system grows if the disk is larger.
 fn mount_disk(name: &str, path: &str) -> Result<()> {
     fs::create_dir_all(path)?;
     // What is deleted is given back to the host at once.
