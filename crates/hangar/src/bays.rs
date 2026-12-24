@@ -53,6 +53,16 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
         cpus: Option<u8>,
     },
+    /// Give a bay a new system, and keep its homes and environments
+    Rebuild {
+        name: String,
+        /// What to make it from, as for `create`. What the bay was made from if left out
+        #[arg(long, value_name = "TEMPLATE")]
+        from: Option<String>,
+        /// Don't ask
+        #[arg(long)]
+        yes: bool,
+    },
     /// Start a bay. Other commands do so too, when they need it
     Start { name: String },
     /// Stop a bay and all that runs in it
@@ -145,6 +155,13 @@ pub fn run(command: Command) -> Result<ExitCode> {
             if bays.resize(&name, Size { memory, processors: cpus })? == Status::Running {
                 eprintln!("The bay {name} keeps its old size until it is stopped and started again");
             }
+        }
+        Command::Rebuild { name, from, yes } => {
+            let name = bays.find(Some(&name))?;
+            if !yes {
+                confirm("what is installed in the bay and all its files outside /home, and ends what runs in it", &name)?;
+            }
+            bays.rebuild(&name, from.as_deref(), &mut progress)?;
         }
         Command::Start { name } => bays.start(&name, &mut progress)?,
         Command::Stop { name } => bays.stop(&name)?,

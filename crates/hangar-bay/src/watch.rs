@@ -105,11 +105,7 @@ impl Bays {
     }
 
     fn pass_environments(&self, settings: &Settings, to: &Sender<Event>) -> Result<()> {
-        let connection = match settings.bay_type {
-            Type::Vm => self.machines.connect_running(settings)?,
-            Type::Container => container::connect_running(settings)?,
-        };
-        let Some(mut connection) = connection else { return Ok(()) };
+        let Some(mut connection) = self.connect_running(settings)? else { return Ok(()) };
         Message::Request(Request::WatchEnvironments).write(&mut connection.writer)?;
         while let Some(Message::Reply(reply)) = Message::read(&mut connection.reader)? {
             if let Reply::Environments(environments) = reply {

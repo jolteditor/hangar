@@ -58,14 +58,28 @@ impl Machines {
         }
         let template = self.template(&settings.template, progress)?;
         fs::create_dir_all(&folder).with_context(|| format!("Couldn't make the folder {}", folder.display()))?;
-        for disk in machine::DISKS {
-            let copied = disk::copy(&template.join(disk), &folder.join(disk));
+        for (disk, name) in [(machine::SYSTEM, system(settings)), (machine::DATA, machine::DATA.to_owned())] {
+            let copied = disk::copy(&template.join(disk), &folder.join(name));
             if copied.is_err() {
                 let _ = machine::delete(&folder);
             }
             copied.context("Couldn't copy the template")?;
         }
         Ok(())
+    }
+
+    /// Makes the system that the settings name, beside another that the bay may have.
+    pub fn make_system(&self, settings: &Settings, progress: Progress) -> Result<()> {
+        let template = self.template(&settings.template, progress)?;
+        let copied = disk::copy(&template.join(machine::SYSTEM), &self.folder(&settings.name).join(system(settings)));
+        if copied.is_err() {
+            let _ = self.remove_system(settings);
+        }
+        copied.context("Couldn't copy the template")
+    }
+
+    pub fn remove_system(&self, settings: &Settings) -> Result<()> {
+        Ok(fs::remove_file(self.folder(&settings.name).join(system(settings)))?)
     }
 
     pub fn is_running(&self, name: &str) -> bool {
@@ -97,36 +111,32 @@ impl Machines {
         machine::delete(&folder).context("Couldn't delete the bay's files")
     }
 
-    /// None if the bay doesn't run.
-    pub fn connect_running(&self, settings: &Settings) -> Result<Option<Connection>> {
+    /// None if the bay doesn't run. One that is shutting down doesn't answer any more, and is waited for.
+    pub fn connect(&self, settings: &Settings) -> Result<Option<Connection>> {
         wait_for_connection(settings, &self.folder(&settings.name), &Agent::find(&settings.architecture)?)
     }
 
-    pub fn connect(&self, settings: &Settings, progress: Progress) -> Result<Connection> {
+    pub fn boot(&self, settings: &Settings) -> Result<Connection> {
         let agent = Agent::find(&settings.architecture)?;
         let folder = self.folder(&settings.name);
-        if !folder.join(machine::DISKS[0]).exists() {
-            bail!("The bay's files are gone: there is no folder {}", folder.display());
+        let disks = [system(settings), machine::DATA.to_owned()];
+        if let Some(missing) = disks.iter().map(|disk| folder.join(disk)).find(|disk| !disk.exists()) {
+            bail!("The bay's files are gone: there is no {}", missing.display());
         }
-        // One that is shutting down doesn't answer any more, and is started again once it has ended.
-        if let Some(connection) = wait_for_connection(settings, &folder, &agent)? {
-            return Ok(connection);
-        }
-        // Of several commands at once, one starts it.
-        let turn = File::create(folder.join("starting"))?;
-        turn.lock()?;
-        if machine::process(&folder).is_none() {
-            progress(&format!("Starting the bay {}", settings.name));
-            let boot = Boot {
-                host_name: settings.name.clone(),
-                agent_path: agent.path(),
-                user: settings.user.clone(),
-                name_server: Some(machine::GATEWAY.to_owned()),
-            };
-            self.start(&folder, &Start::Boot(boot), &agent, settings.size)?;
-        }
+        let boot = Boot {
+            host_name: settings.name.clone(),
+            agent_path: agent.path(),
+            user: settings.user.clone(),
+            name_server: Some(machine::GATEWAY.to_owned()),
+        };
+        self.start(&folder, &Start::Boot(boot), &agent, settings.size, &disks)?;
         wait_for_connection(settings, &folder, &agent)?.with_context(|| no_start(settings, &folder))
     }
+}
+
+/// The disk with the bay's system.
+fn system(settings: &Settings) -> String {
+    format!("system-{}.img", settings.system)
 }
 
 /// Says what is missing if this computer can't run virtual machines.

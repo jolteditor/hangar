@@ -46,7 +46,7 @@ hangar bay shell work               # a terminal in the bay itself; also: run, t
 ```
 
 Someone with one bay never has to name it. A command that needs a bay or an environment starts it, and thaws
-one that is frozen. **Built:** all but `rebuild`.
+one that is frozen. **Built:** all of it.
 
 ## Bays
 
@@ -97,6 +97,11 @@ People who sign in to the same account share its bays, and can stop and remove e
 
 System and data are Docker volumes for a container and disks for a VM. The host keeps only a bay's
 settings. Environments are recorded in the bay, so a bay is complete by itself.
+
+`hangar bay rebuild` makes the new system beside the one that the bay has, while that goes on running. Then it stops the
+bay, and starts it with the new one. If that can't be made or doesn't start, the bay keeps the one that it had. With
+`--from`, it may be another distribution. The person's user gets the home that is there, and the files in it if its ID
+is another than before.
 
 Nothing a person installs may end up in Hangar's part. That was v1's mistake.
 
@@ -294,7 +299,7 @@ Each step ends with something usable:
 3. **VM bays.** Built. Still to be tried on x86-64.
 4. **Following changes.** Built. `hangar list --watch`.
 5. **Changing a VM's size.** Built. `hangar bay resize`.
-6. **Rebuilding a bay.** A new system with the same data.
+6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
 7. **Resource use.** What each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Some of the computer's folders in a bay.
 9. **Windows.**

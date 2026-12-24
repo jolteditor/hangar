@@ -56,11 +56,11 @@ pub fn serve() -> Result<()> {
             environment::watch(input.into_inner(), |environments| reply(&output, Reply::Environments(environments)))
         }
         Request::CreateEnvironment { name, folder } => {
-            environment::create(&name, &folder, &mut |text| reply(&output, Reply::Progress(text.to_owned())))?;
+            environment::create(&name, &folder, &mut progress(&output))?;
             reply(&output, Reply::Done)
         }
         Request::ChangeEnvironment { name, change } => {
-            environment::change(&name, change)?;
+            environment::change(&name, change, &mut progress(&output))?;
             reply(&output, Reply::Done)
         }
         Request::LimitEnvironment { name, limits } => {
@@ -103,9 +103,14 @@ fn wait_for_boot() -> Result<()> {
     Ok(fs::write(booted, "")?)
 }
 
+/// Tells the client what it waits for.
+pub fn progress(output: &Mutex<File>) -> impl FnMut(&str) -> Result<()> {
+    |text| reply(output, Reply::Progress(text.to_owned()))
+}
+
 fn serve_program(run: Run, input: BufReader<Stdin>, output: &Output) -> Result<()> {
     if let Some(environment) = &run.environment {
-        environment::start(environment)?;
+        environment::start(environment, &mut progress(output))?;
     }
     let Run { environment, command, folder, variables, size } = run;
     let launch = Launch { environment, command, folder, variables, terminal: size.is_some() };
@@ -163,7 +168,7 @@ fn serve_program(run: Run, input: BufReader<Stdin>, output: &Output) -> Result<(
 
 /// Carries connections to ports of the environment.
 fn forward(environment: String, input: BufReader<Stdin>, output: &Output) -> Result<()> {
-    environment::start(&environment)?;
+    environment::start(&environment, &mut progress(output))?;
     reply(output, Reply::Started { terminal: None })?;
     let links = Links::new(Box::new(output.lock().unwrap().try_clone()?));
     // Runs in a thread for each. The environment may have been started anew since the last.

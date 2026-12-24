@@ -13,6 +13,8 @@ use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
+use crate::bays::progress;
+
 /// What a program exits with whose output nobody reads any more, as shells report it.
 const BROKEN_PIPE: u8 = 141;
 
@@ -74,10 +76,8 @@ pub fn shell(
 /// Carries connections to these ports of this computer to the ports of the environment, until interrupted.
 pub fn forward(mut connection: Connection, environment: String, listeners: Vec<(TcpListener, u16)>) -> Result<()> {
     Message::Request(Request::Forward { environment }).write(&mut connection.writer)?;
-    match Message::read(&mut connection.reader)? {
-        Some(Message::Reply(Reply::Started { .. })) => {}
-        Some(Message::Reply(Reply::Failed(error))) => bail!(error),
-        _ => bail!("The connection to the bay was lost"),
+    if wait_for_start(&mut connection)?.is_none() {
+        bail!("The connection to the bay was lost");
     }
     let links = Links::new(std::mem::replace(&mut connection.writer, Box::new(io::sink())));
     for (listener, port) in listeners {
@@ -87,6 +87,18 @@ pub fn forward(mut connection: Connection, environment: String, listeners: Vec<(
     let nothing = |_| Err("The bay can't connect to this computer".to_owned());
     links.serve(&mut connection.reader, nothing, |error| eprintln!("hangar: {error}"));
     bail!("The connection to the bay was lost")
+}
+
+/// The name of the terminal that was started, if it is one. None if the connection is lost.
+fn wait_for_start(connection: &mut Connection) -> Result<Option<Option<String>>> {
+    loop {
+        match Message::read(&mut connection.reader)? {
+            Some(Message::Reply(Reply::Progress(text))) => progress(&text),
+            Some(Message::Reply(Reply::Started { terminal })) => return Ok(Some(terminal)),
+            Some(Message::Reply(Reply::Failed(error))) => bail!(error),
+            _ => return Ok(None),
+        }
+    }
 }
 
 enum End {
@@ -99,11 +111,7 @@ fn serve(mut connection: Connection, request: Request, in_terminal: bool, passes
     let writer: Writer = Arc::new(Mutex::new(std::mem::replace(&mut connection.writer, Box::new(io::sink()))));
     let send = |message: Message| message.write(&mut *writer.lock().unwrap());
     send(Message::Request(request))?;
-    let name = match Message::read(&mut connection.reader)? {
-        Some(Message::Reply(Reply::Started { terminal })) => terminal,
-        Some(Message::Reply(Reply::Failed(error))) => bail!(error),
-        _ => return Ok((None, End::Lost)),
-    };
+    let Some(name) = wait_for_start(&mut connection)? else { return Ok((None, End::Lost)) };
 
     let raw = in_terminal.then(RawTerminal::enter).transpose()?;
     let window = Arc::new(Window::new(INPUT_WINDOW));

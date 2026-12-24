@@ -33,6 +33,7 @@ use vt100::{Callbacks, Parser, Screen};
 use crate::enter::Launch;
 use crate::environment;
 use crate::program::{self, SLICE, exit_code, notify_ready, read_output, resize, spawn_in_terminal, unit_name};
+use crate::serve::progress;
 
 /// Has the sockets of the bay's own terminals.
 const FOLDER: &str = "/run/hangar/terminals";
@@ -59,7 +60,7 @@ pub struct Hold {
 
 /// Serves a client of the terminal, which is started if there is none of that name.
 pub fn attach(mut request: Terminal, mut input: BufReader<Stdin>, output: &Mutex<File>) -> Result<()> {
-    let mut holder = find_or_start(&mut request)?;
+    let mut holder = find_or_start(&mut request, output)?;
     Message::Request(Request::Terminal(request)).write(&mut holder)?;
     let mut to_holder = holder.try_clone()?;
     thread::spawn(move || {
@@ -85,10 +86,10 @@ fn relay(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
     }
 }
 
-fn find_or_start(request: &mut Terminal) -> Result<UnixStream> {
+fn find_or_start(request: &mut Terminal, output: &Mutex<File>) -> Result<UnixStream> {
     let environment = request.environment.as_deref();
     if let Some(environment) = environment {
-        environment::start(environment)?;
+        environment::start(environment, &mut progress(output))?;
     }
     let sockets = sockets(environment);
     fs::create_dir_all(&sockets)?;

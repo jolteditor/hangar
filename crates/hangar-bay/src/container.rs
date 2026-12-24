@@ -1,7 +1,7 @@
 //! Bays that are privileged Docker containers.
 //!
 //! The container itself holds only the agent, which starts the system in the volume
-//! `hangar-bay-NAME-ID-system`. The volume `hangar-bay-NAME-ID-data` has what is kept when that is replaced. So the
+//! `hangar-bay-NAME-ID-SYSTEM`. The volume `hangar-bay-NAME-ID-data` has what is kept when that is replaced. So the
 //! container can be made again at any start, which is how a bay gets a newer agent.
 
 use std::io::{BufRead as _, BufReader, Read};
@@ -22,12 +22,18 @@ const LABEL: &str = "dev.hangar.bay";
 /// On a bay's container, with the ID of the agent in it.
 const AGENT_LABEL: &str = "dev.hangar.agent";
 
+/// On a bay's container, with [`Settings::system`].
+const SYSTEM_LABEL: &str = "dev.hangar.system";
+
 /// How long a bay may take to start. One that ends is noticed at once, so this is only for one that hangs, and has to be
 /// enough for a computer that is busy.
 const TIME_TO_START: Duration = Duration::from_secs(120);
 
 /// How long Docker isn't asked again once it didn't answer.
 const TIME_TO_ASK_AGAIN: Duration = Duration::from_secs(5);
+
+/// Where [`template::FINISH`] puts the template's homes.
+const DATA: &str = "/.hangar/data";
 
 /// Between [`template::CHECK`] and [`template::FINISH`]: copies the image that this runs in to the bay's volume.
 const COPY: &str = "
@@ -41,19 +47,31 @@ fn container(settings: &Settings) -> String {
     format!("hangar-bay-{}", settings.unique_name())
 }
 
-fn volumes(settings: &Settings) -> [String; 2] {
-    ["system", "data"].map(|part| format!("{}-{part}", container(settings)))
+/// The volume with the bay's system.
+fn system(settings: &Settings) -> String {
+    format!("{}-{}", container(settings), settings.system)
+}
+
+/// The volume with what is kept when the system is replaced.
+fn data(settings: &Settings) -> String {
+    format!("{}-data", container(settings))
 }
 
 pub fn create(settings: &Settings, progress: Progress) -> Result<()> {
-    let image = image(&settings.template, progress)?;
-    let volumes = volumes(settings);
-    progress("Copying the system");
-    let result = copy(settings, &image, &volumes);
-    if result.is_err() {
-        let _ = docker::run(["volume", "rm", "--force", &volumes[0], &volumes[1]]);
+    copy(settings, Some(&data(settings)), progress).inspect_err(|_| drop(remove(settings)))
+}
+
+/// Makes the system that the settings name, beside another that the bay may have.
+pub fn make_system(settings: &Settings, progress: Progress) -> Result<()> {
+    copy(settings, None, progress).inspect_err(|_| drop(remove_system(settings)))
+}
+
+/// Also removes the container if it is made for this system.
+pub fn remove_system(settings: &Settings) -> Result<()> {
+    if let Some(state) = state(settings)?.filter(|state| state.system == settings.system) {
+        remove_container(settings, &state)?;
     }
-    result
+    docker::run(["volume", "rm", "--force", &system(settings)]).map(drop)
 }
 
 /// Docker's name for the template's image, which it has afterwards.
@@ -77,14 +95,20 @@ fn image(template: &str, progress: Progress) -> Result<String> {
     Ok(image)
 }
 
-fn copy(settings: &Settings, image: &str, [system, data]: &[String; 2]) -> Result<()> {
+/// Copies the template to the volume of the system, and the homes in it to the volume `data`. Without that, they go to one
+/// that Docker deletes.
+fn copy(settings: &Settings, data: Option<&str>, progress: Progress) -> Result<()> {
+    let image = &image(&settings.template, progress)?;
+    progress("Copying the system");
     let label = format!("{LABEL}={}", settings.unique_name());
-    for volume in [system, data] {
+    let system = system(settings);
+    for volume in [Some(system.as_str()), data].into_iter().flatten() {
         docker::run(["volume", "create", "--label", &label, volume])?;
     }
     let variables: Option<Vec<String>> =
         serde_json::from_str(&docker::run(["image", "inspect", "--format", "{{json .Config.Env}}", image])?)?;
-    let (system, data) = (format!("{system}:/.hangar/system"), format!("{data}:/.hangar/data"));
+    let system = format!("{system}:/.hangar/system");
+    let data = data.map_or(DATA.to_owned(), |volume| format!("{volume}:{DATA}"));
     let mut arguments = vec!["run", "--rm", "--user", "0:0", "--network", "none", "--entrypoint", "/bin/sh"];
     let script = [template::CHECK, COPY, template::FINISH, &template::keep_variables(&variables.unwrap_or_default())].concat();
     arguments.extend(["--volume", &system, "--volume", &data, image, "-c", &script]);
@@ -110,8 +134,12 @@ pub fn remove(settings: &Settings) -> Result<()> {
     if let Some(state) = state(settings)? {
         remove_container(settings, &state)?;
     }
-    let [system, data] = volumes(settings);
-    docker::run(["volume", "rm", "--force", &system, &data])?;
+    // Of a rebuilding that was interrupted, there may be another system.
+    let filter = format!("label={LABEL}={}", settings.unique_name());
+    let volumes = docker::run(["volume", "ls", "--quiet", "--filter", &filter])?;
+    if !volumes.is_empty() {
+        docker::run(["volume", "rm", "--force"].into_iter().chain(volumes.lines()))?;
+    }
     Ok(())
 }
 
@@ -127,20 +155,26 @@ struct State {
     is_running: bool,
     /// The ID of the agent that it was made with.
     agent: String,
+    /// The system that it was made for.
+    system: String,
     image: String,
 }
 
 /// None if the bay has no container, as before its first start.
 fn state(settings: &Settings) -> Result<Option<State>> {
-    let format = format!("{{{{.State.Running}}}} {{{{index .Config.Labels {AGENT_LABEL:?}}}}} {{{{.Image}}}}");
+    let format = format!(
+        "{{{{.State.Running}}}} {{{{index .Config.Labels {AGENT_LABEL:?}}}}} {{{{index .Config.Labels {SYSTEM_LABEL:?}}}}} {{{{.Image}}}}"
+    );
     let filter = format!("name=^/{}$", container(settings));
     let id = docker::run(["ps", "--all", "--quiet", "--filter", &filter])?;
     if id.is_empty() {
         return Ok(None);
     }
     let text = docker::run(["container", "inspect", "--format", &format, &id])?;
-    let [is_running, agent, image] = text.split(' ').collect::<Vec<_>>()[..] else { bail!("Docker's answer can't be read: {text}") };
-    Ok(Some(State { is_running: is_running == "true", agent: agent.to_owned(), image: image.to_owned() }))
+    let [is_running, agent, system, image] = text.split(' ').collect::<Vec<_>>()[..] else {
+        bail!("Docker's answer can't be read: {text}")
+    };
+    Ok(Some(State { is_running: is_running == "true", agent: agent.to_owned(), system: system.to_owned(), image: image.to_owned() }))
 }
 
 /// Tells which bays run, and again each time that one starts or ends. None is told while Docker can't be asked.
@@ -163,13 +197,8 @@ pub fn watch(tell: impl Fn(Option<Vec<String>>)) {
     }
 }
 
-pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
-    // Nearly always the bay runs and has the agent.
-    if let Some(connection) = connect_running(settings)? {
-        return Ok(connection);
-    }
+pub fn boot(settings: &Settings) -> Result<Connection> {
     let agent = Agent::find(&settings.architecture)?;
-    progress(&format!("Starting the bay {}", settings.name));
     start(settings, &agent, state(settings)?)?;
     match wait_for_connection(settings, &agent)? {
         Some(connection) => Ok(connection),
@@ -178,7 +207,7 @@ pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
 }
 
 /// None if the bay doesn't run.
-pub fn connect_running(settings: &Settings) -> Result<Option<Connection>> {
+pub fn connect(settings: &Settings) -> Result<Option<Connection>> {
     let agent = Agent::find(&settings.architecture)?;
     if let Some(connection) = try_connect(settings, &agent)? {
         return Ok(Some(connection));
@@ -243,7 +272,7 @@ fn try_connect(settings: &Settings, agent: &Agent) -> Result<Option<Connection>>
 
 fn start(settings: &Settings, agent: &Agent, state: Option<State>) -> Result<()> {
     match state {
-        Some(state) if state.agent == agent.id => {}
+        Some(state) if state.agent == agent.id && state.system == settings.system => {}
         state => {
             if let Some(state) = state {
                 remove_container(settings, &state)?;
@@ -256,7 +285,7 @@ fn start(settings: &Settings, agent: &Agent, state: Option<State>) -> Result<()>
 }
 
 fn make(settings: &Settings, agent: &Agent) -> Result<()> {
-    let [system, data] = volumes(settings);
+    let (system, data) = (system(settings), data(settings));
     for volume in [&system, &data] {
         if !docker::succeeds(["volume", "inspect", volume])? {
             bail!("The bay's files are gone: Docker has no volume {volume}");
@@ -273,6 +302,8 @@ fn make(settings: &Settings, agent: &Agent) -> Result<()> {
         &format!("{LABEL}={}", settings.unique_name()),
         "--label",
         &format!("{AGENT_LABEL}={}", agent.id),
+        "--label",
+        &format!("{SYSTEM_LABEL}={}", settings.system),
         "--hostname",
         &settings.name,
         "--privileged",

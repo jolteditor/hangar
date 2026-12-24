@@ -55,6 +55,8 @@ for_both_types! {
     changes_are_told_as_they_happen
     people_can_use_the_same_names
     a_vm_can_have_another_size
+    a_rebuilt_bay_has_a_new_system_and_its_data
+    a_bay_keeps_its_system_if_there_is_no_new_one
 }
 
 /// A bay that is removed at the end of the test.
@@ -85,6 +87,17 @@ impl TestBay {
     /// Whether anything is left of its files.
     fn has_files(&self) -> bool {
         has_files(self.bay_type, &self.home, &self.name)
+    }
+
+    /// How many systems it has, of which it uses one.
+    fn systems(&self) -> usize {
+        if self.bay_type == "vm" {
+            let files = fs::read_dir(self.home.path().join("machines").join(&self.name)).unwrap();
+            return files.filter(|file| file.as_ref().unwrap().file_name().to_string_lossy().starts_with("system-")).count();
+        }
+        let filter = format!("name=hangar-bay-{}-", self.name);
+        let volumes = Command::new("docker").args(["volume", "ls", "--quiet", "--filter", &filter]).output().unwrap();
+        text(&volumes.stdout).lines().filter(|name| !name.ends_with("-data")).count()
     }
 
     /// `hangar bay` with these arguments.
@@ -826,4 +839,63 @@ fn a_vm_can_have_another_size(bay_type: &'static str) {
 
     assert!(text(&resize(&["--memory", "100M"]).stderr).contains("at least 512 MB"));
     assert!(text(&resize(&["--memory", "9999G"]).stderr).contains("This computer has only"));
+}
+
+fn a_rebuilt_bay_has_a_new_system_and_its_data(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    made.change(&["create", "one", "--dir", "work"]);
+    made.change(&["limit", "one", "--cpus", "2"]);
+    made.read_in(
+        "one",
+        "docker pull -q busybox:1.37; docker volume create kept; docker run --rm -v kept:/kept busybox:1.37 touch /kept/file",
+    );
+    made.read_in("one", "echo mine > ~/file; echo mine > ~/.bashrc; ln -s /etc/passwd ~/link");
+    made.read("sudo touch /etc/changed /usr/local/bin/installed");
+    // As if the user's ID were another in the new system.
+    made.read("sudo chown -hR 4321 ~; sudo touch ~/of-root");
+
+    assert!(text(&made.hangar(&["rebuild", &made.name]).output().unwrap().stderr).contains("--yes"));
+    assert_eq!(made.read("ls /etc/changed"), "/etc/changed");
+    made.succeed(&["rebuild", &made.name, "--from", "rocky", "--yes"]);
+
+    assert_eq!(made.read(". /etc/os-release; echo $ID; ls /etc/changed /usr/local/bin/installed 2> /dev/null || true"), "rocky");
+    assert!(made.succeed(&["list", "--json"]).contains(r#""template":"rocky""#));
+    assert_eq!(
+        made.read("cat ~/file ~/.bashrc; cd; stat -c %U file link of-root /etc/passwd | xargs"),
+        "mine\nmine\nME ME root root".replace("ME", &made.read("id -un"))
+    );
+    let environments = text(&made.environments(&["list", "--json"]).output().unwrap().stdout);
+    assert!(environments.contains(r#""status":"stopped""#) && environments.contains(r#""processors":2.0"#), "{environments}");
+    // With its folder, its name in the network, and its Docker's images and volumes.
+    assert_eq!(made.read_in("one", "basename $PWD; grep -c '127.0.1.1 one' /etc/hosts; docker images -q | wc -l"), "work\n1\n1");
+    assert_eq!(made.read_in("one", "docker run --rm --pull never -v kept:/kept busybox:1.37 ls /kept"), "file");
+
+    // Nothing is left of the earlier system. Without `--from`, the template stays the same.
+    made.succeed(&["rebuild", &made.name, "--yes"]);
+    assert_eq!(made.read(". /etc/os-release; echo $ID; cat ~/file"), "rocky\nmine");
+    assert_eq!(made.systems(), 1);
+}
+
+fn a_bay_keeps_its_system_if_there_is_no_new_one(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    made.read("sudo touch /etc/changed; echo mine > ~/file");
+    let fails = |template: &str, why: &str| {
+        let output = made.hangar(&["rebuild", &made.name, "--from", template, "--yes"]).output().unwrap();
+        assert!(!output.status.success());
+        assert!(text(&output.stderr).contains(why), "{}", text(&output.stderr));
+        assert_eq!(made.read("ls /etc/changed; cat ~/file"), "/etc/changed\nmine");
+        assert!(made.succeed(&["list", "--json"]).contains(r#""template":"ubuntu""#));
+        assert_eq!(made.systems(), 1);
+    };
+    fails("ubuntu:26.04", "it has no ");
+    if bay_type == "container" {
+        // It has all that is looked for beforehand, and yet doesn't start.
+        let image = format!("{}-broken", made.name);
+        let script =
+            "docker build -q -t $0 - <<< \"FROM $(docker images --format '{{.Repository}}:{{.Tag}}' 'hangar/template-ubuntu' | head -1)
+            RUN rm /sbin/init && ln -s /bin/false /sbin/init\"";
+        assert!(Command::new("bash").args(["-c", script, &image]).status().unwrap().success());
+        fails(&image, "The bay keeps the system that it had");
+        assert!(Command::new("docker").args(["image", "rm", &image]).status().unwrap().success());
+    }
 }

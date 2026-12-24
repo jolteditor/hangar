@@ -10,7 +10,7 @@ mod template;
 mod vm;
 mod watch;
 
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -54,6 +54,8 @@ pub struct Settings {
     pub name: String,
     /// Tells it from bays of the same name that other people on this computer have.
     pub id: String,
+    /// Names the system that it has now: another one is made beside it when it is rebuilt.
+    pub system: String,
     #[serde(rename = "type")]
     pub bay_type: Type,
     /// What its system was made from: the name of one of Hangar's own templates, or an image.
@@ -184,14 +186,16 @@ impl Bays {
     /// Makes a bay from a template, and starts it.
     pub fn create(&self, name: &str, bay_type: Type, template: &str, size: Size, progress: Progress) -> Result<()> {
         check_name(name)?;
+        fs::create_dir_all(&self.folder).with_context(|| format!("Couldn't make the folder {}", self.folder.display()))?;
+        let _turn = self.turn(name)?;
         if self.path(name).exists() {
             bail!("There is already a bay named {name}");
         }
         size.check()?;
         let settings = Settings {
             name: name.to_owned(),
-            // A new hasher starts with random numbers.
-            id: format!("{:08x}", RandomState::new().hash_one(()) as u32),
+            id: new_id(),
+            system: new_id(),
             bay_type,
             template: template.to_owned(),
             architecture: match bay_type {
@@ -202,17 +206,68 @@ impl Bays {
             user: person()?,
             size,
         };
-        fs::create_dir_all(&self.folder).with_context(|| format!("Couldn't make the folder {}", self.folder.display()))?;
         match bay_type {
             Type::Vm => self.machines.create(&settings, progress)?,
             Type::Container => container::create(&settings, progress)?,
         }
         self.keep(&settings)?;
-        self.start(name, progress)
+        self.start_now(&settings, progress).map(drop)
+    }
+
+    /// Gives the bay a new system, made from the template that it has or another, and starts it. Its data stays. So does its
+    /// earlier system, if the new one can't be made or doesn't start.
+    pub fn rebuild(&self, name: &str, template: Option<&str>, progress: Progress) -> Result<()> {
+        let system = new_id();
+        let renew = |settings: &Settings| {
+            let template = template.unwrap_or(&settings.template).to_owned();
+            Settings { template, system: system.clone(), ..settings.clone() }
+        };
+        // What runs in the bay goes on for as long as this takes.
+        let new = renew(&self.settings(name)?);
+        match new.bay_type {
+            Type::Vm => self.machines.make_system(&new, progress)?,
+            Type::Container => container::make_system(&new, progress)?,
+        }
+        let result = self.replace_system(name, renew, progress);
+        if result.is_err() {
+            let _ = self.remove_system(&new);
+        }
+        result
+    }
+
+    fn replace_system(&self, name: &str, renew: impl Fn(&Settings) -> Settings, progress: Progress) -> Result<()> {
+        let _turn = self.turn(name)?;
+        // It may have changed since.
+        let old = self.settings(name)?;
+        let new = renew(&old);
+        self.stop_now(&old)?;
+        self.keep(&new)?;
+        if let Err(error) = self.start_now(&new, progress) {
+            let _ = self.stop_now(&new);
+            self.keep(&old)?;
+            return Err(error.context("The bay keeps the system that it had, as the new one doesn't start"));
+        }
+        self.remove_system(&old)
+    }
+
+    fn remove_system(&self, settings: &Settings) -> Result<()> {
+        match settings.bay_type {
+            Type::Vm => self.machines.remove_system(settings),
+            Type::Container => container::remove_system(settings),
+        }
+    }
+
+    /// Waits until no other command makes, starts, changes or removes the bay, and then has others wait until this is dropped.
+    fn turn(&self, name: &str) -> Result<File> {
+        let file = File::create(self.folder.join(format!("{name}.lock")))?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// Changes what is given of a VM's size, from its next start on. Tells whether it runs, and so still has the old one.
     pub fn resize(&self, name: &str, size: Size) -> Result<Status> {
+        self.settings(name)?;
+        let _turn = self.turn(name)?;
         let mut settings = self.settings(name)?;
         if settings.bay_type == Type::Container {
             bail!("Only a VM has a size. A container uses what there is");
@@ -267,30 +322,59 @@ impl Bays {
     }
 
     pub fn stop(&self, name: &str) -> Result<()> {
-        let settings = self.settings(name)?;
+        self.stop_now(&self.settings(name)?)
+    }
+
+    fn stop_now(&self, settings: &Settings) -> Result<()> {
         match settings.bay_type {
-            Type::Vm => self.machines.stop(&settings),
-            Type::Container => container::stop(&settings),
+            Type::Vm => self.machines.stop(settings),
+            Type::Container => container::stop(settings),
         }
     }
 
     /// Removes the bay and all files in it.
     pub fn remove(&self, name: &str) -> Result<()> {
+        self.settings(name)?;
+        let _turn = self.turn(name)?;
         let settings = self.settings(name)?;
         match settings.bay_type {
             Type::Vm => self.machines.remove(name)?,
             Type::Container => container::remove(&settings)?,
         }
         let _ = fs::remove_file(self.environments.join(format!("{name}.json")));
-        fs::remove_file(self.path(name)).context("Couldn't remove the bay's settings")
+        fs::remove_file(self.path(name)).context("Couldn't remove the bay's settings")?;
+        let _ = fs::remove_file(self.folder.join(format!("{name}.lock")));
+        Ok(())
     }
 
     /// Connects to the bay's agent. The bay is started if it is stopped.
     pub fn connect(&self, name: &str, progress: Progress) -> Result<Connection> {
-        let settings = self.settings(name)?;
+        // Nearly always the bay runs.
+        if let Some(connection) = self.connect_running(&self.settings(name)?)? {
+            return Ok(connection);
+        }
+        let _turn = self.turn(name)?;
+        // It may have another system by now.
+        self.start_now(&self.settings(name)?, progress)
+    }
+
+    /// None if the bay doesn't run.
+    fn connect_running(&self, settings: &Settings) -> Result<Option<Connection>> {
         match settings.bay_type {
-            Type::Vm => self.machines.connect(&settings, progress),
-            Type::Container => container::connect(&settings, progress),
+            Type::Vm => self.machines.connect(settings),
+            Type::Container => container::connect(settings),
+        }
+    }
+
+    /// Starts the bay unless it runs, and connects to it. It has to be this command's turn.
+    fn start_now(&self, settings: &Settings, progress: Progress) -> Result<Connection> {
+        if let Some(connection) = self.connect_running(settings)? {
+            return Ok(connection);
+        }
+        progress(&format!("Starting the bay {}", settings.name));
+        match settings.bay_type {
+            Type::Vm => self.machines.boot(settings),
+            Type::Container => container::boot(settings),
         }
     }
 
@@ -357,6 +441,11 @@ impl Bays {
     fn path(&self, name: &str) -> PathBuf {
         self.folder.join(format!("{name}.json"))
     }
+}
+
+fn new_id() -> String {
+    // A new hasher starts with random numbers.
+    format!("{:08x}", RandomState::new().hash_one(()) as u32)
 }
 
 /// Names what the bytes are.

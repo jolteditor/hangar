@@ -5,7 +5,7 @@
 
 use std::convert::Infallible;
 use std::fs::{self, Permissions};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -137,8 +137,8 @@ pub fn remove_host(name: &str) -> Result<()> {
     Ok(fs::write("/etc/hosts", others.join("\n") + "\n")?)
 }
 
-/// Adds the person's user, who may use `sudo` without a password, if the system has none of that name. A
-/// new system then uses the home that is already there.
+/// Adds the person's user, who may use `sudo` without a password, if the system has none of that name. In a
+/// new system, the user gets the home that is already there.
 fn add_user(user: &User) -> Result<()> {
     if unistd::User::from_name(&user.name)?.is_some() {
         return Ok(());
@@ -151,6 +151,16 @@ fn add_user(user: &User) -> Result<()> {
     let output = command.arg(&user.name).output().context("Couldn't run useradd")?;
     if !output.status.success() {
         bail!("Couldn't add the user {}: {}", user.name, String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let user_added = unistd::User::from_name(&user.name)?.context("useradd added no user")?;
+    let owner = fs::metadata(&user_added.dir)?.uid();
+    // The user may have had another ID in the system before.
+    if owner != user_added.uid.as_raw() {
+        let mut command = Command::new("chown");
+        command.env("PATH", PATH).args(["--recursive", "--no-dereference", &format!("--from={owner}"), &format!("{}:", user.name)]);
+        if !command.arg(&user_added.dir).status()?.success() {
+            bail!("Couldn't give the home to the user {}", user.name);
+        }
     }
     if Path::new("/etc/sudoers.d").is_dir() {
         let file = "/etc/sudoers.d/hangar";

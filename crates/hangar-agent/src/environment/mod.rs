@@ -58,6 +58,9 @@ const TIME_TO_END: Duration = Duration::from_secs(5);
 /// How long the kernel may take to freeze an environment. It waits for programs that are in the middle of something.
 const TIME_TO_FREEZE: Duration = Duration::from_secs(10);
 
+/// Told what is being done, for the person who waits.
+pub type Progress<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
     name: String,
@@ -68,13 +71,12 @@ pub struct Settings {
     limits: Limits,
 }
 
-pub fn create(name: &str, folder: &str, progress: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+pub fn create(name: &str, folder: &str, progress: Progress) -> Result<()> {
     check_name(name)?;
     let lock = lock()?;
     if kept(name).exists() {
         bail!("There is already an environment named {name}");
     }
-    tools::install(progress)?;
     let user = person()?;
     let folder = resolve(folder, &user.dir, &user.dir);
     make_folder(&folder, &user)?;
@@ -88,9 +90,8 @@ pub fn create(name: &str, folder: &str, progress: &mut dyn FnMut(&str) -> Result
     fs::create_dir_all(&new)?;
     fs::write(new.join(SETTINGS), serde_json::to_vec_pretty(&settings)?)?;
     fs::rename(new, kept(name))?;
-    crate::boot::add_host(name)?;
     drop(lock);
-    start(name)
+    start(name, progress)
 }
 
 pub fn list() -> Result<Vec<EnvironmentInfo>> {
@@ -102,10 +103,10 @@ pub fn list() -> Result<Vec<EnvironmentInfo>> {
     Ok(environments)
 }
 
-pub fn change(name: &str, change: Change) -> Result<()> {
+pub fn change(name: &str, change: Change, progress: Progress) -> Result<()> {
     settings(name)?;
     match change {
-        Change::Start => start(name),
+        Change::Start => start(name, progress),
         Change::Stop => stop(name),
         Change::Freeze => {
             let _lock = lock()?;
@@ -146,7 +147,7 @@ fn apply_limits(Settings { name, limits, .. }: &Settings) -> Result<()> {
 }
 
 /// Starts it unless it runs, and thaws it if it is frozen.
-pub fn start(name: &str) -> Result<()> {
+pub fn start(name: &str, progress: Progress) -> Result<()> {
     let settings = settings(name)?;
     let _lock = lock()?;
     match status(name) {
@@ -154,6 +155,9 @@ pub fn start(name: &str) -> Result<()> {
         EnvironmentStatus::Frozen => return thaw(name),
         EnvironmentStatus::Stopped => {}
     }
+    // Each time, as the bay may have a new system, or be used by a newer Hangar.
+    tools::install(progress)?;
+    crate::boot::add_host(name)?;
     start_images()?;
     images::add(name)?;
     apply_limits(&settings)?;

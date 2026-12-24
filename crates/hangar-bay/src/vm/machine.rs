@@ -37,8 +37,9 @@ pub struct Machine {
 /// The description of the machine: a [`Machine`].
 pub const DESCRIPTION: &str = "machine.json";
 
-/// The disks of a bay: its system, and what is kept when that is replaced.
-pub const DISKS: [&str; 2] = ["system.img", "data.img"];
+/// The disks of a template: a system, and what is kept when a bay gets another system.
+pub const SYSTEM: &str = "system.img";
+pub const DATA: &str = "data.img";
 
 /// What the kernel starts with: a cpio archive that holds the agent.
 pub const START: &str = "start.cpio";
@@ -67,16 +68,15 @@ const MAX_PROCESSORS: usize = 64;
 const MAX_FOLDER_PATH: usize = 85;
 
 impl Machines {
-    /// Starts a machine. Its files have to be in the folder.
-    pub(super) fn start(&self, folder: &Path, start: &Start, agent: &Agent, size: Size) -> Result<()> {
-        let disks = DISKS.into_iter().chain(matches!(start, Start::Install).then_some(super::template::LAYERS));
+    /// Starts a machine. Its disks have to be in the folder.
+    pub(super) fn start(&self, folder: &Path, start: &Start, agent: &Agent, size: Size, disks: &[String]) -> Result<()> {
         let (memory, processors) = size.resolve()?;
         let machine = Machine {
             kernel: programs::kernel()?,
             kernel_options: kernel_options(),
             processors,
             memory: (memory >> 20).try_into().context("That is too much memory")?,
-            disks: disks.map(PathBuf::from).collect(),
+            disks: disks.iter().map(PathBuf::from).collect(),
             network: self.gvproxy()?,
         };
         fs::write(folder.join(DESCRIPTION), serde_json::to_vec_pretty(&machine)?)?;

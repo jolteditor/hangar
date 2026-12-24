@@ -8,7 +8,7 @@ use std::process::Command;
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 
-use super::complete;
+use super::{Progress, complete};
 
 const FOLDER: &str = "/var/lib/hangar/docker";
 
@@ -59,7 +59,7 @@ pub fn programs() -> PathBuf {
 }
 
 /// Puts them into the bay unless they are there. Other versions stay, as environments may be using them.
-pub fn install(progress: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+pub fn install(progress: Progress) -> Result<()> {
     let folder = Path::new(FOLDER).join(VERSION);
     if !folder.exists() {
         progress("Downloading Docker, once for this bay")?;

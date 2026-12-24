@@ -15,7 +15,7 @@ use crate::template::{CHECK, FINISH, built_in, keep_variables, read};
 use crate::{Connection, Progress, Size, short_hash};
 
 /// The image's layers, as the machine's third disk.
-pub const LAYERS: &str = "layers";
+const LAYERS: &str = "layers";
 
 /// Part of the templates' names. To be raised when they are made in another way.
 const REVISION: u32 = 1;
@@ -58,7 +58,7 @@ impl Machines {
         self.make(&new.0, image, scripts, progress).with_context(|| format!("Couldn't prepare the {name} template"))?;
         let made = new.0.join("made");
         fs::create_dir(&made)?;
-        for disk in machine::DISKS {
+        for disk in [machine::SYSTEM, machine::DATA] {
             fs::rename(new.0.join(disk), made.join(disk))?;
         }
         fs::rename(made, &folder).context("Couldn't keep the template")?;
@@ -72,13 +72,14 @@ impl Machines {
         // A disk has whole blocks.
         file.set_len(layers.iter().sum::<u64>().next_multiple_of(4096))?;
         let variables = image.variables()?;
-        for disk in machine::DISKS {
+        for disk in [machine::SYSTEM, machine::DATA] {
             disk::create(&folder.join(disk))?;
         }
         let mut scripts: Vec<_> = scripts.into_iter().map(|script| ("Installing packages".to_owned(), script)).collect();
         scripts.push(("Finishing".to_owned(), [CHECK, "cd /", FINISH, &keep_variables(&variables)].concat()));
 
-        self.start(folder, &Start::Install, &Agent::find(std::env::consts::ARCH)?, Size::default())?;
+        let disks = [machine::SYSTEM, machine::DATA, LAYERS].map(str::to_owned);
+        self.start(folder, &Start::Install, &Agent::find(std::env::consts::ARCH)?, Size::default(), &disks)?;
         let request = Install { layers, scripts, variables, name_server: machine::GATEWAY.to_owned() };
         wait_for_connection(folder)?.ask(Request::Install(request), progress)?;
         let start = Instant::now();
