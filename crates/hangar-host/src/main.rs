@@ -9,6 +9,7 @@ mod confine;
 mod machine;
 mod place;
 mod probe;
+mod templates;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,6 +64,9 @@ enum Command {
     /// Wait until a pod can't reach the cluster, and fail if it still can after a while
     #[command(hide = true)]
     ProbePod,
+    /// Prepare templates for the bays of a cluster, until interrupted
+    #[command(hide = true)]
+    Templates(templates::Options),
     /// Download the programs that aren't built with Hangar into a folder
     #[command(hide = true)]
     Programs { folder: PathBuf },
@@ -94,6 +98,7 @@ fn run(command: Command) -> Result<()> {
         Command::Prepare { common, template } => machine::prepare(&common, &template),
         Command::Probe { address } => probe::machine(address),
         Command::ProbePod => probe::pod(),
+        Command::Templates(options) => templates::run(options),
         Command::Programs { folder } => hangar_bay::download_programs(&folder),
     }
 }

@@ -24,7 +24,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, getuid};
 
 use crate::agent::Agent;
-use crate::{Carrier, Connection, Progress, Settings};
+use crate::{Carrier, Connection, Files, Progress, Settings};
 
 /// How long a bay may take to start. One that ends is noticed at once, so this is only for one that hangs, and has to be
 /// enough for a computer that is busy.
@@ -65,32 +65,44 @@ impl Machines {
         self.folder.join(name)
     }
 
-    pub fn create(&self, settings: &Settings, progress: Progress) -> Result<()> {
+    /// With files, they are what another computer's [`Self::send_template`] writes. Without, the template is prepared here.
+    pub fn create(&self, settings: &Settings, files: Files, progress: Progress) -> Result<()> {
         check_computer()?;
         let folder = self.folder(&settings.name);
         if folder.exists() {
             bail!("There is already a folder {}, which may be of an earlier bay. Delete it if you don't need its files", folder.display());
         }
-        let template = self.template(&settings.template, progress)?;
+        let mut source = self.source(settings, files, progress)?;
         fs::create_dir_all(&folder).with_context(|| format!("Couldn't make the folder {}", folder.display()))?;
-        for (disk, name) in [(machine::SYSTEM, system(settings)), (machine::DATA, machine::DATA.to_owned())] {
-            let copied = disk::copy(&template.join(disk), &folder.join(name));
-            if copied.is_err() {
-                let _ = machine::delete(&folder);
-            }
-            copied.context("Couldn't copy the template")?;
+        let mut copy = || {
+            source.copy(machine::SYSTEM, &folder.join(system(settings)))?;
+            source.copy(machine::DATA, &folder.join(machine::DATA))
+        };
+        let copied = copy();
+        if copied.is_err() {
+            let _ = machine::delete(&folder);
         }
-        Ok(())
+        copied
+    }
+
+    fn source<'a>(&self, settings: &Settings, files: Files<'a>, progress: Progress) -> Result<Source<'a>> {
+        match files {
+            Some(files) => {
+                progress("Copying the template");
+                Ok(Source::Files(files))
+            }
+            None => Ok(Source::Folder(self.template(&settings.template, progress)?)),
+        }
     }
 
     /// Makes the system that the settings name, beside another that the bay may have.
-    pub fn make_system(&self, settings: &Settings, progress: Progress) -> Result<()> {
-        let template = self.template(&settings.template, progress)?;
-        let copied = disk::copy(&template.join(machine::SYSTEM), &self.folder(&settings.name).join(system(settings)));
+    pub fn make_system(&self, settings: &Settings, files: Files, progress: Progress) -> Result<()> {
+        let mut source = self.source(settings, files, progress)?;
+        let copied = source.copy(machine::SYSTEM, &self.folder(&settings.name).join(system(settings)));
         if copied.is_err() {
             let _ = self.remove_system(settings);
         }
-        copied.context("Couldn't copy the template")
+        copied
     }
 
     pub fn remove_system(&self, settings: &Settings) -> Result<()> {
@@ -153,6 +165,23 @@ impl Machines {
         };
         self.start(&folder, &Start::Boot(boot), &agent, settings.size, &disks)?;
         wait_for_connection(settings, &folder, &agent)?.with_context(|| no_start(settings, &folder))
+    }
+}
+
+/// Where a bay's disks are copied from.
+enum Source<'a> {
+    Folder(PathBuf),
+    /// Has the disks in turn, that with the system first.
+    Files(&'a mut dyn Read),
+}
+
+impl Source<'_> {
+    fn copy(&mut self, disk: &str, to: &Path) -> Result<()> {
+        match self {
+            Self::Folder(folder) => disk::copy(&folder.join(disk), to).map_err(Into::into),
+            Self::Files(files) => disk::receive(files, to),
+        }
+        .context("Couldn't copy the template")
     }
 }
 

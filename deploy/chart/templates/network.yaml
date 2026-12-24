@@ -7,8 +7,10 @@ metadata:
   labels: {{- include "hangar.labels" . | nindent 4 }}
 spec:
   podSelector:
-    matchLabels:
-      app.kubernetes.io/name: hangar-bay
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [hangar-bay, hangar-templates]
   policyTypes: [Ingress, Egress]
   egress:
     - to:

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use nix::libc;
 use ruzstd::decoding::StreamingDecoder;
 
@@ -37,17 +37,57 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
     }
     let mut source = File::open(from)?;
     let mut target = File::create(to)?;
-    let size = source.metadata()?.len();
     let mut position = 0;
-    // Only what isn't empty.
-    while let Some(start) = seek(&source, position, libc::SEEK_DATA)? {
-        let end = seek(&source, start, libc::SEEK_HOLE)?.unwrap_or(size);
+    while let Some((start, length)) = next_part(&source, position)? {
         source.seek(SeekFrom::Start(start))?;
         target.seek(SeekFrom::Start(start))?;
-        io::copy(&mut (&source).take(end - start), &mut target)?;
-        position = end;
+        io::copy(&mut (&source).take(length), &mut target)?;
+        position = start + length;
     }
-    target.set_len(size)
+    target.set_len(source.metadata()?.len())
+}
+
+/// Writes what is on a disk: each part's start and length, as 8 bytes, and then the part. One without a length is the end.
+pub fn send(from: &Path, to: &mut dyn Write) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut position = 0;
+    while let Some((start, length)) = next_part(&source, position)? {
+        source.seek(SeekFrom::Start(start))?;
+        to.write_all(&start.to_le_bytes())?;
+        to.write_all(&length.to_le_bytes())?;
+        io::copy(&mut (&source).take(length), to)?;
+        position = start + length;
+    }
+    to.write_all(&[0; 16])
+}
+
+/// Makes a disk of what [`send`] writes.
+pub fn receive(from: &mut dyn Read, to: &Path) -> Result<()> {
+    let mut target = File::create(to)?;
+    loop {
+        let mut number = || {
+            let mut bytes = [0; 8];
+            from.read_exact(&mut bytes).map(|()| u64::from_le_bytes(bytes))
+        };
+        let (start, length) = (number()?, number()?);
+        if length == 0 {
+            return Ok(target.set_len(SIZE)?);
+        }
+        if start.checked_add(length).is_none_or(|end| end > SIZE) {
+            bail!("It isn't a disk");
+        }
+        target.seek(SeekFrom::Start(start))?;
+        if io::copy(&mut from.take(length), &mut target)? < length {
+            bail!("It broke off");
+        }
+    }
+}
+
+/// The start and length of the next part from `position` on that isn't empty.
+fn next_part(disk: &File, position: u64) -> io::Result<Option<(u64, u64)>> {
+    let Some(start) = seek(disk, position, libc::SEEK_DATA)? else { return Ok(None) };
+    let end = seek(disk, start, libc::SEEK_HOLE)?.map_or_else(|| disk.metadata().map(|data| data.len()), Ok)?;
+    Ok(Some((start, end - start)))
 }
 
 #[cfg(target_os = "macos")]

@@ -1,6 +1,7 @@
 //! The host of one bay. It has nothing to do with the machine's other bays.
 
 use std::fs;
+use std::io::Read;
 use std::ops::ControlFlow;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -199,38 +200,54 @@ impl Host {
         tokio::spawn(async move {
             let result = match task {
                 BayTask::Connect { connection } => host.connect(&connection).await,
-                task => {
-                    let (host, answer) = (host.clone(), answer.clone());
-                    let done = spawn_blocking(move || {
-                        host.work(task, &mut |text| answer.progress(text))?;
-                        // So that who waits for the answer finds the bay as it is now.
-                        host.told.tell(FromHost::Bay(host.report_now()?));
-                        Ok(())
-                    });
-                    done.await.unwrap_or_else(|error| Err(error.into()))
-                }
+                task => host.work(task, answer.clone()).await,
             };
             answer.end(result);
             host.busy.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
-    fn work(&self, task: BayTask, progress: &mut dyn FnMut(&str)) -> Result<()> {
-        if let BayTask::Create { name, template, size, user } = &task {
-            if only(&self.bays)?.is_some() {
-                bail!("The bay is there already");
-            }
-            let size = Size { memory: Some(size.memory), processors: Some(size.processors) };
-            let user = Some(User { name: user.clone(), id: USER });
-            return self.bays.create(New { name, bay_type: Type::Vm, template, size, folders: &[], user }, progress);
-        }
-        let name = self.name()?;
+    async fn work(&self, task: BayTask, answer: Answer) -> Result<()> {
+        let (BayTask::Create { files, .. } | BayTask::Rebuild { files, .. }) = &task else {
+            return self.do_now(task, None, answer).await;
+        };
+        let Some(connection) = files else { return self.do_now(task, None, answer).await };
+        let socket = self.server.open(&format!("{CONNECTIONS}{connection}")).await?;
+        let (stream, files) = std::os::unix::net::UnixStream::pair()?;
+        stream.set_nonblocking(true)?;
+        let receiving = tokio::spawn(carry(socket, UnixStream::from_std(stream)?));
+        let result = self.do_now(task, Some(files), answer).await;
+        receiving.abort();
+        result
+    }
+
+    async fn do_now(&self, task: BayTask, files: Option<std::os::unix::net::UnixStream>, answer: Answer) -> Result<()> {
+        let host = self.clone();
+        let done = spawn_blocking(move || {
+            host.do_task(task, files, &mut |text| answer.progress(text))?;
+            // So that who waits for the answer finds the bay as it is now.
+            host.told.tell(FromHost::Bay(host.report_now()?));
+            Ok(())
+        });
+        done.await?
+    }
+
+    fn do_task(&self, task: BayTask, mut files: Option<impl Read>, progress: &mut dyn FnMut(&str)) -> Result<()> {
+        let files = files.as_mut().map(|files| files as &mut dyn Read);
         match task {
-            BayTask::Rebuild { template } => self.bays.rebuild(&name, template.as_deref(), progress),
-            BayTask::Resize(size) => self.bays.resize(&name, Size { memory: size.memory, processors: size.processors }).map(drop),
-            BayTask::Start => self.bays.start(&name, progress),
-            BayTask::Stop => self.bays.stop(&name),
-            BayTask::Create { .. } | BayTask::Report | BayTask::Connect { .. } => Ok(()),
+            BayTask::Create { name, template, size, user, .. } => {
+                if only(&self.bays)?.is_some() {
+                    bail!("The bay is there already");
+                }
+                let size = Size { memory: Some(size.memory), processors: Some(size.processors) };
+                let user = Some(User { name: user, id: USER });
+                self.bays.create(New { name: &name, bay_type: Type::Vm, template: &template, size, folders: &[], user, files }, progress)
+            }
+            BayTask::Rebuild { template, .. } => self.bays.rebuild(&self.name()?, template.as_deref(), files, progress),
+            BayTask::Resize(size) => self.bays.resize(&self.name()?, Size { memory: size.memory, processors: size.processors }).map(drop),
+            BayTask::Start => self.bays.start(&self.name()?, progress),
+            BayTask::Stop => self.bays.stop(&self.name()?),
+            BayTask::Report | BayTask::Connect { .. } => Ok(()),
         }
     }
 

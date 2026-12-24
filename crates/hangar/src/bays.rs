@@ -147,7 +147,7 @@ pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
             let share = share.into_iter().map(|folder| (folder, false));
             let folders: Vec<_> = share.chain(share_read_only.into_iter().map(|folder| (folder, true))).collect();
             let size = Size { memory, processors: cpus };
-            location.create(New { name: &name, bay_type, template: &from, size, folders: &folders, user: None })?;
+            location.create(New { name: &name, bay_type, template: &from, size, folders: &folders, user: None, files: None })?;
         }
         Command::List { watch: true, .. } => {
             watch(location, Follow::Bays, |found| found.into_iter().map(|found| found.bay).collect::<Vec<_>>())?;

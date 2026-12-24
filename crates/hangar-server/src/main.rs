@@ -109,7 +109,11 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
 
     let hosts = Hosts::new(db.clone());
     let cluster = match &options.kubernetes {
-        Some(settings) => Some((hosts.cluster().await.map_err(failed)?, Cluster::open(settings).await?)),
+        Some(settings) => {
+            let cluster = Cluster::open(settings).await?;
+            let id = hosts.cluster(&cluster.prepare_templates().await?).await.map_err(failed)?;
+            Some((id, cluster))
+        }
         None => None,
     };
     let for_bays = match &cluster {
@@ -148,7 +152,7 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
             let app = app.clone();
             async move { app.bays.look_after_cluster().await }
         });
-        let service = web::router_for_bays(app.clone()).into_make_service_with_connect_info::<Client>();
+        let service = web::router_for_hosts(app.clone()).into_make_service_with_connect_info::<Client>();
         tokio::spawn(async move { axum::serve(listener, service).await });
     }
 

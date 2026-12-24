@@ -17,7 +17,7 @@ use tokio::time::{sleep, timeout};
 use crate::cluster::{Cluster, State, Wanted};
 use crate::db::Db;
 use crate::error::{Result, refuse};
-use crate::hub::{Peer, Peers};
+use crate::hub::{Peer, Peers, join};
 use crate::people::Caller;
 use crate::secrets;
 
@@ -56,14 +56,21 @@ pub struct Bays {
     machines: Mutex<HashMap<i64, Machine>>,
     /// The hosts of bays.
     pub connected: Peers<String>,
-    /// Connections that hosts of bays were asked to dial for: the bay, and who waits.
-    awaited: Mutex<HashMap<String, (String, oneshot::Sender<WebSocket>)>>,
+    /// Connections that hosts were asked to dial for: which, and who waits.
+    awaited: Mutex<HashMap<String, (Dialler, oneshot::Sender<WebSocket>)>>,
     /// Tells of people some of whose bays have changed.
     changed: broadcast::Sender<i64>,
     /// The cluster that the server runs in, if bays are to be there, and its ID as a host.
     cluster: Option<(i64, Cluster)>,
     /// Has those who start and end the pod of a bay take turns.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// A host that was asked to dial for a connection.
+#[derive(Eq, PartialEq)]
+pub enum Dialler {
+    Host(i64),
+    Bay(String),
 }
 
 #[derive(Clone, FromRow)]
@@ -464,10 +471,17 @@ impl Bays {
 
     async fn make(&self, creation: &Creation, progress: &mut (impl FnMut(String) + Send)) -> Result<()> {
         let Creation { id, token, host, size, user, new, .. } = creation;
+        let mut files = None;
         let bay = if let Some(cluster) = self.cluster_of(*host) {
             let wanted = Wanted { id, name: &new.name, owner: user, size: *size };
             cluster.add(&wanted, token).await?;
-            self.wait_for_pod(cluster, &wanted, progress).await?
+            // The pod starts in the meantime.
+            let templates = self.prepare_template(*host, &new.template, progress).await?;
+            let bay = self.wait_for_pod(cluster, &wanted, progress).await?;
+            if let Some(templates) = templates {
+                files = Some(self.send_template(&templates, *host, &new.template, id)?);
+            }
+            bay
         } else {
             let Some(host) = self.hosts.get(host) else { refuse!(SERVICE_UNAVAILABLE, "The host for the bay isn't connected any more") };
             host.ask(&HostTask::Prepare { template: new.template.clone() })?.done(&mut *progress).await?;
@@ -477,8 +491,35 @@ impl Bays {
             };
             bay
         };
-        let create = BayTask::Create { name: new.name.clone(), template: new.template.clone(), size: *size, user: user.clone() };
+        let create = BayTask::Create { name: new.name.clone(), template: new.template.clone(), size: *size, user: user.clone(), files };
         bay.ask(&create)?.done(progress).await
+    }
+
+    /// Has the cluster's host for templates prepare one. None if there is no such host at the moment, so that the bay's has to do it.
+    async fn prepare_template(&self, cluster: i64, template: &str, progress: &mut (impl FnMut(String) + Send)) -> Result<Option<Peer>> {
+        // It may have been started with the server just now.
+        let Ok(host) = timeout(TIME_TO_CONNECT, self.hosts.wait(&cluster)).await else {
+            log::warn!("The pod that prepares templates isn't connected, so a bay prepares its own");
+            return Ok(None);
+        };
+        host.ask(&HostTask::Prepare { template: template.to_owned() })?.done(progress).await?;
+        Ok(Some(host))
+    }
+
+    /// Has it send the template to a bay, which gets it by the connection with this ID.
+    fn send_template(&self, host: &Peer, cluster: i64, template: &str, bay: &str) -> Result<String> {
+        let (from, sender) = self.expect(Dialler::Host(cluster))?;
+        let (to, receiver) = self.expect(Dialler::Bay(bay.to_owned()))?;
+        let sent = host.ask(&HostTask::Send { template: template.to_owned(), connection: from })?;
+        tokio::spawn(async move {
+            if let Ok(Ok((sender, receiver))) = timeout(TIME_TO_CONNECT, async { tokio::try_join!(sender, receiver) }).await {
+                join(sender, receiver).await;
+            }
+            if let Err(error) = sent.done(|_| ()).await {
+                log::error!("A bay didn't get its template: {}", error.text());
+            }
+        });
+        Ok(to)
     }
 
     /// Has the host delete what it has of a bay that is to be removed. If the host isn't connected, that is done once it is.
@@ -537,13 +578,15 @@ impl Bays {
 
     pub async fn rebuild(&self, row: &Row, template: Option<String>, mut progress: impl FnMut(String) + Send) -> Result<()> {
         let bay = self.reach(row, &mut progress).await?;
-        // In the cluster, the bay's host does that itself.
-        if self.cluster_of(row.host).is_none()
-            && let Some(template) = template.clone().or_else(|| Some(self.bay(row)?.template))
-        {
-            self.machine(row)?.ask(&HostTask::Prepare { template })?.done(&mut progress).await?;
+        let mut files = None;
+        if let Some(template) = template.clone().or_else(|| Some(self.bay(row)?.template)) {
+            if self.cluster_of(row.host).is_none() {
+                self.machine(row)?.ask(&HostTask::Prepare { template })?.done(&mut progress).await?;
+            } else if let Some(host) = self.prepare_template(row.host, &template, &mut progress).await? {
+                files = Some(self.send_template(&host, row.host, &template, &row.id)?);
+            }
         }
-        bay.ask(&BayTask::Rebuild { template })?.done(progress).await
+        bay.ask(&BayTask::Rebuild { template, files })?.done(progress).await
     }
 
     /// The bay as it is after that.
@@ -576,24 +619,31 @@ impl Bays {
     /// A connection to the bay, dialled by its host.
     pub async fn connect(&self, row: &Row, mut progress: impl FnMut(String) + Send) -> Result<WebSocket> {
         let host = self.reach(row, &mut progress).await?;
-        let connection = secrets::token("connection")?;
-        let (sender, receiver) = oneshot::channel();
-        self.awaited.lock().unwrap().insert(connection.clone(), (row.id.clone(), sender));
-        let answers = host.ask(&BayTask::Connect { connection: connection.clone() })?;
-        let failed = tokio::select! {
-            Ok(socket) = receiver => return Ok(socket),
-            result = answers.done(|_| ()) => result,
-            () = sleep(TIME_TO_CONNECT) => Ok(()),
-        };
-        self.awaited.lock().unwrap().remove(&connection);
-        failed?;
+        let (connection, dialled) = self.expect(Dialler::Bay(row.id.clone()))?;
+        let answers = host.ask(&BayTask::Connect { connection })?;
+        tokio::select! {
+            Ok(socket) = dialled => return Ok(socket),
+            result = answers.done(|_| ()) => result?,
+            () = sleep(TIME_TO_CONNECT) => {}
+        }
         refuse!(BAD_GATEWAY, "The bay's host didn't connect")
     }
 
-    /// Whom the connection is for that the host of this bay has dialled.
-    pub fn awaited(&self, connection: &str, bay: &str) -> Result<oneshot::Sender<WebSocket>> {
+    /// The ID of a connection for this host to dial for, and what gets it then.
+    fn expect(&self, dialler: Dialler) -> Result<(String, oneshot::Receiver<WebSocket>)> {
+        let id = secrets::token("connection")?;
+        let (sender, receiver) = oneshot::channel();
         let mut awaited = self.awaited.lock().unwrap();
-        if awaited.get(connection).is_none_or(|(wanted, _)| wanted != bay) {
+        // Those for which nobody waits any more.
+        awaited.retain(|_, (_, sender)| !sender.is_closed());
+        awaited.insert(id.clone(), (dialler, sender));
+        Ok((id, receiver))
+    }
+
+    /// Whom the connection is for that this host has dialled.
+    pub fn awaited(&self, connection: &str, dialler: &Dialler) -> Result<oneshot::Sender<WebSocket>> {
+        let mut awaited = self.awaited.lock().unwrap();
+        if awaited.get(connection).is_none_or(|(wanted, _)| wanted != dialler) {
             refuse!(NOT_FOUND, "Nobody waits for this connection");
         }
         let (_, sender) = awaited.remove(connection).unwrap();

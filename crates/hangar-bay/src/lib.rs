@@ -127,7 +127,12 @@ pub struct New<'a> {
     pub folders: &'a [(PathBuf, bool)],
     /// The person's user in it. One like the user here if none is given.
     pub user: Option<User>,
+    /// For a VM, its template, which is prepared here if none is given.
+    pub files: Files<'a>,
 }
+
+/// A template for VMs as [`Bays::send_template`] writes it elsewhere.
+pub type Files<'a> = Option<&'a mut dyn Read>;
 
 /// With half of it, a VM starts, but Docker in it has too little.
 const LEAST_MEMORY: u64 = 512 << 20;
@@ -228,9 +233,14 @@ impl Bays {
         self.machines.template(template, progress).map(drop)
     }
 
+    /// Writes a template for VMs, for [`New::files`] of bays elsewhere. It is made ready first if it isn't.
+    pub fn send_template(&self, template: &str, to: &mut dyn Write) -> Result<()> {
+        self.machines.send_template(template, to)
+    }
+
     /// Makes a bay from a template, and starts it.
     pub fn create(&self, new: New, progress: Progress) -> Result<()> {
-        let New { name, bay_type, template, size, folders, user } = new;
+        let New { name, bay_type, template, size, folders, user, files } = new;
         check_name(name)?;
         fs::create_dir_all(&self.folder).with_context(|| format!("Couldn't make the folder {}", self.folder.display()))?;
         let _turn = self.turn(name)?;
@@ -258,7 +268,7 @@ impl Bays {
             shared,
         };
         match bay_type {
-            Type::Vm => self.machines.create(&settings, progress)?,
+            Type::Vm => self.machines.create(&settings, files, progress)?,
             Type::Container => container::create(&settings, progress)?,
         }
         self.keep(&settings)?;
@@ -266,8 +276,8 @@ impl Bays {
     }
 
     /// Gives the bay a new system, made from the template that it has or another, and starts it. Its data stays. So does its
-    /// earlier system, if the new one can't be made or doesn't start.
-    pub fn rebuild(&self, name: &str, template: Option<&str>, progress: Progress) -> Result<()> {
+    /// earlier system, if the new one can't be made or doesn't start. The template may be given as [`New::files`].
+    pub fn rebuild(&self, name: &str, template: Option<&str>, files: Files, progress: Progress) -> Result<()> {
         let system = new_id();
         let renew = |settings: &Settings| {
             let template = template.unwrap_or(&settings.template).to_owned();
@@ -276,7 +286,7 @@ impl Bays {
         // What runs in the bay goes on for as long as this takes.
         let new = renew(&self.settings(name)?);
         match new.bay_type {
-            Type::Vm => self.machines.make_system(&new, progress)?,
+            Type::Vm => self.machines.make_system(&new, files, progress)?,
             Type::Container => container::make_system(&new, progress)?,
         }
         let result = self.replace_system(name, renew, progress);

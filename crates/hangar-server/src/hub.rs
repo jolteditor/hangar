@@ -175,3 +175,25 @@ impl Answers {
         }
     }
 }
+
+/// Passes on what comes from either side, until one is gone.
+pub async fn join(one: WebSocket, other: WebSocket) {
+    async fn pass(
+        from: &mut (impl StreamExt<Item = std::result::Result<Message, axum::Error>> + Unpin),
+        to: &mut (impl SinkExt<Message> + Unpin),
+    ) {
+        while let Some(Ok(message)) = from.next().await {
+            let is_last = matches!(message, Message::Close(_));
+            // Each side has its own pings.
+            if !matches!(message, Message::Ping(_) | Message::Pong(_)) && to.send(message).await.is_err() || is_last {
+                return;
+            }
+        }
+        let _ = to.close().await;
+    }
+    let ((mut to_one, mut from_one), (mut to_other, mut from_other)) = (one.split(), other.split());
+    tokio::select! {
+        () = pass(&mut from_one, &mut to_other) => {}
+        () = pass(&mut from_other, &mut to_one) => {}
+    }
+}

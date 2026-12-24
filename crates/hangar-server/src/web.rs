@@ -23,9 +23,10 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{interval, sleep};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::bays::Bays;
+use crate::bays::{Bays, Dialler};
 use crate::error::{Error, Result, refuse};
 use crate::hosts::Hosts;
+use crate::hub::join;
 use crate::listen::Client;
 use crate::people::{Caller, People};
 
@@ -72,18 +73,20 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/all-bays", get(all_bays))
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
         .route("/all-bays/{owner}/{name}/stop", post(stop_any_bay))
-        .route(HOST, get(host_connection))
-        .merge(for_bays());
+        .merge(for_hosts());
     Router::new().route("/health", get(|| async { "ok" })).nest(PATH, api).fallback(unknown).with_state(app)
 }
 
-/// Only what the hosts of bays use, for those that can reach nothing else of this server.
-pub fn router_for_bays(app: Arc<App>) -> Router {
-    Router::new().nest(PATH, for_bays()).fallback(unknown).with_state(app)
+/// Only what hosts use, for those that can reach nothing else of this server.
+pub fn router_for_hosts(app: Arc<App>) -> Router {
+    Router::new().nest(PATH, for_hosts()).fallback(unknown).with_state(app)
 }
 
-fn for_bays() -> Router<Arc<App>> {
-    Router::new().route(BAY, get(bay_connection)).route(&format!("{CONNECTIONS}{{id}}"), get(bay_connected))
+fn for_hosts() -> Router<Arc<App>> {
+    Router::new()
+        .route(HOST, get(host_connection))
+        .route(BAY, get(bay_connection))
+        .route(&format!("{CONNECTIONS}{{id}}"), get(host_connected))
 }
 
 async fn unknown() -> Response {
@@ -299,28 +302,6 @@ async fn tell(client: &mut WebSocket, opening: &Opening) {
     let _ = client.send(Message::text(text)).await;
 }
 
-/// Passes on what comes from either side, until one is gone.
-async fn join(one: WebSocket, other: WebSocket) {
-    async fn pass(
-        from: &mut (impl StreamExt<Item = std::result::Result<Message, axum::Error>> + Unpin),
-        to: &mut (impl SinkExt<Message> + Unpin),
-    ) {
-        while let Some(Ok(message)) = from.next().await {
-            let is_last = matches!(message, Message::Close(_));
-            // Each side has its own pings.
-            if !matches!(message, Message::Ping(_) | Message::Pong(_)) && to.send(message).await.is_err() || is_last {
-                return;
-            }
-        }
-        let _ = to.close().await;
-    }
-    let ((mut to_one, mut from_one), (mut to_other, mut from_other)) = (one.split(), other.split());
-    tokio::select! {
-        () = pass(&mut from_one, &mut to_other) => {}
-        () = pass(&mut from_other, &mut to_one) => {}
-    }
-}
-
 async fn people(State(app): Shared, _: Admin) -> Result<Json<Vec<Person>>> {
     Ok(Json(app.people.list().await?))
 }
@@ -409,13 +390,17 @@ async fn bay_connection(State(app): Shared, headers: HeaderMap, socket: WebSocke
     }))
 }
 
-async fn bay_connected(
+async fn host_connected(
     State(app): Shared,
     headers: HeaderMap,
     Path(connection): Path<String>,
     socket: WebSocketUpgrade,
 ) -> Result<Response> {
-    let (id, _) = app.bays.by_token(token(&headers)?).await?;
-    let waiting = app.bays.awaited(&connection, &id)?;
+    let token = token(&headers)?;
+    let dialler = match app.bays.by_token(token).await {
+        Ok((id, _)) => Dialler::Bay(id),
+        Err(_) => Dialler::Host(app.hosts.find(token).await?),
+    };
+    let waiting = app.bays.awaited(&connection, &dialler)?;
     Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |socket| drop(waiting.send(socket))))
 }

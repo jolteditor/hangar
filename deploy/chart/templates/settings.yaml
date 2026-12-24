@@ -5,6 +5,7 @@
   "device" .Values.kvm.resource
   "groups" (.Values.kvm.groups | default list)
   "disk" (.Values.bays.disk | toString)
+  "templatesDisk" (.Values.templates.disk | toString)
   "mostMemory" (.Values.bays.mostMemory | toString)
   "mostProcessors" .Values.bays.mostProcessors
   "requestedMemory" .Values.bays.requestedMemory

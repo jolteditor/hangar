@@ -75,7 +75,7 @@ impl Location {
 
     pub fn rebuild(&self, name: &str, template: Option<String>) -> Result<()> {
         match self {
-            Self::Here(bays) => bays.rebuild(name, template.as_deref(), &mut progress),
+            Self::Here(bays) => bays.rebuild(name, template.as_deref(), None, &mut progress),
             Self::Server(remote) => remote.follow(&format!("/bays/{name}/rebuild"), &Rebuild { template }),
         }
     }

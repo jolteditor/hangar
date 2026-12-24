@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use hangar_bay::Bays;
 use hangar_link::Server;
 use hangar_link::host::{FromHost, HOST, HostTask, Join, Joined, Machine};
@@ -223,6 +223,7 @@ impl Host {
                 HostTask::Add { id, token, size } => host.add(&id, token, size),
                 HostTask::Resize { id, size } => host.resize(&id, size),
                 HostTask::Remove { id } => host.remove(&id),
+                HostTask::Send { .. } => Err(anyhow!("Bays on this machine have its templates already")),
             };
             answer.end(result);
         });
@@ -275,7 +276,7 @@ fn check(id: &str) -> Result<()> {
 }
 
 /// It becomes part of a command, in which systemd would replace variables.
-fn check_template(name: &str) -> Result<()> {
+pub fn check_template(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 500 || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-".contains(&byte)) {
         bail!("This is no name of a template or an image");
     }

@@ -226,7 +226,7 @@ fn offer_bay(location: &Location) -> Result<()> {
         }
     };
     let Some(bay_type) = bay_type else { bail!("No bay was made. For all choices, see: hangar bay create --help") };
-    location.create(New { name: FIRST_BAY, bay_type, template: "ubuntu", size: Size::default(), folders: &[], user: None })
+    location.create(New { name: FIRST_BAY, bay_type, template: "ubuntu", size: Size::default(), folders: &[], user: None, files: None })
 }
 
 fn list(environments: &[Environment], json: bool) -> Result<()> {

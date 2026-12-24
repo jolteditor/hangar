@@ -1,9 +1,10 @@
 //! Makes the disks that bays are copied from. A machine does it itself, as macOS can't write its file system.
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{Install, Request, Start};
@@ -19,6 +20,12 @@ const LAYERS: &str = "layers";
 
 /// Part of the templates' names. To be raised when they are made in another way.
 const REVISION: u32 = 1;
+
+/// What the machine that makes them has. A pod that does so is allowed not much more.
+const MEMORY: u64 = 2 << 30;
+
+/// After this long, a template that nobody has used is deleted when there is another.
+const TIME_TO_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// How long the machine may take to be ready.
 const TIME_TO_START: Duration = Duration::from_secs(120);
@@ -40,6 +47,8 @@ impl Machines {
         };
         let folder = self.templates.join(&id);
         if folder.exists() {
+            // Fails where it is of another user, who does so then.
+            let _ = File::open(&folder).and_then(|folder| folder.set_modified(SystemTime::now()));
             return Ok(folder);
         }
         fs::create_dir_all(&self.templates)?;
@@ -62,7 +71,29 @@ impl Machines {
             fs::rename(new.0.join(disk), made.join(disk))?;
         }
         fs::rename(made, &folder).context("Couldn't keep the template")?;
+        self.delete_unused().context("Couldn't delete templates that nobody uses")?;
         Ok(folder)
+    }
+
+    fn delete_unused(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.templates)? {
+            let entry = entry?;
+            let data = entry.metadata()?;
+            // The time of a file may be ahead.
+            if data.is_dir() && data.modified()?.elapsed().is_ok_and(|unused| unused > TIME_TO_KEEP) {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a template's disks, for [`disk::receive`].
+    pub fn send_template(&self, name: &str, to: &mut dyn Write) -> Result<()> {
+        let folder = self.template(name, &mut |_| ())?;
+        for disk in [machine::SYSTEM, machine::DATA] {
+            disk::send(&folder.join(disk), to)?;
+        }
+        Ok(())
     }
 
     fn make(&self, folder: &Path, image: &mut Image, scripts: Vec<String>, progress: Progress) -> Result<()> {
@@ -79,7 +110,8 @@ impl Machines {
         scripts.push(("Finishing".to_owned(), [CHECK, "cd /", FINISH, &keep_variables(&variables)].concat()));
 
         let disks = [machine::SYSTEM, machine::DATA, LAYERS].map(str::to_owned);
-        self.start(folder, &Start::Install, &Agent::find(std::env::consts::ARCH)?, Size::default(), &disks)?;
+        let size = Size { memory: Some(MEMORY.min(machine::computer()?.0 / 2)), processors: None };
+        self.start(folder, &Start::Install, &Agent::find(std::env::consts::ARCH)?, size, &disks)?;
         let request = Install { layers, scripts, variables, name_server: machine::GATEWAY.to_owned() };
         wait_for_connection(folder)?.ask(Request::Install(request), progress)?;
         let start = Instant::now();

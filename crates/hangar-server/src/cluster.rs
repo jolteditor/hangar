@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::kubernetes::{Client, Kind};
 use crate::listen::{Certificate, Identity};
+use crate::secrets;
 
 /// The user in the pod. Its files belong to it.
 const USER: u32 = 1000;
@@ -29,6 +30,12 @@ const BAY: &str = "hangar.dev/bay";
 
 /// Where Hangar is in its image.
 const PROGRAM: &str = "/opt/hangar/hangar-host";
+
+/// All that belongs to the host that prepares templates.
+const TEMPLATES: &str = "hangar-templates";
+
+/// What it may use, as the VM in which it prepares them has 2 GB.
+const FOR_TEMPLATES: Size = Size { memory: 2 << 30, processors: 4 };
 
 /// Has the server's own certificate and its key.
 const IDENTITY: &str = "hangar-server-identity";
@@ -55,6 +62,9 @@ pub struct Settings {
     /// How large each bay's volume is.
     #[serde(deserialize_with = "bytes")]
     disk: u64,
+    /// And the one with the templates.
+    #[serde(deserialize_with = "bytes")]
+    templates_disk: u64,
     #[serde(deserialize_with = "bytes")]
     pub most_memory: u64,
     pub most_processors: u8,
@@ -133,20 +143,51 @@ impl Cluster {
         Certificate::Own(self.identity.clone())
     }
 
+    /// Has there be a pod whose host prepares templates. The answer is its token.
+    pub async fn prepare_templates(&self) -> Result<String> {
+        let labels = json!({ "app.kubernetes.io/name": TEMPLATES, "app.kubernetes.io/managed-by": "hangar" });
+        let token = match self.client.get(Kind::Secret, TEMPLATES).await? {
+            Some(secret) => String::from_utf8(BASE64.decode(secret["data"]["token"].as_str().unwrap_or_default())?)?,
+            None => {
+                let token = secrets::token("host")?;
+                self.keep(TEMPLATES, &labels, &token, self.settings.templates_disk).await?;
+                token
+            }
+        };
+        let requests = json!({ "memory": "256Mi", "cpu": "50m" });
+        let spec = self.pod(TEMPLATES, "templates", vec![], FOR_TEMPLATES, requests);
+        let set = json!({
+            "metadata": { "labels": labels },
+            "spec": {
+                "replicas": 1,
+                "serviceName": "",
+                "selector": { "matchLabels": { "app.kubernetes.io/name": TEMPLATES } },
+                "template": { "metadata": { "labels": labels }, "spec": spec },
+            },
+        });
+        self.client.apply(Kind::Set, TEMPLATES, set).await?;
+        Ok(token)
+    }
+
     /// Makes all that a new bay needs.
     pub async fn add(&self, bay: &Wanted<'_>, token: &str) -> Result<()> {
-        let labels = labels(bay.id);
-        let secret = json!({ "metadata": { "labels": labels }, "type": "Opaque", "data": { "token": BASE64.encode(token) } });
-        self.client.apply(Kind::Secret, &name(bay.id), secret).await?;
+        self.keep(&name(bay.id), &labels(bay.id), token, self.settings.disk).await?;
+        self.wake(bay).await
+    }
+
+    /// Makes what outlives a pod: the token and a volume.
+    async fn keep(&self, name: &str, labels: &Value, token: &str, disk: u64) -> Result<()> {
         let mut claim = json!({
             "accessModes": ["ReadWriteOnce"],
-            "resources": { "requests": { "storage": self.settings.disk.to_string() } },
+            "resources": { "requests": { "storage": disk.to_string() } },
         });
         if let Some(class) = &self.settings.storage_class {
             claim["storageClassName"] = class.as_str().into();
         }
-        self.client.apply(Kind::Volume, &name(bay.id), json!({ "metadata": { "labels": labels }, "spec": claim })).await?;
-        self.wake(bay).await
+        self.client.apply(Kind::Volume, name, json!({ "metadata": { "labels": labels }, "spec": claim })).await?;
+        // Last, as it tells that all is there.
+        let secret = json!({ "metadata": { "labels": labels }, "type": "Opaque", "data": { "token": BASE64.encode(token) } });
+        self.client.apply(Kind::Secret, name, secret).await
     }
 
     /// Has the bay have a pod. One that runs already stays as it is.
@@ -201,7 +242,24 @@ impl Cluster {
         Ok(state_of(&pod))
     }
 
+    /// The pod of a bay.
     fn template(&self, bay: &Wanted) -> Value {
+        let settings = &self.settings;
+        let requested = |all: f64, part: f64| (all * part.clamp(0.0, 1.0)) as u64;
+        let requests = json!({
+            "memory": requested(most_memory(bay.size) as f64, settings.requested_memory).to_string(),
+            "cpu": format!("{}m", requested(f64::from(bay.size.processors) * 1000.0, settings.requested_processors).max(1)),
+        });
+        let Size { memory, processors } = bay.size;
+        let arguments = vec!["--common=/data".into(), format!("--memory={memory}"), format!("--processors={processors}")];
+        let spec = self.pod(&name(bay.id), "bay", arguments, bay.size, requests);
+        let mut labels = labels(bay.id);
+        labels[REVISION] = hash(&spec).into();
+        json!({ "metadata": { "labels": labels }, "spec": spec })
+    }
+
+    /// The specification of a pod in which a host runs, with the volume and secret of this name.
+    fn pod(&self, name: &str, command: &str, arguments: Vec<String>, size: Size, requests: Value) -> Value {
         let settings = &self.settings;
         let container = |name: &str, command: Value| {
             let mut container = json!({
@@ -221,29 +279,20 @@ impl Cluster {
             }
             container
         };
-        let mut host = container(
-            "bay",
-            json!([
-                PROGRAM,
-                "bay",
-                "--folder=/data",
-                "--common=/data",
-                format!("--server={}", settings.server),
-                "--token=/token/token",
-                format!("--certificate={}", self.identity.certificate),
-                format!("--memory={}", bay.size.memory),
-                format!("--processors={}", bay.size.processors),
-            ]),
-        );
-        let most = most_memory(bay.size);
-        let requested = |all: f64, part: f64| (all * part.clamp(0.0, 1.0)) as u64;
+        let mut line = vec![
+            PROGRAM.to_owned(),
+            command.to_owned(),
+            "--folder=/data".to_owned(),
+            format!("--server={}", settings.server),
+            "--token=/token/token".to_owned(),
+            format!("--certificate={}", self.identity.certificate),
+        ];
+        line.extend(arguments);
+        let mut host = container(command, json!(line));
         host["resources"] = json!({
-            "requests": {
-                "memory": requested(most as f64, settings.requested_memory).to_string(),
-                "cpu": format!("{}m", requested(f64::from(bay.size.processors) * 1000.0, settings.requested_processors).max(1)),
-            },
+            "requests": requests,
             // A VM uses no more processors than it has, so they need no limit.
-            "limits": { "memory": most.to_string(), settings.device.as_str(): "1" },
+            "limits": { "memory": most_memory(size).to_string(), settings.device.as_str(): "1" },
         });
         host["volumeMounts"] = json!([
             { "name": "data", "mountPath": "/data" },
@@ -265,8 +314,8 @@ impl Cluster {
             },
             "containers": [host],
             "volumes": [
-                { "name": "data", "persistentVolumeClaim": { "claimName": name(bay.id) } },
-                { "name": "token", "secret": { "secretName": name(bay.id) } },
+                { "name": "data", "persistentVolumeClaim": { "claimName": name } },
+                { "name": "token", "secret": { "secretName": name } },
                 { "name": "temporary", "emptyDir": {} },
             ],
         });
@@ -276,9 +325,7 @@ impl Cluster {
         for (key, value) in &settings.pod {
             spec[key] = value.clone();
         }
-        let mut labels = labels(bay.id);
-        labels[REVISION] = hash(&spec).into();
-        json!({ "metadata": { "labels": labels }, "spec": spec })
+        spec
     }
 }
 

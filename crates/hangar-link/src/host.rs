@@ -10,13 +10,14 @@ use hangar_types::{Bay, Environment, Size};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Where hosts of machines dial, below the API's path, with the token that they got by joining.
+/// Where hosts of machines dial, below the API's path, with the token that they got by joining. In a cluster, one that only prepares
+/// templates does too.
 pub const HOST: &str = "/host/connection";
 
 /// Where hosts of bays dial, with the token that the server made for the bay.
 pub const BAY: &str = "/bay/connection";
 
-/// Where a host of a bay dials for each connection to the bay, followed by the connection's ID.
+/// Where hosts dial for each connection that they were asked for, followed by its ID.
 pub const CONNECTIONS: &str = "/bay/connections/";
 
 /// `POST /hosts/join` with the code that an administrator got answers with [`Joined`].
@@ -80,6 +81,8 @@ pub enum HostTask {
     Resize { id: String, size: Size },
     /// Ends the host of a bay and what runs in the bay, and deletes its files. Done also if there is no such bay.
     Remove { id: String },
+    /// Dials the server for a connection, and writes a template to it, for a bay that keeps none itself.
+    Send { template: String, connection: String },
 }
 
 /// For the host of a bay.
@@ -93,9 +96,14 @@ pub enum BayTask {
         size: Size,
         /// The name of the person's user in it.
         user: String,
+        /// The connection to dial the server for to get the template. Without one, the bay's host prepares it.
+        #[serde(default)]
+        files: Option<String>,
     },
     Rebuild {
         template: Option<String>,
+        #[serde(default)]
+        files: Option<String>,
     },
     Resize(NewSize),
     Start,

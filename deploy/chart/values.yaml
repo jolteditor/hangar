@@ -48,6 +48,10 @@ bays:
   # More for the specification of their pods, such as nodeSelector or tolerations
   pod: {}
 
+# A pod prepares the systems that bays start from, once for all.
+templates:
+  disk: 20Gi
+
 # How the pods of bays get /dev/kvm.
 kvm:
   # The resource by which nodes hand it out. This is the one of the plugin below

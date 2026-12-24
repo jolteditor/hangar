@@ -893,6 +893,12 @@ mod cluster {
         assert_eq!(admin.json(&["bay", "list", "--json"])[0]["status"], "stopped");
         assert_eq!(run(&admin, "cat file; nproc"), "mine\n2\n");
 
+        // It gets another system from the template, which is prepared once for all bays, and not by them.
+        let output = admin.command(&["bay", "rebuild", "work", "--yes"]).output().unwrap();
+        let said = text(&output.stderr);
+        assert!(output.status.success() && said.contains("Copying the template") && !said.contains("Preparing"), "{said}");
+        assert_eq!(run(&admin, "cat file"), "mine\n");
+
         // As when its node is emptied.
         cluster.kubectl(&["delete", "pod", "--selector", "app.kubernetes.io/name=hangar-bay"]);
         assert_eq!(run(&admin, "cat file"), "mine\n");
