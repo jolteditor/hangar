@@ -653,7 +653,7 @@ mod bays {
         let host = Host::join(&server, &admin, "box");
         let error = admin.fail(&["bay", "create", "work", "--type", "vm", "--from", "localhost:1/no/image"]);
         assert!(error.contains("localhost:1"), "{error}");
-        assert!(admin.fail(&["bay", "create", "work", "--type", "vm", "--memory", "9000G"]).contains("The host has only"));
+        assert!(admin.fail(&["bay", "create", "work", "--type", "vm", "--memory", "9000G"]).contains("can have only"));
         assert_eq!((admin.names(&["bay", "list", "--json"]).len(), host.bays()), (0, 0));
         // Its name can be used again.
         create(&admin, "work");

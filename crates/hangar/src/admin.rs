@@ -177,7 +177,7 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
                 [format!("{}/{}", owned.owner, owned.bay.name), status.into(), owned.host.clone(), memory, owned.bay.template.clone()]
             })?;
         }
-        Bay::Stop { bay: (owner, name) } => remote.ask("POST", &format!("/all-bays/{owner}/{name}/stop"), &())?,
+        Bay::Stop { bay: (owner, name) } => remote.follow(&format!("/all-bays/{owner}/{name}/stop"), &())?,
         Bay::Remove { bay: (owner, name), yes } => {
             if !yes {
                 let bay = format!("{owner}/{name}");

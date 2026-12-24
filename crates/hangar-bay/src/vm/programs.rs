@@ -3,7 +3,7 @@
 use std::fs::{self, File, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
@@ -58,10 +58,12 @@ impl Machines {
         Ok(signed)
     }
 
-    /// Where `gvproxy` is, once it has been downloaded.
+    /// Where `gvproxy` is, once it has been downloaded. It may also be beside this program.
     pub(super) fn gvproxy(&self) -> Result<PathBuf> {
-        let path = self.programs.join(format!("gvproxy-{GVPROXY_VERSION}"));
-        if path.exists() {
+        let name = format!("gvproxy-{GVPROXY_VERSION}");
+        let beside = agent::program()?.with_file_name(&name);
+        let path = self.programs.join(&name);
+        if let Some(path) = [beside, path.clone()].into_iter().find(|path| path.exists()) {
             return Ok(path);
         }
         let (system, architecture) = (std::env::consts::OS, std::env::consts::ARCH);
@@ -83,6 +85,11 @@ impl Machines {
         new.persist(&path)?;
         Ok(path)
     }
+}
+
+/// Downloads what isn't built with Hangar into this folder, for who puts it beside this program.
+pub fn download(folder: &Path) -> Result<()> {
+    Machines { folder: PathBuf::new(), templates: PathBuf::new(), programs: folder.to_owned() }.gvproxy().map(drop)
 }
 
 struct Hashing<'a> {

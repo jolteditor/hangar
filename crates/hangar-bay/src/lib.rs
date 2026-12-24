@@ -31,9 +31,9 @@ use sha2::{Digest, Sha256};
 pub use agent::program;
 pub use hangar_types::{BayStatus as Status, BayType as Type};
 use vm::Machines;
-pub use vm::introduce_to;
 pub use vm::machine;
 pub use vm::machine::computer;
+pub use vm::{download_programs, introduce_to};
 pub use watch::{Follow, Found};
 
 /// What is kept of a bay on this computer.

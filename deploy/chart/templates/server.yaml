@@ -1,0 +1,174 @@
+{{- $address := required "Set address, such as https://hangar.example.com" .Values.address }}
+{{- $image := required "Set images.server. deploy/build.sh builds it" .Values.images.server }}
+{{- if not (or .Values.database.secret .Values.database.own.enabled) }}
+{{- fail "Set database.secret, or database.own.enabled for a Postgres that comes with this chart" }}
+{{- end }}
+{{- if and (hasPrefix "https:" $address) (not (or .Values.ingress.enabled .Values.certificate.secret)) (eq .Values.service.type "LoadBalancer") }}
+{{- fail "A server that is reached without an ingress needs certificate.secret" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+spec:
+  # It knows which bays are connected, so there can be only one.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{- include "hangar.server" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hangar.server" . | nindent 8 }}
+      annotations:
+        # Has it start again with new settings.
+        hangar.dev/settings: {{ include (print $.Template.BasePath "/settings.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}
+      enableServiceLinks: false
+      {{- with include "hangar.pullSecrets" . }}
+      imagePullSecrets: {{- . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - name: HANGAR_ADDRESS
+              value: {{ $address | quote }}
+            - name: HANGAR_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secret | default (printf "%s-database" .Release.Name) }}
+                  key: address
+            - name: HANGAR_KUBERNETES
+              value: /settings/kubernetes.json
+            {{- if .Values.ingress.enabled }}
+            - name: HANGAR_PROXY
+              value: "true"
+            {{- end }}
+            {{- if .Values.certificate.secret }}
+            - name: HANGAR_CERTIFICATE
+              value: /certificate/tls.crt
+            - name: HANGAR_KEY
+              value: /certificate/tls.key
+            {{- end }}
+          ports:
+            - name: people
+              containerPort: 7070
+            - name: bays
+              containerPort: 7071
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: people
+              scheme: {{ if .Values.certificate.secret }}HTTPS{{ else }}HTTP{{ end }}
+            periodSeconds: 5
+          # It waits for the database.
+          startupProbe:
+            tcpSocket:
+              port: people
+            periodSeconds: 1
+            failureThreshold: 120
+          livenessProbe:
+            tcpSocket:
+              port: people
+            periodSeconds: 30
+          securityContext: {{- include "hangar.confined" . | nindent 12 }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: settings
+              mountPath: /settings
+              readOnly: true
+            {{- if .Values.certificate.secret }}
+            - name: certificate
+              mountPath: /certificate
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: settings
+          configMap:
+            name: {{ .Release.Name }}
+        {{- with .Values.certificate.secret }}
+        - name: certificate
+          secret:
+            secretName: {{ . }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: {{- include "hangar.server" . | nindent 4 }}
+  ports:
+    - name: people
+      port: {{ if .Values.certificate.secret }}443{{ else }}80{{ end }}
+      targetPort: people
+---
+# Only for bays, so it isn't part of what may be reached from outside.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-bays
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "hangar.server" . | nindent 4 }}
+  ports:
+    - name: bays
+      port: 7071
+      targetPort: bays
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- $host := get (urlParse $address) "hostname" }}
+  {{- with .Values.ingress.tlsSecret }}
+  tls:
+    - hosts: [{{ $host | quote }}]
+      secretName: {{ . }}
+  {{- end }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ .Release.Name }}
+                port:
+                  name: people
+{{- end }}

@@ -8,6 +8,7 @@ mod bay;
 mod confine;
 mod machine;
 mod place;
+mod probe;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -59,6 +60,12 @@ enum Command {
     /// Fail if this address can be connected to, or a port listened on
     #[command(hide = true)]
     Probe { address: std::net::SocketAddr },
+    /// Wait until a pod can't reach the cluster, and fail if it still can after a while
+    #[command(hide = true)]
+    ProbePod,
+    /// Download the programs that aren't built with Hangar into a folder
+    #[command(hide = true)]
+    Programs { folder: PathBuf },
 }
 
 #[derive(Args)]
@@ -85,6 +92,8 @@ fn run(command: Command) -> Result<()> {
         Command::Run { data: Data { data }, unconfined, allow } => machine::run(&data, unconfined, allow),
         Command::Bay(options) => bay::run(options),
         Command::Prepare { common, template } => machine::prepare(&common, &template),
-        Command::Probe { address } => machine::probe(address),
+        Command::Probe { address } => probe::machine(address),
+        Command::ProbePod => probe::pod(),
+        Command::Programs { folder } => hangar_bay::download_programs(&folder),
     }
 }

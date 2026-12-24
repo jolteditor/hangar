@@ -68,7 +68,7 @@ impl Location {
                 }
                 let size = NewSize { memory: new.size.memory, processors: new.size.processors };
                 let new = NewBay { name: new.name.to_owned(), bay_type: new.bay_type, template: new.template.to_owned(), size };
-                remote.checked(remote.server.follow("/bays", &new, &mut progress))
+                remote.follow("/bays", &new)
             }
         }
     }
@@ -76,9 +76,7 @@ impl Location {
     pub fn rebuild(&self, name: &str, template: Option<String>) -> Result<()> {
         match self {
             Self::Here(bays) => bays.rebuild(name, template.as_deref(), &mut progress),
-            Self::Server(remote) => {
-                remote.checked(remote.server.follow(&format!("/bays/{name}/rebuild"), &Rebuild { template }, &mut progress))
-            }
+            Self::Server(remote) => remote.follow(&format!("/bays/{name}/rebuild"), &Rebuild { template }),
         }
     }
 
@@ -96,14 +94,14 @@ impl Location {
     pub fn start(&self, name: &str) -> Result<()> {
         match self {
             Self::Here(bays) => bays.start(name, &mut progress),
-            Self::Server(remote) => remote.ask("POST", &format!("/bays/{name}/start"), &()),
+            Self::Server(remote) => remote.follow(&format!("/bays/{name}/start"), &()),
         }
     }
 
     pub fn stop(&self, name: &str) -> Result<()> {
         match self {
             Self::Here(bays) => bays.stop(name),
-            Self::Server(remote) => remote.ask("POST", &format!("/bays/{name}/stop"), &()),
+            Self::Server(remote) => remote.follow(&format!("/bays/{name}/stop"), &()),
         }
     }
 
@@ -216,6 +214,11 @@ impl Remote {
 
     pub fn ask<T: serde::de::DeserializeOwned>(&self, method: &str, path: &str, body: &impl serde::Serialize) -> Result<T> {
         self.checked(self.server.ask(method, path, body))
+    }
+
+    /// Asks for something that takes a while, and tells the person how it goes.
+    pub fn follow(&self, path: &str, body: &impl serde::Serialize) -> Result<()> {
+        self.checked(self.server.follow(path, body, &mut progress))
     }
 
     fn everything(&self) -> Result<Everything> {

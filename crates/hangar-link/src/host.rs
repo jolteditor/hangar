@@ -56,6 +56,11 @@ pub struct Machine {
     pub processors: u32,
 }
 
+/// How much memory the process of a bay needs whose VM has this size: that of the VM, and what the programs need that run it.
+pub fn most_memory(size: Size) -> u64 {
+    size.memory + size.memory / 4 + (1 << 30)
+}
+
 /// A bay as it is now. None until it is made.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Report {

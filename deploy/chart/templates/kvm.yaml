@@ -1,0 +1,54 @@
+{{- if .Values.kvm.plugin.enabled }}
+{{- $parts := splitList "/" .Values.kvm.resource }}
+{{- $labels := dict "app.kubernetes.io/name" "hangar-kvm" "app.kubernetes.io/instance" .Release.Name }}
+{{- $device := dict "name" (last $parts) "groups" (list (dict "count" .Values.kvm.plugin.perNode "paths" (list (dict "path" "/dev/kvm")))) }}
+# Hands out /dev/kvm on each node that has it. Privileged, as it says to the node's kubelet what there is.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ .Release.Name }}-kvm
+  namespace: {{ .Values.kvm.plugin.namespace }}
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- toYaml $labels | nindent 8 }}
+    spec:
+      priorityClassName: system-node-critical
+      automountServiceAccountToken: false
+      containers:
+        - name: plugin
+          image: {{ .Values.kvm.plugin.image }}
+          args:
+            - --domain={{ first $parts }}
+            - --device
+            - {{ toJson $device | quote }}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: plugins
+              mountPath: /var/lib/kubelet/device-plugins
+            - name: devices
+              mountPath: /dev
+      volumes:
+        - name: plugins
+          hostPath:
+            path: /var/lib/kubelet/device-plugins
+        - name: devices
+          hostPath:
+            path: /dev
+      {{- with .Values.kvm.plugin.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.kvm.plugin.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

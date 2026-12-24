@@ -1,0 +1,118 @@
+{{- with .Values.database.own }}
+{{- if and .enabled (not $.Values.database.secret) }}
+{{- $name := printf "%s-database" $.Release.Name }}
+{{- $earlier := lookup "v1" "Secret" $.Release.Namespace $name }}
+{{- $password := randAlphaNum 32 }}
+{{- if $earlier }}
+{{- $password = index $earlier.data "password" | b64dec }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels: {{- include "hangar.labels" $ | nindent 4 }}
+  annotations:
+    # The volume with the database stays as well.
+    helm.sh/resource-policy: keep
+stringData:
+  password: {{ $password }}
+  address: postgres://hangar:{{ $password }}@{{ $name }}/hangar
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "hangar.labels" $ | nindent 4 }}
+spec:
+  clusterIP: None
+  selector: {{- include "hangar.database" $ | nindent 4 }}
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "hangar.labels" $ | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  selector:
+    matchLabels: {{- include "hangar.database" $ | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "hangar.database" $ | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # The user postgres in the image.
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ .image }}
+          env:
+            - name: POSTGRES_USER
+              value: hangar
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $name }}
+                  key: password
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, --host, 127.0.0.1, --username, hangar]
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          securityContext: {{- include "hangar.confined" $ | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: temporary
+              mountPath: /tmp
+            - name: temporary
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: temporary
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .disk }}
+---
+# Only the server connects to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels: {{- include "hangar.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "hangar.database" $ | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {{- include "hangar.server" $ | nindent 14 }}
+      ports:
+        - port: 5432
+{{- end }}
+{{- end }}

@@ -3,10 +3,12 @@
 //! It knows who people are and where each bay is, and passes connections on. Bays are on hosts, which dial the server.
 
 mod bays;
+mod cluster;
 mod db;
 mod error;
 mod hosts;
 mod hub;
+mod kubernetes;
 mod listen;
 mod people;
 mod secrets;
@@ -26,6 +28,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::interval;
 
 use bays::Bays;
+use cluster::Cluster;
 use db::Db;
 use hosts::Hosts;
 use listen::{Certificate, Client, Ready};
@@ -62,6 +65,12 @@ struct Options {
     /// All requests come through a proxy, which says for whom in `X-Forwarded-For`
     #[arg(long, env = "HANGAR_PROXY")]
     proxy: bool,
+    /// Have bays be pods of the Kubernetes cluster that this runs in, as this file says. The Helm chart makes it
+    #[arg(long, env = "HANGAR_KUBERNETES", value_name = "FILE")]
+    kubernetes: Option<PathBuf>,
+    /// Where to listen for the pods of bays
+    #[arg(long, env = "HANGAR_LISTEN_BAYS", default_value = "[::]:7071")]
+    listen_bays: SocketAddr,
 }
 
 #[derive(Subcommand)]
@@ -98,9 +107,18 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let app = Arc::new(App { people, hosts: Hosts::new(db.clone()), bays: Bays::new(db), has_proxy: options.proxy });
+    let hosts = Hosts::new(db.clone());
+    let cluster = match &options.kubernetes {
+        Some(settings) => Some((hosts.cluster().await.map_err(failed)?, Cluster::open(settings).await?)),
+        None => None,
+    };
+    let for_bays = match &cluster {
+        Some((_, cluster)) => Some(Ready::listen(options.listen_bays, Some(cluster.certificate())).await?),
+        None => None,
+    };
+    let app = Arc::new(App { people, hosts, bays: Bays::new(db, cluster), has_proxy: options.proxy });
     app.bays.tidy().await.map_err(failed)?;
-    let certificate = options.certificate.zip(options.key).map(|(chain, key)| Certificate { chain, key });
+    let certificate = options.certificate.zip(options.key).map(|(chain, key)| Certificate::Files { chain, key });
     let is_encrypted = certificate.is_some();
     let listener = Ready::listen(options.listen, certificate).await?;
     log::info!("Listening on {}", listener.address());
@@ -123,6 +141,16 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
             }
         }
     });
+
+    if let Some(listener) = for_bays {
+        log::info!("Bays are pods of this cluster, and connect to {}", listener.address());
+        tokio::spawn({
+            let app = app.clone();
+            async move { app.bays.look_after_cluster().await }
+        });
+        let service = web::router_for_bays(app.clone()).into_make_service_with_connect_info::<Client>();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+    }
 
     // Connections last for days, so nobody waits for them.
     let service = web::router(app).into_make_service_with_connect_info::<Client>();

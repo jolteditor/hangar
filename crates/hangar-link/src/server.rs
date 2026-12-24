@@ -7,8 +7,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use hangar_types::api::{Event, Failure, PATH};
-use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{ClientConfig, RootCertStore};
 use rustls_platform_verifier::BuilderVerifierExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -21,6 +23,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, Uri, header};
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 use ureq::http;
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 const TIME_TO_CONNECT: Duration = Duration::from_secs(15);
 
@@ -39,6 +42,8 @@ pub struct Server {
     token: Option<String>,
     /// A socket that leads to the server, for who can't dial it.
     through: Option<PathBuf>,
+    /// The only certificate that the server may have, as PEM. If none is given, it is one that the system trusts.
+    certificate: Option<String>,
 }
 
 /// The server understood a request, and refused it.
@@ -66,12 +71,17 @@ impl Server {
         if !matches!(parsed.scheme_str(), Some("http" | "https")) || parsed.host().is_none() || !matches!(parsed.path(), "" | "/") {
             bail!("{address} is no address of a server. Write it as in https://hangar.example.com");
         }
-        Ok(Self { address, token, through: None })
+        Ok(Self { address, token, through: None, certificate: None })
     }
 
     /// Has all connections go through this socket.
     pub fn through(self, socket: Option<PathBuf>) -> Self {
         Self { through: socket, ..self }
+    }
+
+    /// Trusts only this certificate, as PEM.
+    pub fn trusting(self, certificate: Option<String>) -> Self {
+        Self { certificate, ..self }
     }
 
     pub fn address(&self) -> &str {
@@ -136,13 +146,17 @@ impl Server {
         if let Some(token) = &self.token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
+        let trusted = match &self.certificate {
+            Some(certificate) => RootCerts::Specific(Arc::new(vec![Certificate::from_pem(certificate.as_bytes())?])),
+            None => RootCerts::PlatformVerifier,
+        };
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .allow_non_standard_methods(true)
             .timeout_connect(Some(TIME_TO_CONNECT))
             .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                TlsConfig::builder()
+                    .root_certs(trusted)
                     .unversioned_rustls_crypto_provider(Arc::new(aws_lc_rs::default_provider()))
                     .build(),
             )
@@ -160,6 +174,22 @@ impl Server {
             return Ok(answer);
         }
         Err(refused(status, &answer.into_body().read_to_vec().unwrap_or_default()).into())
+    }
+
+    fn tls(&self) -> Result<Arc<ClientConfig>> {
+        static SYSTEM: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+        let builder = || ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions();
+        if let Some(certificate) = &self.certificate {
+            let mut trusted = RootCertStore::empty();
+            trusted.add(CertificateDer::from_pem_slice(certificate.as_bytes()).context("Couldn't read the server's certificate")?)?;
+            return Ok(Arc::new(builder()?.with_root_certificates(trusted).with_no_client_auth()));
+        }
+        if let Some(config) = SYSTEM.get() {
+            return Ok(config.clone());
+        }
+        // It takes a while on some systems.
+        let config = builder()?.with_platform_verifier()?.with_no_client_auth();
+        Ok(SYSTEM.get_or_init(|| Arc::new(config)).clone())
     }
 
     /// Opens a connection.
@@ -180,7 +210,7 @@ impl Server {
                     Box::new(stream)
                 }
             };
-            let connector = if self.is_encrypted() { Connector::Rustls(tls()?) } else { Connector::Plain };
+            let connector = if self.is_encrypted() { Connector::Rustls(self.tls()?) } else { Connector::Plain };
             anyhow::Ok(client_async_tls_with_config(request, stream, None, Some(connector)).await)
         };
         match timeout(TIME_TO_CONNECT, connecting).await.with_context(unreachable)?.with_context(unreachable)? {
@@ -203,19 +233,6 @@ fn refused(status: u16, body: &[u8]) -> Refused {
 fn keep_alive(stream: &TcpStream) -> Result<()> {
     let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10));
     Ok(SockRef::from(stream).set_tcp_keepalive(&keepalive)?)
-}
-
-/// Trusts what the system trusts.
-fn tls() -> Result<Arc<ClientConfig>> {
-    static TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    if let Some(config) = TLS.get() {
-        return Ok(config.clone());
-    }
-    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_platform_verifier()?
-        .with_no_client_auth();
-    Ok(TLS.get_or_init(|| Arc::new(config)).clone())
 }
 
 /// Sends something as text.

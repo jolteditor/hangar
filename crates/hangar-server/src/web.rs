@@ -73,9 +73,17 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
         .route("/all-bays/{owner}/{name}/stop", post(stop_any_bay))
         .route(HOST, get(host_connection))
-        .route(BAY, get(bay_connection))
-        .route(&format!("{CONNECTIONS}{{id}}"), get(bay_connected));
+        .merge(for_bays());
     Router::new().route("/health", get(|| async { "ok" })).nest(PATH, api).fallback(unknown).with_state(app)
+}
+
+/// Only what the hosts of bays use, for those that can reach nothing else of this server.
+pub fn router_for_bays(app: Arc<App>) -> Router {
+    Router::new().nest(PATH, for_bays()).fallback(unknown).with_state(app)
+}
+
+fn for_bays() -> Router<Arc<App>> {
+    Router::new().route(BAY, get(bay_connection)).route(&format!("{CONNECTIONS}{{id}}"), get(bay_connected))
 }
 
 async fn unknown() -> Response {
@@ -121,7 +129,8 @@ impl FromRequestParts<Arc<App>> for From {
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> std::result::Result<Self, Infallible> {
         // A proxy adds the address that it sees at the end. The ones before are whatever the client says.
         let told = parts.headers.get_all("x-forwarded-for").iter().next_back().and_then(|value| value.to_str().ok()?.rsplit(',').next());
-        let address = parts.extensions.get::<ConnectInfo<Client>>().map(|ConnectInfo(Client(address))| address.ip().to_string());
+        let address =
+            parts.extensions.get::<ConnectInfo<Client>>().map(|ConnectInfo(Client(address))| address.ip().to_canonical().to_string());
         Ok(Self(match told {
             Some(told) if app.has_proxy => told.trim().to_owned(),
             _ => address.unwrap_or_default(),
@@ -239,12 +248,14 @@ async fn rebuild_bay(State(app): Shared, caller: Caller, Path(name): Path<String
     Ok(follow(move |sender| async move { app.bays.rebuild(&row, body.template, to(sender)).await }))
 }
 
-async fn start_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Json<()>> {
-    Ok(Json(app.bays.start(&app.bays.find(caller.id, &name).await?).await?))
+async fn start_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
+    let row = app.bays.find(caller.id, &name).await?;
+    Ok(follow(move |sender| async move { app.bays.start(&row, to(sender)).await }))
 }
 
-async fn stop_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Json<()>> {
-    Ok(Json(app.bays.stop(&app.bays.find(caller.id, &name).await?).await?))
+async fn stop_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
+    let row = app.bays.find(caller.id, &name).await?;
+    Ok(follow(move |_| async move { app.bays.stop(&row).await }))
 }
 
 async fn resize_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, Json(size): Json<NewSize>) -> Result<Json<Bay>> {
@@ -257,18 +268,35 @@ async fn remove_bay(State(app): Shared, caller: Caller, Path(name): Path<String>
 
 async fn connect_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, socket: WebSocketUpgrade) -> Result<Response> {
     let row = app.bays.find(caller.id, &name).await?;
-    Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |mut client| match app.bays.connect(&row).await {
-        Ok(bay) => {
-            tokio::select! {
-                () = join(client, bay) => {}
-                () = app.people.session_ends(&caller) => {}
+    Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |mut client| {
+        let (sender, mut progress) = unbounded_channel();
+        let opened = {
+            let opening = app.bays.connect(&row, move |text| drop(sender.send(text)));
+            tokio::pin!(opening);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(text) = progress.recv() => tell(&mut client, &Opening::Progress(text)).await,
+                    opened = &mut opening => break opened,
+                }
             }
-        }
-        Err(error) => {
-            let text = serde_json::to_string(&Opening::Failed(error.text())).unwrap_or_default();
-            let _ = client.send(Message::text(text)).await;
+        };
+        match opened {
+            Ok(bay) => {
+                tokio::select! {
+                    () = join(client, bay) => {}
+                    () = app.people.session_ends(&caller) => {}
+                }
+            }
+            Err(error) => tell(&mut client, &Opening::Failed(error.text())).await,
         }
     }))
+}
+
+/// Nothing is done if the client is gone, as the next read or write notices.
+async fn tell(client: &mut WebSocket, opening: &Opening) {
+    let text = serde_json::to_string(opening).unwrap_or_default();
+    let _ = client.send(Message::text(text)).await;
 }
 
 /// Passes on what comes from either side, until one is gone.
@@ -314,7 +342,7 @@ async fn new_code(State(app): Shared, _: Admin, Path(name): Path<String>) -> Res
 }
 
 async fn hosts(State(app): Shared, _: Admin) -> Result<Json<Vec<Host>>> {
-    Ok(Json(app.hosts.list(|id| app.bays.hosts.get(&id).is_some()).await?))
+    Ok(Json(app.hosts.list(|id| app.bays.is_connected(id)).await?))
 }
 
 async fn add_host(State(app): Shared, _: Admin, Json(new): Json<NewHost>) -> Result<Json<Code>> {
@@ -335,9 +363,9 @@ async fn all_bays(State(app): Shared, _: Admin) -> Result<Json<Vec<OwnedBay>>> {
     Ok(Json(app.bays.all().await?))
 }
 
-async fn stop_any_bay(State(app): Shared, _: Admin, Path((owner, name)): Path<(String, String)>) -> Result<Json<()>> {
+async fn stop_any_bay(State(app): Shared, _: Admin, Path((owner, name)): Path<(String, String)>) -> Result<Response> {
     let row = app.bays.find(app.people.find(&owner).await?, &name).await?;
-    Ok(Json(app.bays.stop(&row).await?))
+    Ok(follow(move |_| async move { app.bays.stop(&row).await }))
 }
 
 async fn remove_any_bay(State(app): Shared, _: Admin, Path((owner, name)): Path<(String, String)>) -> Result<Json<()>> {

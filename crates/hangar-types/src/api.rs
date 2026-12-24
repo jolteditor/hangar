@@ -84,7 +84,7 @@ pub struct Everything {
     pub environments: Vec<Environment>,
 }
 
-/// `POST /bays`. Answers with events.
+/// `POST /bays`. Answers with events, as do `POST /bays/{name}/start` and `POST /bays/{name}/stop`, which take nothing.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NewBay {
     pub name: String,
@@ -165,7 +165,7 @@ pub struct Host {
     pub bays: u32,
 }
 
-/// Someone's bay: `GET /all-bays`, for administrators.
+/// Someone's bay: `GET /all-bays`, for administrators. `POST /all-bays/{owner}/{name}/stop` answers with events.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct OwnedBay {
     /// The name of the person whom it belongs to.

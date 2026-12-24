@@ -1,0 +1,11 @@
+The first administrator chooses a password with the command that the server's log tells:
+
+    kubectl --namespace {{ .Release.Namespace }} logs deployment/{{ .Release.Name }}
+
+All pods in this namespace follow the strictest standard. To have the cluster insist on it:
+
+    kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=restricted
+{{- if not .Values.networkPolicy.enabled }}
+
+Bays aren't kept from the cluster's network, as networkPolicy.enabled is false.
+{{- end }}

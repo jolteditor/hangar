@@ -25,6 +25,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::spawn_blocking;
 
 use crate::asked::{self, Answer, Told};
+use crate::probe;
 
 /// How a host of a bay is told what it is for: a file in the bay's folder.
 pub const SETTINGS: &str = "host.json";
@@ -46,6 +47,28 @@ pub struct Options {
     /// A socket that leads to the server
     #[arg(long)]
     through: Option<PathBuf>,
+    #[command(flatten)]
+    pod: Option<Pod>,
+}
+
+/// What a pod is told by its arguments, as others make its folder.
+#[derive(Args)]
+#[group(requires_all = ["server", "token", "memory", "processors"])]
+struct Pod {
+    /// The server's address
+    #[arg(long, required = false)]
+    server: String,
+    /// The file with the bay's token
+    #[arg(long, required = false)]
+    token: PathBuf,
+    /// The only certificate that the server may have, as PEM
+    #[arg(long)]
+    certificate: Option<String>,
+    /// What the VM is to have, in bytes
+    #[arg(long, required = false)]
+    memory: u64,
+    #[arg(long, required = false)]
+    processors: u8,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -68,19 +91,33 @@ struct Host {
     busy: Arc<AtomicUsize>,
 }
 
-pub fn run(Options { folder, common, through }: Options) -> Result<()> {
-    let settings: Settings = serde_json::from_slice(&fs::read(folder.join(SETTINGS)).context("Couldn't read the bay's settings")?)?;
+pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
+    let settings = match &pod {
+        Some(pod) => {
+            probe::devices()?;
+            let token = fs::read_to_string(&pod.token).context("Couldn't read the bay's token")?.trim().to_owned();
+            Settings { address: pod.server.clone(), token }
+        }
+        None => serde_json::from_slice(&fs::read(folder.join(SETTINGS)).context("Couldn't read the bay's settings")?)?,
+    };
+    let (certificate, size) = match pod {
+        Some(pod) => (pod.certificate, Some(Size { memory: Some(pod.memory), processors: Some(pod.processors) })),
+        None => (None, None),
+    };
     let lock = fs::File::create(folder.join(LOCK))?;
     let _lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error).context("The bay has a host already")?;
     let (sender, messages) = unbounded_channel();
     let host = Host {
         bays: Bays::open_in(&folder, &common)?,
-        server: Server::new(&settings.address, Some(settings.token))?.through(through),
+        server: Server::new(&settings.address, Some(settings.token))?.through(through).trusting(certificate),
         told: Told(sender),
         environments: Arc::default(),
         known: Arc::default(),
         busy: Arc::default(),
     };
+    if let (Some(size), Some(bay)) = (size, only(&host.bays)?) {
+        host.bays.resize(&bay.name, size)?;
+    }
     let build = build();
     thread::spawn({
         let host = host.clone();

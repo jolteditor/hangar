@@ -1,0 +1,28 @@
+{{- $settings := dict
+  "server" (printf "https://%s-bays.%s.svc:7071" .Release.Name .Release.Namespace)
+  "image" (required "Set images.bay. deploy/build.sh builds it" .Values.images.bay)
+  "imagePullPolicy" .Values.images.pullPolicy
+  "device" .Values.kvm.resource
+  "groups" .Values.kvm.groups
+  "disk" (.Values.bays.disk | toString)
+  "mostMemory" (.Values.bays.mostMemory | toString)
+  "mostProcessors" .Values.bays.mostProcessors
+  "requestedMemory" .Values.bays.requestedMemory
+  "requestedProcessors" .Values.bays.requestedProcessors
+  "checkNetwork" (and .Values.networkPolicy.enabled .Values.networkPolicy.check)
+}}
+{{- with .Values.bays.storageClass }}
+{{- $_ := set $settings "storageClass" . }}
+{{- end }}
+{{- $pod := deepCopy .Values.bays.pod }}
+{{- with include "hangar.pullSecrets" . }}
+{{- $_ := set $pod "imagePullSecrets" (fromYamlArray .) }}
+{{- end }}
+{{- $_ := set $settings "pod" $pod }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+data:
+  kubernetes.json: {{ toPrettyJson $settings | quote }}

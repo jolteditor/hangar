@@ -1,7 +1,6 @@
 //! Takes connections, encrypted if the server has a certificate.
 
-use std::fs::File;
-use std::io::BufReader;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -10,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use axum::serve::{IncomingStream, Listener};
+use rcgen::{CertificateParams, KeyPair};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,12 +26,34 @@ const TIME_TO_GREET: Duration = Duration::from_secs(10);
 /// How long a certificate is used before it is looked at whether there is a new one.
 const TIME_TO_RENEW: Duration = Duration::from_secs(60 * 60);
 
-/// Files in the PEM format.
+/// What the server proves with that it is the one that a client wants.
 #[derive(Clone)]
-pub struct Certificate {
-    /// The certificate, followed by those that vouch for it.
-    pub chain: PathBuf,
-    pub key: PathBuf,
+pub enum Certificate {
+    /// Files in the PEM format, of an administrator.
+    Files {
+        /// The certificate, followed by those that vouch for it.
+        chain: PathBuf,
+        key: PathBuf,
+    },
+    Own(Identity),
+}
+
+/// A certificate that nobody vouches for, and its key, as PEM. Who is to trust the server is told the certificate.
+#[derive(Clone)]
+pub struct Identity {
+    pub certificate: String,
+    pub key: String,
+}
+
+impl Identity {
+    /// For a server that is reached by this name.
+    pub fn new(host: &str) -> Result<Self> {
+        let key = KeyPair::generate()?;
+        let mut parameters = CertificateParams::new(vec![host.to_owned()])?;
+        // Those who trust it would have to be told of another one.
+        parameters.not_after = rcgen::date_time_ymd(2100, 1, 1);
+        Ok(Self { certificate: parameters.self_signed(&key)?.pem(), key: key.serialize_pem() })
+    }
 }
 
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -104,15 +126,16 @@ async fn greet(stream: TcpStream, acceptor: Option<TlsAcceptor>) -> Result<Box<d
 
 impl Certificate {
     fn load(&self) -> Result<TlsAcceptor> {
-        let open = |path: &PathBuf| File::open(path).map(BufReader::new).with_context(|| format!("Couldn't open {}", path.display()));
-        let chain: Vec<_> = CertificateDer::pem_reader_iter(open(&self.chain)?)
-            .collect::<Result<_, _>>()
-            .with_context(|| format!("Couldn't read the certificate {}", self.chain.display()))?;
+        let read = |path: &PathBuf| fs::read(path).with_context(|| format!("Couldn't read {}", path.display()));
+        let (chain, key) = match self {
+            Self::Files { chain, key } => (read(chain)?, read(key)?),
+            Self::Own(Identity { certificate, key }) => (certificate.clone().into_bytes(), key.clone().into_bytes()),
+        };
+        let chain: Vec<_> = CertificateDer::pem_slice_iter(&chain).collect::<Result<_, _>>().context("Couldn't read the certificate")?;
         if chain.is_empty() {
-            bail!("There is no certificate in {}", self.chain.display());
+            bail!("The certificate's file has none");
         }
-        let key = PrivateKeyDer::from_pem_reader(open(&self.key)?)
-            .with_context(|| format!("Couldn't read the certificate's key {}", self.key.display()))?;
+        let key = PrivateKeyDer::from_pem_slice(&key).context("Couldn't read the certificate's key")?;
         let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()

@@ -1,9 +1,10 @@
 //! Whose bays there are, and on which host. What a bay is, its host knows best, and tells.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use axum::extract::ws::WebSocket;
 use hangar_link::host::{BayTask, HostTask, Machine, Report};
 use hangar_types::api::{Everything, NewBay, NewSize, OwnedBay};
@@ -13,6 +14,7 @@ use sqlx::types::Json;
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::{sleep, timeout};
 
+use crate::cluster::{Cluster, State, Wanted};
 use crate::db::Db;
 use crate::error::{Result, refuse};
 use crate::hub::{Peer, Peers};
@@ -29,6 +31,21 @@ const TIME_TO_DIAL: Duration = Duration::from_secs(60);
 /// How long the host of a bay may take to dial for a connection, which it does before it starts the bay.
 const TIME_TO_CONNECT: Duration = Duration::from_secs(20);
 
+/// How long a pod may take to run. The cluster may have to get another node for it first.
+const TIME_TO_GET_POD: Duration = Duration::from_secs(15 * 60);
+
+/// How long a pod may fail for. Some things, such as a download of its image, work the next time.
+const TIME_TO_RECOVER: Duration = Duration::from_secs(20);
+
+/// How long a person waits for a pod before they are told what for.
+const TIME_TO_TELL: Duration = Duration::from_secs(2);
+
+/// How often it is looked how a pod is.
+const TIME_TO_LOOK: Duration = Duration::from_millis(500);
+
+/// How long a bay may be stopped before its pod ends. It starts sooner with one.
+const TIME_TO_PARK: Duration = Duration::from_secs(5 * 60);
+
 /// How long a list waits for bays that don't answer.
 const TIME_TO_REPORT: Duration = Duration::from_secs(2);
 
@@ -43,6 +60,10 @@ pub struct Bays {
     awaited: Mutex<HashMap<String, (String, oneshot::Sender<WebSocket>)>>,
     /// Tells of people some of whose bays have changed.
     changed: broadcast::Sender<i64>,
+    /// The cluster that the server runs in, if bays are to be there, and its ID as a host.
+    cluster: Option<(i64, Cluster)>,
+    /// Has those who start and end the pod of a bay take turns.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Clone, FromRow)]
@@ -54,9 +75,27 @@ pub struct Row {
     owner_name: String,
     name: String,
     report: Option<Json<Report>>,
+    memory: i64,
+    processors: i16,
+    /// Whether it is in the cluster, and if so, has no pod.
+    is_cluster: bool,
+    is_parked: bool,
 }
 
-const SELECT: &str = "select bays.id, host, hosts.name as host_name, owner, people.name as owner_name, bays.name, report
+impl Row {
+    fn wanted(&self) -> Wanted<'_> {
+        let size = Size { memory: self.memory as u64, processors: self.processors as u8 };
+        Wanted { id: &self.id, name: &self.name, owner: &self.owner_name, size }
+    }
+
+    fn is_running(&self) -> bool {
+        let bay = self.report.as_ref().and_then(|report| report.bay.as_ref());
+        bay.is_some_and(|bay| bay.status == BayStatus::Running)
+    }
+}
+
+const SELECT: &str = "select bays.id, host, hosts.name as host_name, owner, people.name as owner_name, bays.name, report,
+        memory, processors, is_cluster, is_parked
     from bays join people on people.id = owner join hosts on hosts.id = host where state = 'made'";
 
 /// A bay that is being made. Its name is taken.
@@ -71,7 +110,7 @@ pub struct Creation {
 }
 
 impl Bays {
-    pub fn new(db: Db) -> Self {
+    pub fn new(db: Db, cluster: Option<(i64, Cluster)>) -> Self {
         Self {
             db,
             hosts: Peers::default(),
@@ -79,6 +118,8 @@ impl Bays {
             connected: Peers::default(),
             awaited: Mutex::default(),
             changed: broadcast::channel(256).0,
+            cluster,
+            turns: Mutex::default(),
         }
     }
 
@@ -91,6 +132,15 @@ impl Bays {
 
     pub fn describe(&self, host: i64, machine: Machine) {
         self.machines.lock().unwrap().insert(host, machine);
+    }
+
+    /// Whether a host can have bays now.
+    pub fn is_connected(&self, host: i64) -> bool {
+        self.hosts.get(&host).is_some() || self.cluster_of(host).is_some()
+    }
+
+    fn cluster_of(&self, host: i64) -> Option<&Cluster> {
+        self.cluster.as_ref().filter(|(id, _)| *id == host).map(|(_, cluster)| cluster)
     }
 
     /// The bay whose host has this token, and its owner.
@@ -194,8 +244,14 @@ impl Bays {
         let mut bay = row.report.as_ref()?.bay.clone()?;
         // The bay's host is confined as someone may have broken into it, so it can't say that it is another one.
         bay.name = row.name.clone();
-        if self.connected.get(&row.id).is_none() {
+        if row.is_parked {
+            bay.status = BayStatus::Stopped;
+        } else if self.connected.get(&row.id).is_none() {
             bay.status = BayStatus::Unavailable;
+        }
+        if row.is_cluster {
+            // Its pod learns of it at the bay's next start.
+            bay.size = Some(row.wanted().size);
         }
         Some(bay)
     }
@@ -205,6 +261,116 @@ impl Bays {
             refuse!(SERVICE_UNAVAILABLE, "The bay {} can't be reached, as its host {} isn't connected", row.name, row.host_name);
         };
         Ok(host)
+    }
+
+    /// The bay's host. In the cluster, a bay that is stopped may get a pod for it first, or another one if that isn't as it is to be.
+    async fn reach(&self, row: &Row, progress: &mut (impl FnMut(String) + Send)) -> Result<Peer> {
+        let Some(cluster) = self.cluster_of(row.host) else { return self.host(row) };
+        if let Some(host) = self.connected.get(&row.id).filter(|_| row.is_running()) {
+            return Ok(host);
+        }
+        let turn = self.turn(&row.id);
+        let _turn = turn.lock().await;
+        // Someone else may have done so before.
+        let row = self.find(row.owner, &row.name).await?;
+        if let Some(host) = self.connected.get(&row.id).filter(|_| row.is_running()) {
+            return Ok(host);
+        }
+        self.set_parked(&row, false).await?;
+        cluster.wake(&row.wanted()).await?;
+        self.wait_for_pod(cluster, &row.wanted(), progress).await
+    }
+
+    fn turn(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.turns.lock().unwrap().entry(id.to_owned()).or_default().clone()
+    }
+
+    async fn set_parked(&self, row: &Row, is_parked: bool) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("update bays set is_parked = $1 where id = $2").bind(is_parked).bind(&row.id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        self.changed(row.owner);
+        Ok(())
+    }
+
+    /// Waits until the bay's pod is as it is wanted, and the host in it is connected.
+    async fn wait_for_pod(&self, cluster: &Cluster, bay: &Wanted<'_>, progress: &mut (impl FnMut(String) + Send)) -> Result<Peer> {
+        let start = Instant::now();
+        let (mut told, mut failing) = (String::new(), None);
+        loop {
+            let state = cluster.state(bay).await?;
+            if state != State::Running {
+                // What is connected is an earlier pod.
+                self.connected.end(&bay.id.to_owned());
+            }
+            match state {
+                State::Running => {
+                    if let Ok(host) = timeout(TIME_TO_LOOK, self.connected.wait(&bay.id.to_owned())).await {
+                        return Ok(host);
+                    }
+                }
+                State::Outdated => cluster.renew(bay.id).await?,
+                State::Waiting(text) => {
+                    if start.elapsed() > TIME_TO_TELL && text != told {
+                        progress(text.clone());
+                        told = text;
+                    }
+                    failing = None;
+                }
+                State::Failing(text) => {
+                    if failing.get_or_insert_with(Instant::now).elapsed() > TIME_TO_RECOVER {
+                        refuse!(BAD_GATEWAY, "{text}");
+                    }
+                }
+            }
+            if start.elapsed() > TIME_TO_GET_POD {
+                refuse!(GATEWAY_TIMEOUT, "The bay's pod doesn't run. {told}");
+            }
+            sleep(TIME_TO_LOOK / 2).await;
+        }
+    }
+
+    /// Ends the pods of bays that have been stopped for a while, as someone may shut a bay down from inside. Also deletes what couldn't be
+    /// deleted before.
+    pub async fn look_after_cluster(&self) {
+        let Some((id, cluster)) = &self.cluster else { return };
+        let mut stopped: HashMap<String, Instant> = HashMap::new();
+        loop {
+            if let Err(error) = self.clear_host(*id).await {
+                log::error!("Couldn't delete what is left of bays: {}", error.text());
+            }
+            if let Err(error) = self.park_stopped(cluster, &mut stopped).await {
+                log::error!("Couldn't end the pods of stopped bays: {}", error.text());
+            }
+            sleep(TIME_TO_PARK / 5).await;
+        }
+    }
+
+    async fn park_stopped(&self, cluster: &Cluster, stopped: &mut HashMap<String, Instant>) -> Result<()> {
+        let is_stopped =
+            |row: &Row| self.cluster_of(row.host).is_some() && !row.is_parked && !row.is_running() && self.connected.get(&row.id).is_some();
+        let rows: Vec<_> = self.rows(None).await?.into_iter().filter(is_stopped).collect();
+        stopped.retain(|id, _| rows.iter().any(|row| row.id == *id));
+        for row in rows {
+            if stopped.entry(row.id.clone()).or_insert_with(Instant::now).elapsed() < TIME_TO_PARK {
+                continue;
+            }
+            let turn = self.turn(&row.id);
+            // Whoever has it is about to use the bay.
+            let Ok(_turn) = turn.try_lock() else { continue };
+            let row = self.find(row.owner, &row.name).await?;
+            if is_stopped(&row) {
+                self.park(cluster, &row).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn park(&self, cluster: &Cluster, row: &Row) -> Result<()> {
+        self.set_parked(row, true).await?;
+        cluster.park(&row.id).await?;
+        self.connected.end(&row.id);
+        Ok(())
     }
 
     /// The host of the machine that the bay is on.
@@ -229,12 +395,14 @@ impl Bays {
         let promised: Vec<(i64, i64)> =
             sqlx::query_as("select host, sum(memory)::bigint from bays group by host").fetch_all(&mut *tx).await?;
         let promised: HashMap<_, _> = promised.into_iter().collect();
-        let Some((host, machine)) = self.roomiest(&promised) else {
+        // Which node a bay is on is for the cluster to say.
+        let Some(host) = self.cluster.as_ref().map(|(id, _)| *id).or_else(|| self.roomiest(&promised)) else {
             refuse!(SERVICE_UNAVAILABLE, "No host is connected that could have the bay");
         };
-        let size = size(new.size, &machine)?;
+        let size = size(new.size, self.most(host).context("The host was connected")?)?;
         let added = sqlx::query(
-            "insert into bays (id, owner, host, name, state, token, memory) values ($1, $2, $3, $4, 'creating', $5, $6) on conflict do nothing",
+            "insert into bays (id, owner, host, name, state, token, memory, processors) values ($1, $2, $3, $4, 'creating', $5, $6, $7)
+             on conflict do nothing",
         )
         .bind(&id)
         .bind(caller.id)
@@ -242,6 +410,7 @@ impl Bays {
         .bind(&new.name)
         .bind(secrets::hash(&token))
         .bind(size.memory as i64)
+        .bind(i16::from(size.processors))
         .execute(&mut *tx)
         .await?;
         if added.rows_affected() == 0 {
@@ -252,14 +421,23 @@ impl Bays {
     }
 
     /// The connected host with the most memory that isn't promised to bays.
-    fn roomiest(&self, promised: &HashMap<i64, i64>) -> Option<(i64, Machine)> {
+    fn roomiest(&self, promised: &HashMap<i64, i64>) -> Option<i64> {
         let machines = self.machines.lock().unwrap();
-        let hosts = self.hosts.ids().into_iter().filter_map(|id| Some((id, machines.get(&id)?.clone())));
-        hosts.max_by_key(|(id, machine)| machine.memory as i64 - promised.get(id).unwrap_or(&0))
+        let hosts = self.hosts.ids().into_iter().filter_map(|id| Some((id, machines.get(&id)?.memory)));
+        hosts.max_by_key(|(id, memory)| *memory as i64 - promised.get(id).unwrap_or(&0)).map(|(id, _)| id)
+    }
+
+    /// The most that a bay on this host can have.
+    fn most(&self, host: i64) -> Option<Size> {
+        if let Some(cluster) = self.cluster_of(host) {
+            return Some(Size { memory: cluster.settings.most_memory, processors: cluster.settings.most_processors });
+        }
+        let machine = self.machines.lock().unwrap().get(&host)?.clone();
+        Some(Size { memory: machine.memory, processors: u8::try_from(machine.processors).unwrap_or(u8::MAX) })
     }
 
     /// Makes the bay, or leaves nothing of it.
-    pub async fn create(&self, creation: Creation, mut progress: impl FnMut(String)) -> Result<()> {
+    pub async fn create(&self, creation: Creation, mut progress: impl FnMut(String) + Send) -> Result<()> {
         let result = self.make(&creation, &mut progress).await;
         let state = if result.is_ok() { "made" } else { "removing" };
         let mut tx = self.db.begin().await?;
@@ -272,13 +450,20 @@ impl Bays {
         result
     }
 
-    async fn make(&self, creation: &Creation, progress: &mut impl FnMut(String)) -> Result<()> {
+    async fn make(&self, creation: &Creation, progress: &mut (impl FnMut(String) + Send)) -> Result<()> {
         let Creation { id, token, host, size, user, new, .. } = creation;
-        let Some(host) = self.hosts.get(host) else { refuse!(SERVICE_UNAVAILABLE, "The host for the bay isn't connected any more") };
-        host.ask(&HostTask::Prepare { template: new.template.clone() })?.done(&mut *progress).await?;
-        host.ask(&HostTask::Add { id: id.clone(), token: token.clone(), size: *size })?.done(|_| ()).await?;
-        let Ok(bay) = timeout(TIME_TO_DIAL, self.connected.wait(id)).await else {
-            refuse!(BAD_GATEWAY, "The bay's process on the host didn't connect. The host's log may say why");
+        let bay = if let Some(cluster) = self.cluster_of(*host) {
+            let wanted = Wanted { id, name: &new.name, owner: user, size: *size };
+            cluster.add(&wanted, token).await?;
+            self.wait_for_pod(cluster, &wanted, progress).await?
+        } else {
+            let Some(host) = self.hosts.get(host) else { refuse!(SERVICE_UNAVAILABLE, "The host for the bay isn't connected any more") };
+            host.ask(&HostTask::Prepare { template: new.template.clone() })?.done(&mut *progress).await?;
+            host.ask(&HostTask::Add { id: id.clone(), token: token.clone(), size: *size })?.done(|_| ()).await?;
+            let Ok(bay) = timeout(TIME_TO_DIAL, self.connected.wait(id)).await else {
+                refuse!(BAD_GATEWAY, "The bay's process on the host didn't connect. The host's log may say why");
+            };
+            bay
         };
         let create = BayTask::Create { name: new.name.clone(), template: new.template.clone(), size: *size, user: user.clone() };
         bay.ask(&create)?.done(progress).await
@@ -287,8 +472,13 @@ impl Bays {
     /// Has the host delete what it has of a bay that is to be removed. If the host isn't connected, that is done once it is.
     async fn clear(&self, id: &str, host: i64) -> Result<()> {
         self.connected.end(&id.to_owned());
-        let Some(host) = self.hosts.get(&host) else { return Ok(()) };
-        host.ask(&HostTask::Remove { id: id.to_owned() })?.done(|_| ()).await?;
+        if let Some(cluster) = self.cluster_of(host) {
+            cluster.remove(id).await?;
+        } else {
+            let Some(host) = self.hosts.get(&host) else { return Ok(()) };
+            host.ask(&HostTask::Remove { id: id.to_owned() })?.done(|_| ()).await?;
+        }
+        self.turns.lock().unwrap().remove(id);
         let mut tx = self.db.begin().await?;
         sqlx::query("delete from bays where id = $1 and state = 'removing'").bind(id).execute(&mut *tx).await?;
         Ok(tx.commit().await?)
@@ -314,17 +504,31 @@ impl Bays {
         self.clear(&row.id, row.host).await
     }
 
-    pub async fn start(&self, row: &Row) -> Result<()> {
-        self.host(row)?.ask(&BayTask::Start)?.done(|_| ()).await
+    pub async fn start(&self, row: &Row, mut progress: impl FnMut(String) + Send) -> Result<()> {
+        self.reach(row, &mut progress).await?.ask(&BayTask::Start)?.done(progress).await
     }
 
     pub async fn stop(&self, row: &Row) -> Result<()> {
-        self.host(row)?.ask(&BayTask::Stop)?.done(|_| ()).await
+        let Some(cluster) = self.cluster_of(row.host) else { return self.host(row)?.ask(&BayTask::Stop)?.done(|_| ()).await };
+        let turn = self.turn(&row.id);
+        let _turn = turn.lock().await;
+        let row = self.find(row.owner, &row.name).await?;
+        if row.is_parked {
+            return Ok(());
+        }
+        // Without it, the pod stops the bay itself when it ends.
+        if let Some(host) = self.connected.get(&row.id) {
+            host.ask(&BayTask::Stop)?.done(|_| ()).await?;
+        }
+        self.park(cluster, &row).await
     }
 
-    pub async fn rebuild(&self, row: &Row, template: Option<String>, mut progress: impl FnMut(String)) -> Result<()> {
-        let bay = self.host(row)?;
-        if let Some(template) = template.clone().or_else(|| Some(self.bay(row)?.template)) {
+    pub async fn rebuild(&self, row: &Row, template: Option<String>, mut progress: impl FnMut(String) + Send) -> Result<()> {
+        let bay = self.reach(row, &mut progress).await?;
+        // In the cluster, the bay's host does that itself.
+        if self.cluster_of(row.host).is_none()
+            && let Some(template) = template.clone().or_else(|| Some(self.bay(row)?.template))
+        {
             self.machine(row)?.ask(&HostTask::Prepare { template })?.done(&mut progress).await?;
         }
         bay.ask(&BayTask::Rebuild { template })?.done(progress).await
@@ -332,26 +536,34 @@ impl Bays {
 
     /// The bay as it is after that.
     pub async fn resize(&self, row: &Row, new: NewSize) -> Result<Bay> {
-        let Some(machine) = self.machines.lock().unwrap().get(&row.host).cloned() else {
+        let Some(most) = self.most(row.host) else {
             refuse!(SERVICE_UNAVAILABLE, "The bay's host {} isn't connected", row.host_name);
         };
-        let Some(now) = self.bay(row).and_then(|bay| bay.size) else { refuse!(CONFLICT, "The bay {} has no size", row.name) };
+        let now = row.wanted().size;
         let new = NewSize { memory: Some(new.memory.unwrap_or(now.memory)), processors: Some(new.processors.unwrap_or(now.processors)) };
-        let size = size(new, &machine)?;
-        let bay = self.host(row)?;
-        self.machine(row)?.ask(&HostTask::Resize { id: row.id.clone(), size })?.done(|_| ()).await?;
-        bay.ask(&BayTask::Resize(new))?.done(|_| ()).await?;
+        let size = size(new, most)?;
+        if self.cluster_of(row.host).is_none() {
+            let bay = self.host(row)?;
+            self.machine(row)?.ask(&HostTask::Resize { id: row.id.clone(), size })?.done(|_| ()).await?;
+            bay.ask(&BayTask::Resize(new))?.done(|_| ()).await?;
+        }
         let mut tx = self.db.begin().await?;
-        sqlx::query("update bays set memory = $1 where id = $2").bind(size.memory as i64).bind(&row.id).execute(&mut *tx).await?;
+        sqlx::query("update bays set memory = $1, processors = $2 where id = $3")
+            .bind(size.memory as i64)
+            .bind(i16::from(size.processors))
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
+        self.changed(row.owner);
         let row = self.find(row.owner, &row.name).await?;
         let Some(bay) = self.bay(&row) else { refuse!(BAD_GATEWAY, "The bay's host said nothing of it") };
         Ok(bay)
     }
 
     /// A connection to the bay, dialled by its host.
-    pub async fn connect(&self, row: &Row) -> Result<WebSocket> {
-        let host = self.host(row)?;
+    pub async fn connect(&self, row: &Row, mut progress: impl FnMut(String) + Send) -> Result<WebSocket> {
+        let host = self.reach(row, &mut progress).await?;
         let connection = secrets::token("connection")?;
         let (sender, receiver) = oneshot::channel();
         self.awaited.lock().unwrap().insert(connection.clone(), (row.id.clone(), sender));
@@ -377,19 +589,19 @@ impl Bays {
     }
 }
 
-/// What a VM on this machine gets.
-fn size(wanted: NewSize, machine: &Machine) -> Result<Size> {
-    let most = u8::try_from(machine.processors).unwrap_or(u8::MAX).min(64);
-    let memory = wanted.memory.unwrap_or(USUAL_SIZE.memory.min(machine.memory / 2));
-    let processors = wanted.processors.unwrap_or(USUAL_SIZE.processors.min(most));
-    if memory > machine.memory {
-        refuse!(BAD_REQUEST, "The host has only {} MB of memory", machine.memory >> 20);
+/// What a VM gets where it can have at most that.
+fn size(wanted: NewSize, most: Size) -> Result<Size> {
+    let most = Size { processors: most.processors.min(64), ..most };
+    let memory = wanted.memory.unwrap_or(USUAL_SIZE.memory.min(most.memory / 2));
+    let processors = wanted.processors.unwrap_or(USUAL_SIZE.processors.min(most.processors));
+    if memory > most.memory {
+        refuse!(BAD_REQUEST, "A bay can have only {} MB of memory there", most.memory >> 20);
     }
     if memory < LEAST_MEMORY {
         refuse!(BAD_REQUEST, "A VM needs at least {} MB of memory", LEAST_MEMORY >> 20);
     }
-    if processors == 0 || processors > most {
-        refuse!(BAD_REQUEST, "A VM can have 1 to {most} processors on the host");
+    if processors == 0 || processors > most.processors {
+        refuse!(BAD_REQUEST, "A VM can have 1 to {} processors there", most.processors);
     }
     Ok(Size { memory, processors })
 }

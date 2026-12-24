@@ -1,0 +1,84 @@
+# How people reach the server, as they type it. Required.
+address: ""
+
+# The images, from `deploy/build.sh`. Required, as there are no published ones yet.
+images:
+  server: ""
+  bay: ""
+  pullPolicy: IfNotPresent
+  # Names of secrets for the registry
+  pullSecrets: []
+
+database:
+  # A secret whose key `address` holds the Postgres database's, as in postgres://user:password@host/database
+  secret: ""
+  # Or a Postgres that comes with this chart. Its backups are up to you
+  own:
+    enabled: false
+    image: postgres:18-alpine
+    disk: 5Gi
+    storageClass: ""
+
+# People's connections have to be encrypted. Either an ingress does that, or the server itself with a certificate of yours.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # A secret with the certificate for `address`
+  tlsSecret: ""
+certificate:
+  # A secret of the type kubernetes.io/tls, for a server that is reached without an ingress
+  secret: ""
+service:
+  type: ClusterIP
+  annotations: {}
+
+# What bays get.
+bays:
+  # The volume of each bay
+  disk: 50Gi
+  storageClass: ""
+  # The most that a person can ask for
+  mostMemory: 16Gi
+  mostProcessors: 8
+  # What part of a bay's memory and processors is kept free for it on its node. With less, more bays fit on a node, but when they all
+  # need their memory at once, Kubernetes ends some.
+  requestedMemory: 0.25
+  requestedProcessors: 0.05
+  # More for the specification of their pods, such as nodeSelector or tolerations
+  pod: {}
+
+# How the pods of bays get /dev/kvm.
+kvm:
+  # The resource by which nodes hand it out. This is the one of the plugin below
+  resource: hangar.dev/kvm
+  # The groups that own /dev/kvm on nodes, unless everyone may use it there. `stat -c %g /dev/kvm` tells it
+  groups: []
+  # A small program on each node that hands it out. It is privileged, so it needs a namespace that allows that
+  plugin:
+    enabled: true
+    namespace: kube-system
+    image: ghcr.io/squat/generic-device-plugin@sha256:80bb979734d44e73c1a1905c93c9d84a41dcfd1713b71de16650c66188ae6d55
+    # How many bays a node can have at most
+    perNode: 100
+    nodeSelector: {}
+    tolerations: []
+
+# Bays reach the internet, the server and the cluster's DNS, and nothing else.
+networkPolicy:
+  enabled: true
+  # Has each pod check that it can't reach the cluster's API before its bay starts, as not every cluster enforces policies
+  check: true
+  # Private networks that bays may reach all the same, as in 10.1.0.0/16
+  allow: []
+
+# For the server itself.
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 1Gi
+nodeSelector: {}
+tolerations: []
+affinity: {}

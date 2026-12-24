@@ -1,0 +1,56 @@
+{{- if .Values.networkPolicy.enabled }}
+# Nobody connects to a bay's pod, and it only to the internet, the server and DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-bays
+  labels: {{- include "hangar.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hangar-bay
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/3
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - ::/127
+              - 64:ff9b::/96
+              - 64:ff9b:1::/48
+              - fc00::/7
+              - fe80::/10
+              - ff00::/8
+        {{- range .Values.networkPolicy.allow }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+    - to:
+        - podSelector:
+            matchLabels: {{- include "hangar.server" . | nindent 14 }}
+      ports:
+        - port: bays
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- end }}

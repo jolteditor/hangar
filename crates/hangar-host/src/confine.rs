@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
+use hangar_link::host::most_memory;
 use hangar_types::Size;
 
 use crate::machine::{Folders, Record};
@@ -185,11 +186,6 @@ fn property(name: &str, path: &Path) -> OsString {
     let mut property = OsString::from(name);
     property.push(path);
     property
-}
-
-/// The VM's memory, and what the programs need that run it.
-fn most_memory(size: Size) -> u64 {
-    size.memory + size.memory / 4 + (1 << 30)
 }
 
 fn memory(size: Size) -> String {

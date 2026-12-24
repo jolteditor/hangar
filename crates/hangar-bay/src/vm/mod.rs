@@ -6,6 +6,7 @@
 mod disk;
 pub mod machine;
 mod programs;
+pub use programs::download as download_programs;
 mod registry;
 mod template;
 

@@ -2,7 +2,6 @@
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{ErrorKind, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -291,15 +290,5 @@ pub fn prepare(common: &Path, template: &str) -> Result<()> {
         Ok(()) => Event::Done,
         Err(error) => Event::Failed(format!("{error:#}")),
     });
-    Ok(())
-}
-
-pub fn probe(address: SocketAddr) -> Result<()> {
-    if TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok() {
-        bail!("{address} can be connected to");
-    }
-    if TcpListener::bind("0.0.0.0:0").is_ok() {
-        bail!("ports can be listened on");
-    }
     Ok(())
 }

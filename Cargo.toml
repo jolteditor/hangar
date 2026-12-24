@@ -18,6 +18,7 @@ hangar-types = { path = "crates/hangar-types" }
 anyhow = "1"
 argon2 = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 env_logger = { version = "0.11", default-features = false }
 flate2 = "1"
@@ -29,6 +30,7 @@ nix = "0.32"
 prost = "0.14"
 prost-types = "0.14"
 protox = "0.10"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 ruzstd = "0.9"

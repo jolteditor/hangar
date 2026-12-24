@@ -36,6 +36,16 @@ impl Hosts {
         Ok(rows.into_iter().map(host).collect())
     }
 
+    /// The ID of the Kubernetes cluster that the server runs in, as a host.
+    pub async fn cluster(&self) -> Result<i64> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("insert into hosts (name, is_cluster) values ('kubernetes', true) on conflict do nothing").execute(&mut *tx).await?;
+        let found: Option<(i64,)> = sqlx::query_as("select id from hosts where is_cluster").fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        let Some((id,)) = found else { refuse!(CONFLICT, "There is a machine named kubernetes. Remove it first") };
+        Ok(id)
+    }
+
     /// Lets a machine join under this name. If one has already, another code lets it do so again, as after it was set up anew.
     pub async fn add(&self, name: &str) -> Result<Code> {
         let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
@@ -44,15 +54,16 @@ impl Hosts {
         }
         let code = secrets::code()?;
         let mut tx = self.db.begin().await?;
-        let (expires,): (i64,) = sqlx::query_as(
+        let added: Option<(i64,)> = sqlx::query_as(
             "insert into hosts (name, code, code_expires) values ($1, $2, now() + interval '1 day')
-             on conflict (name) do update set code = excluded.code, code_expires = excluded.code_expires
+             on conflict (name) do update set code = excluded.code, code_expires = excluded.code_expires where not hosts.is_cluster
              returning extract(epoch from code_expires)::bigint",
         )
         .bind(name)
         .bind(secrets::hash(&code))
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some((expires,)) = added else { refuse!(CONFLICT, "The name {name} is taken by the cluster that the server runs in") };
         tx.commit().await?;
         Ok(Code { code, expires: expires as u64 })
     }
@@ -93,9 +104,12 @@ impl Hosts {
     /// The host's ID, once it is gone.
     pub async fn remove(&self, name: &str) -> Result<i64> {
         let mut tx = self.db.begin().await?;
-        let found: Option<(i64,)> =
-            sqlx::query_as("select id from hosts where name = $1 for update").bind(name).fetch_optional(&mut *tx).await?;
-        let Some((id,)) = found else { refuse!(NOT_FOUND, "There is no host named {name}") };
+        let found: Option<(i64, bool)> =
+            sqlx::query_as("select id, is_cluster from hosts where name = $1 for update").bind(name).fetch_optional(&mut *tx).await?;
+        let Some((id, is_cluster)) = found else { refuse!(NOT_FOUND, "There is no host named {name}") };
+        if is_cluster {
+            refuse!(CONFLICT, "{name} is the cluster that the server runs in");
+        }
         let (bays,): (i64,) =
             sqlx::query_as("select count(*) from bays where host = $1 and state <> 'removing'").bind(id).fetch_one(&mut *tx).await?;
         if bays > 0 {
