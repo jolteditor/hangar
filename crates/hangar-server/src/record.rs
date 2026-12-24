@@ -60,18 +60,25 @@ impl Record {
         Self { db, days }
     }
 
+    pub fn days(&self) -> u32 {
+        self.days
+    }
+
     /// The newest first.
     pub async fn find(&self, search: &Search) -> Result<Vec<Entry>> {
+        let actions: Option<Vec<_>> = search.action.as_ref().map(|actions| actions.split(',').map(str::trim).collect());
         let mut tx = self.db.begin().await?;
         let rows: Vec<Row> = sqlx::query_as(
             "select id, extract(epoch from time)::bigint as time, who, address, action, about, details from record
-             where ($1 is null or id < $1) and ($2 is null or who = $2) and ($3 is null or about = $3) and ($4 is null or action = $4)
+             where ($1 is null or id < $1) and ($2 is null or who = $2) and ($3 is null or about = $3) and ($4 is null or exists (
+                 select from unnest($4) wanted where action = wanted or wanted like '%*' and starts_with(action, rtrim(wanted, '*'))
+             ))
              order by id desc limit $5",
         )
         .bind(search.before.map(|id| id as i64))
         .bind(&search.who)
         .bind(&search.about)
-        .bind(&search.action)
+        .bind(actions)
         .bind(i64::from(search.limit.unwrap_or(100).min(MOST)))
         .fetch_all(&mut *tx)
         .await?;

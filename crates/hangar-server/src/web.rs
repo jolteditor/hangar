@@ -8,30 +8,34 @@ use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::map_response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use hangar_link::host::{BAY, CONNECTIONS, FromHost, HOST, Join, Joined};
 use hangar_types::api::{
-    Backup, BeginSignIn, ChangeHost, ChangeLimits, ChangePassword, ChangePerson, ChangeTeam, Code, Entry, Event, Everything, Failure,
-    FinishSignIn, GoTo, Host, LimitsOf, MoveBay, NewBay, NewHost, NewPerson, NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild,
-    Redeem, Restore, Search, Session, SetTemplate, SignIn, SignOut, Team, Ways,
+    About, Backup, BeginSignIn, ChangeHost, ChangeLimits, ChangePassword, ChangePerson, ChangeTeam, Changed, Code, Entry, Event,
+    Everything, Failure, FinishSignIn, GoTo, Host, LimitsOf, MoveBay, NewBay, NewHost, NewPerson, NewSize, NewTeam, Opening, OwnLimits,
+    OwnedBay, PATH, Person, Rebuild, Redeem, Restore, Search, Session, SetTemplate, SignIn, SignOut, Team, Ways,
 };
 use hangar_types::{Bay, Template};
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::time::{interval, sleep};
+use tokio::time::{Interval, interval, sleep};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::bays::{Bays, Dialler, Origin, Owner};
+use crate::browser::{self, Browsers};
 use crate::error::{Error, Result, refuse};
 use crate::hosts::Hosts;
 use crate::hub::join;
 use crate::limits::Limits;
 use crate::listen::Client;
 use crate::metrics;
-use crate::oidc::{Answer, Next, RETURN};
+use crate::oidc::RETURN;
 use crate::people::{Caller, People};
 use crate::record::Record;
 use crate::teams::Teams;
@@ -54,11 +58,12 @@ pub struct App {
     pub limits: Limits,
     pub templates: Templates,
     pub bays: Bays,
+    pub browsers: Browsers,
     /// Whether requests come from a proxy, which says for whom.
     pub has_proxy: bool,
 }
 
-type Shared = State<Arc<App>>;
+pub type Shared = State<Arc<App>>;
 
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
@@ -69,8 +74,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sign-out", post(sign_out))
         .route("/me", get(me))
         .route("/me/password", put(change_password))
+        .route("/me/limits", get(own_limits))
+        .route("/server", get(about))
+        .route("/changes", get(changes))
+        .route("/own-bays", get(own_bays))
         .route("/bays", get(bays).post(create_bay))
-        .route("/bays/watch", get(watch_bays))
+        // A bay may have this name too.
+        .route("/bays/watch", get(watch_bays).delete(async |app, caller| remove_bay(app, caller, Path("watch".into())).await))
         .route("/bays/{name}", delete(remove_bay))
         .route("/bays/{name}/start", post(start_bay))
         .route("/bays/{name}/stop", post(stop_bay))
@@ -100,9 +110,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/all-backups", get(all_backups))
         .route("/all-backups/{id}", delete(remove_any_backup))
         .route("/all-backups/{id}/restore", post(restore_any_backup))
-        .merge(for_hosts());
-    let browsers = Router::new().route(RETURN, get(return_from_provider));
-    Router::new().route("/health", get(|| async { "ok" })).merge(browsers).nest(PATH, api).fallback(unknown).with_state(app)
+        .merge(browser::for_sessions())
+        .merge(for_hosts())
+        .fallback(unknown)
+        .layer(map_response(keep_nowhere));
+    let pages = Router::new().route(RETURN, get(browser::return_from_provider)).fallback(browser::file);
+    Router::new().route("/health", get(|| async { "ok" })).merge(pages).nest(PATH, api).with_state(app)
 }
 
 /// Only what a company's own monitoring reads.
@@ -123,7 +136,13 @@ fn for_hosts() -> Router<Arc<App>> {
         .route(&format!("{CONNECTIONS}{{id}}"), get(host_connected))
 }
 
-async fn unknown() -> Response {
+/// Browsers would otherwise keep answers, for whoever uses the computer next.
+async fn keep_nowhere(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn unknown() -> Response {
     (StatusCode::NOT_FOUND, Json(Failure { error: "This server doesn't know this request. It may be of an earlier version".into() }))
         .into_response()
 }
@@ -140,7 +159,24 @@ impl FromRequestParts<Arc<App>> for Caller {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self> {
         let From(address) = From::from_request_parts(parts, app).await.unwrap_or_else(|never| match never {});
-        app.people.caller(token(&parts.headers)?, address).await
+        let in_cookie = if parts.headers.contains_key(header::AUTHORIZATION) { None } else { app.browsers.token(parts)? };
+        let token = match &in_cookie {
+            Some(token) => token,
+            None => token(&parts.headers)?,
+        };
+        app.people.caller(token, address).await
+    }
+}
+
+/// A caller that is no browser. So a page that someone else has got to can't use its person's session to get into bays.
+struct Program(Caller);
+
+impl FromRequestParts<Arc<App>> for Program {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self> {
+        token(&parts.headers)?;
+        Caller::from_request_parts(parts, app).await.map(Self)
     }
 }
 
@@ -160,7 +196,7 @@ impl FromRequestParts<Arc<App>> for Admin {
 }
 
 /// Where a request comes from.
-struct From(String);
+pub struct From(pub String);
 
 impl FromRequestParts<Arc<App>> for From {
     type Rejection = Infallible;
@@ -197,44 +233,32 @@ async fn finish_sign_in(State(app): Shared, From(address): From, Json(finish): J
     Ok(Json(app.people.finish(finish, &address).await?))
 }
 
-/// The one page that people see. The command that they ran does the rest.
-async fn return_from_provider(State(app): Shared, Query(answer): Query<Answer>) -> Response {
-    let (status, text) = match app.people.take_back(answer).await {
-        Ok(Next { port: Some(port), code, .. }) => return Redirect::to(&format!("http://127.0.0.1:{port}/?code={code}")).into_response(),
-        Ok(Next { port: None, computer, code }) => {
-            let ask = format!("On {}, <code>hangar login</code> asks for this code:", escape(&computer));
-            let warn = "Give it to nobody. If you didn't run that command yourself, close this page.";
-            (StatusCode::OK, format!("<p>{ask}</p><p><strong><code>{code}</code></strong></p><p>{warn}</p>"))
-        }
-        Err(error) => (StatusCode::BAD_REQUEST, format!("<p>{}</p>", escape(&error.text()))),
-    };
-    let page = format!(
-        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'><title>Hangar</title>
-<style>:root {{ color-scheme: light dark }} body {{ font: 1rem/1.5 system-ui, sans-serif; max-width: 34rem; margin: 15vh auto; padding: 0 1rem }}
-strong {{ font-size: 1.3rem }}</style><h1>Hangar</h1>{text}</html>"
-    );
-    let headers = [
-        (header::CACHE_CONTROL, "no-store"),
-        (header::REFERRER_POLICY, "no-referrer"),
-        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"),
-    ];
-    (status, headers, Html(page)).into_response()
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
 async fn redeem(State(app): Shared, From(address): From, Json(body): Json<Redeem>) -> Result<Json<Session>> {
     Ok(Json(app.people.redeem(&body.code, body.password, &body.computer, &address).await?))
 }
 
-async fn sign_out(State(app): Shared, caller: Caller, Json(body): Json<SignOut>) -> Result<Json<()>> {
-    Ok(Json(app.people.sign_out(&caller, body.everywhere).await?))
+async fn sign_out(State(app): Shared, caller: Caller, Json(body): Json<SignOut>) -> Result<impl IntoResponse> {
+    app.people.sign_out(&caller, body.everywhere).await?;
+    Ok((app.browsers.forget(), Json(())))
 }
 
 async fn me(State(app): Shared, caller: Caller) -> Result<Json<Person>> {
     Ok(Json(app.people.get(caller.id).await?))
+}
+
+async fn own_limits(State(app): Shared, caller: Caller) -> Result<Json<OwnLimits>> {
+    Ok(Json(app.limits.of(caller.id).await?))
+}
+
+async fn about(State(app): Shared, _: Caller) -> Result<Json<About>> {
+    Ok(Json(About {
+        version: env!("CARGO_PKG_VERSION").into(),
+        types: app.bays.types().to_vec(),
+        only_named_templates: app.templates.has_only_named(),
+        sizes: app.bays.sizes().await?,
+        backups: app.bays.backup_rules(),
+        keep_record: app.record.days(),
+    }))
 }
 
 async fn change_password(State(app): Shared, caller: Caller, Json(body): Json<ChangePassword>) -> Result<Json<()>> {
@@ -243,6 +267,57 @@ async fn change_password(State(app): Shared, caller: Caller, Json(body): Json<Ch
 
 async fn bays(State(app): Shared, caller: Caller) -> Result<Json<Everything>> {
     Ok(Json(app.bays.everything_now(caller.id).await?))
+}
+
+async fn own_bays(State(app): Shared, caller: Caller) -> Result<Json<Vec<OwnedBay>>> {
+    Ok(Json(app.bays.owned_by(Some(caller.id)).await?))
+}
+
+type ToClient = SplitSink<WebSocket, Message>;
+
+/// Waits for a change to the bays of this person, or of anyone if none is given. Returns false if the client is gone.
+async fn has_changed(changes: &mut broadcast::Receiver<i64>, person: Option<i64>, ping: &mut Interval, to_client: &mut ToClient) -> bool {
+    loop {
+        tokio::select! {
+            change = changes.recv() => {
+                if change.is_ok_and(|changed| person.is_some_and(|person| person != changed)) {
+                    continue;
+                }
+                sleep(TIME_TO_GATHER).await;
+                return true;
+            }
+            _ = ping.tick() => {
+                if to_client.send(Message::Ping(Bytes::new())).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+async fn changes(State(app): Shared, caller: Caller, socket: WebSocketUpgrade) -> Response {
+    socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |socket| {
+        let (mut to_client, mut from_client) = socket.split();
+        let telling = async {
+            let mut changes = app.bays.changes();
+            let mut ping = interval(PING);
+            let person = (!caller.is_admin).then_some(caller.id);
+            loop {
+                // Those that came while it waited are in this one.
+                changes = changes.resubscribe();
+                let text = serde_json::to_string(&Changed::Bays).unwrap_or_default();
+                if to_client.send(Message::text(text)).await.is_err() || !has_changed(&mut changes, person, &mut ping, &mut to_client).await
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = telling => {}
+            () = async { while let Some(Ok(_)) = from_client.next().await {} } => {}
+            () = app.people.session_ends(&caller) => {}
+        }
+    })
 }
 
 async fn watch_bays(State(app): Shared, caller: Caller, socket: WebSocketUpgrade) -> Response {
@@ -261,21 +336,8 @@ async fn watch_bays(State(app): Shared, caller: Caller, socket: WebSocketUpgrade
                     }
                     last = Some(everything);
                 }
-                loop {
-                    tokio::select! {
-                        change = changes.recv() => {
-                            if change.is_ok_and(|person| person != caller.id) {
-                                continue;
-                            }
-                            sleep(TIME_TO_GATHER).await;
-                            break;
-                        }
-                        _ = ping.tick() => {
-                            if to_client.send(Message::Ping(Bytes::new())).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
+                if !has_changed(&mut changes, Some(caller.id), &mut ping, &mut to_client).await {
+                    return;
                 }
             }
         };
@@ -387,7 +449,7 @@ async fn remove_bay(State(app): Shared, caller: Caller, Path(name): Path<String>
     Ok(Json(app.bays.remove(&caller.actor(), &app.bays.find(caller.id, &name).await?).await?))
 }
 
-async fn connect_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, socket: WebSocketUpgrade) -> Result<Response> {
+async fn connect_bay(State(app): Shared, Program(caller): Program, Path(name): Path<String>, socket: WebSocketUpgrade) -> Result<Response> {
     let row = app.bays.find(caller.id, &name).await?;
     Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |mut client| {
         let (sender, mut progress) = unbounded_channel();
@@ -500,7 +562,7 @@ async fn remove_host(State(app): Shared, Admin(by): Admin, Path(name): Path<Stri
 }
 
 async fn all_bays(State(app): Shared, _: Admin) -> Result<Json<Vec<OwnedBay>>> {
-    Ok(Json(app.bays.all().await?))
+    Ok(Json(app.bays.owned_by(None).await?))
 }
 
 async fn record(State(app): Shared, _: Admin, Query(search): Query<Search>) -> Result<Json<Vec<Entry>>> {

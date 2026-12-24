@@ -2,7 +2,7 @@
 //! confined, and that in `confined` one that is. Hangar's other parts have to be built first, as for the tests of `hangar`:
 //!
 //! ```sh
-//! cargo build && cargo test -p hangar-server -- --ignored    # or only `people::`, `company::` or `bays::`
+//! cargo build && cargo test -p hangar-server -- --ignored    # or only `people::`, `browsers::`, `company::` or `bays::`
 //! cargo test -p hangar-server --config 'target."cfg(unix)".runner="sudo"' -- --ignored confined::    # Linux only
 //! HANGAR_TEST_CLUSTER=values.yaml cargo test -p hangar-server -- --ignored cluster::
 //! ```
@@ -10,6 +10,7 @@
 //! The last one installs the Helm chart with these values in the cluster that `kubectl` is set up for. They name the images at least.
 //! Without them, that test does nothing.
 
+mod pretend;
 mod provider;
 
 use std::fs::{self, File};
@@ -23,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use provider::Provider;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -139,6 +140,14 @@ impl Server {
         let changed =
             Command::new("docker").args(["exec", container, "psql", "--username", "postgres", name, "--command", change]).output();
         assert!(changed.unwrap().status.success());
+    }
+
+    /// The only value that this finds in the database.
+    fn query(&self, query: &str) -> String {
+        let name = self.database.rsplit('/').next().unwrap();
+        let mut command = Command::new("docker");
+        command.args(["exec", &CONTAINER.get().unwrap().0, "psql", "--username", "postgres", name, "--tuples-only", "--no-align"]);
+        text(&command.args(["--command", query]).output().unwrap().stdout).trim().to_owned()
     }
 
     fn end(&mut self) {
@@ -266,6 +275,79 @@ impl Person {
         let list = self.json(arguments);
         list.as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect()
     }
+}
+
+/// A browser with the server's own pages.
+struct Browser {
+    folder: TempDir,
+    address: String,
+}
+
+/// What it was answered.
+struct Answer {
+    status: u16,
+    headers: String,
+    text: String,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or_else(|_| panic!("{} {}", self.status, self.text))
+    }
+}
+
+impl Browser {
+    fn new(server: &Server) -> Self {
+        Self { folder: tempfile::tempdir_in(server.folder.path()).unwrap(), address: server.address() }
+    }
+
+    /// Sends a request with these headers, besides the cookies that it has.
+    fn send(&self, method: &str, path: &str, body: Option<Value>, headers: &[&str]) -> Answer {
+        let cookies = self.folder.path().join("cookies");
+        let mut command = Command::new("curl");
+        // One that is answered with a WebSocket goes on.
+        command.args(["--silent", "--include", "--no-buffer", "--max-time", "5", "--request", method]);
+        command.arg("--cookie").arg(&cookies).arg("--cookie-jar").arg(&cookies);
+        for header in headers {
+            command.args(["--header", header]);
+        }
+        if let Some(body) = body {
+            command.args(["--header", "Content-Type: application/json", "--data", &body.to_string()]);
+        }
+        let output = text(&command.arg(format!("{}{path}", self.address)).output().unwrap().stdout);
+        let (headers, text) = output.split_once("\r\n\r\n").unwrap();
+        let status = headers.split(' ').nth(1).unwrap().parse().unwrap();
+        Answer { status, headers: headers.to_lowercase(), text: text.to_owned() }
+    }
+
+    fn ask(&self, method: &str, path: &str, body: Option<Value>) -> Answer {
+        self.send(method, &format!("/api/v1{path}"), body, &["Sec-Fetch-Site: same-origin"])
+    }
+
+    fn sign_in(&self, name: &str, password: &str) -> Answer {
+        self.ask("POST", "/browser/sign-in", Some(json!({"name": name, "password": password, "computer": "A browser"})))
+    }
+
+    /// The name of who is signed in.
+    fn person(&self) -> Option<String> {
+        let answer = self.ask("GET", "/me", None);
+        (answer.status == 200).then(|| answer.json()["name"].as_str().unwrap().to_owned())
+    }
+
+    /// Goes to the company's provider and back, and says where that led.
+    fn sign_in_with_provider(&self, begin: Value) -> Answer {
+        let begun = self.ask("POST", "/browser/sign-in/provider", Some(begin));
+        assert_eq!(begun.status, 200, "{}", begun.text);
+        let address = way_back(&begun);
+        self.send("GET", address.strip_prefix(&self.address).unwrap(), None, &["Sec-Fetch-Site: cross-site"])
+    }
+}
+
+/// Where the provider sends the browser that begins to sign in so.
+fn way_back(begun: &Answer) -> String {
+    let mut command = Command::new("curl");
+    command.args(["--silent", "--output", "/dev/null", "--write-out", "%{redirect_url}", begun.json()["address"].as_str().unwrap()]);
+    text(&command.output().unwrap().stdout)
 }
 
 /// What the record says, as `who action about`.
@@ -688,6 +770,244 @@ mod people {
         assert_eq!(admin.json(&["admin", "host", "list", "--json"])[0]["is_connected"], false);
         admin.succeed(&["admin", "host", "remove", "box"]);
         assert_eq!(admin.names(&["admin", "host", "list", "--json"]), [""; 0]);
+    }
+}
+
+mod browsers {
+    use hangar_link::host::{Join, Joined, Machine};
+    use pretend::Look;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_session_is_a_cookie_that_no_page_can_read() {
+        let server = Server::start();
+        server.admin();
+        let browser = Browser::new(&server);
+        assert_eq!(browser.sign_in("admin", "wrong").status, 401);
+        assert_eq!(browser.person(), None);
+        let answer = browser.sign_in("Admin ", PASSWORD);
+        assert_eq!((answer.status, &answer.json()["name"]), (200, &json!("admin")));
+        assert!(!answer.text.contains("hangar-session"));
+        let cookie = answer.headers.lines().find(|line| line.starts_with("set-cookie: hangar-session=")).unwrap();
+        assert!(cookie.contains("; httponly; samesite=strict") && !cookie.contains("secure"));
+        assert!(answer.headers.contains("cache-control: no-store"));
+        assert_eq!(browser.person().as_deref(), Some("admin"));
+
+        // Another one of the same person goes on when this one signs out.
+        let other = Browser::new(&server);
+        other.sign_in("admin", PASSWORD);
+        assert_eq!(browser.ask("POST", "/sign-out", Some(json!({"everywhere": false}))).status, 200);
+        assert_eq!((browser.person(), other.person().as_deref()), (None, Some("admin")));
+        assert!(!fs::read_to_string(browser.folder.path().join("cookies")).unwrap().contains("hangar-session"));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn cookies_need_https_where_the_server_has_it() {
+        let server = Server::start_with(&["--proxy"]);
+        server.admin();
+        let answer = Browser::new(&server).sign_in("admin", PASSWORD);
+        let cookie = answer.headers.lines().find(|line| line.starts_with("set-cookie: ")).unwrap();
+        assert!(cookie.starts_with("set-cookie: __host-hangar-session=") && cookie.contains("; path=/;") && cookie.ends_with("; secure"));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn other_sites_cannot_use_a_session() {
+        let server = Server::start_with(&["--address", "https://hangar.example.com"]);
+        server.admin();
+        // The address says that browsers use HTTPS, so what they have for the server is named otherwise.
+        let browser = Browser::new(&server);
+        let answer = browser.sign_in("admin", PASSWORD);
+        let cookie = answer.headers.lines().find_map(|line| line.strip_prefix("set-cookie: __host-")).unwrap().split(';').next().unwrap();
+        let cookie = format!("Cookie: __Host-{cookie}");
+        let own = format!("Origin: {}", server.address());
+        let send = |method: &str, path: &str, headers: &[&str]| {
+            let body = (method == "POST").then(|| json!({"name": "ben"}));
+            browser.send(method, &format!("/api/v1{path}"), body, &[&[&*cookie], headers].concat()).status
+        };
+        assert_eq!(send("POST", "/people", &["Sec-Fetch-Site: cross-site", &own]), 403);
+        assert_eq!(send("POST", "/people", &["Sec-Fetch-Site: same-site"]), 403);
+        assert_eq!(send("POST", "/people", &["Origin: https://other.example.com"]), 403);
+        assert_eq!(send("POST", "/people", &["Origin: null"]), 403);
+        assert_eq!(send("POST", "/people", &[]), 403);
+        assert_eq!(send("GET", "/people", &["Origin: https://other.example.com"]), 403);
+        assert_eq!(send("GET", "/people", &[]), 200);
+        assert_eq!(send("GET", "/people", &[&own]), 200);
+        assert_eq!(send("GET", "/people", &["Origin: https://hangar.example.com"]), 200);
+        assert_eq!(send("POST", "/people", &["Sec-Fetch-Site: same-origin"]), 200);
+        // Signing someone in as someone else is refused too.
+        let sign_in = json!({"name": "admin", "password": PASSWORD, "computer": ""});
+        let path = "/api/v1/browser/sign-in";
+        assert_eq!(browser.send("POST", path, Some(sign_in), &["Sec-Fetch-Site: cross-site"]).status, 403);
+
+        let upgrade = [
+            "Connection: Upgrade",
+            "Upgrade: websocket",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Origin: https://other.example.com",
+        ];
+        assert_eq!(send("GET", "/changes", &upgrade), 403);
+        let with_own = [&upgrade[..4], &[&own]].concat();
+        assert_eq!(send("GET", "/changes", &with_own), 101);
+        // No page gets into bays, not even one of the server's own.
+        assert_eq!(send("GET", "/bays/work/connection", &with_own), 401);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_code_works_in_a_browser() {
+        let server = Server::start();
+        let admin = server.admin();
+        let added = code(&admin.succeed(&["admin", "user", "add", "ana"]));
+        let browser = Browser::new(&server);
+        let redeem = |password: &str| {
+            browser.ask("POST", "/browser/sign-in/code", Some(json!({"code": added, "password": password, "computer": "A browser"})))
+        };
+        assert!(redeem("short").json()["error"].as_str().unwrap().contains("15 characters"));
+        assert_eq!(redeem(PASSWORD).status, 200);
+        assert_eq!(browser.person().as_deref(), Some("ana"));
+        assert_eq!(redeem(PASSWORD).status, 401);
+        assert_eq!(browser.ask("GET", "/people", None).status, 403);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn people_sign_in_with_their_companys_accounts() {
+        let provider = Provider::start();
+        let server = Server::start_for(&provider, &["--oidc-add-people"]);
+        let admin = server.admin();
+        provider.is("1", "ana", &[]);
+        let sign_in = json!({"computer": "A browser"});
+        let browser = Browser::new(&server);
+        let answer = browser.sign_in_with_provider(sign_in.clone());
+        assert_eq!(answer.status, 303);
+        assert!(answer.headers.contains("location: /\r\n"));
+        assert_eq!(browser.person().as_deref(), Some("ana"));
+
+        // Someone who is sent the way back of another person's sign-in isn't signed in by it.
+        let back = way_back(&browser.ask("POST", "/browser/sign-in/provider", Some(sign_in.clone())));
+        let other = Browser::new(&server);
+        let answer = other.send("GET", back.strip_prefix(&server.address()).unwrap(), None, &[]);
+        assert_eq!((answer.status, other.person()), (400, None));
+        assert!(answer.text.contains("The code is wrong"));
+
+        // Who has a password links the account.
+        server.person(&admin, "ben");
+        provider.is("2", "ben", &[]);
+        let ben = Browser::new(&server);
+        assert!(ben.sign_in_with_provider(sign_in.clone()).text.contains("isn't linked to Example"));
+        let link = json!({"computer": "A browser", "link": true});
+        assert_eq!(ben.ask("POST", "/browser/sign-in/provider", Some(link.clone())).status, 401);
+        ben.sign_in("ben", PASSWORD);
+        assert!(ben.sign_in_with_provider(link).headers.contains("location: /account\r\n"));
+        assert_eq!(ben.ask("GET", "/me", None).json()["has_provider"], true);
+        assert_eq!(server.query("select count(*) from sessions join people on people.id = person where name = 'ben'"), "2");
+
+        // Or uses the code of an administrator.
+        let added = code(&admin.succeed(&["admin", "user", "add", "cleo"]));
+        provider.is("3", "someone", &[]);
+        let cleo = Browser::new(&server);
+        cleo.sign_in_with_provider(json!({"computer": "A browser", "code": added}));
+        assert_eq!(cleo.person().as_deref(), Some("cleo"));
+
+        provider.refuse();
+        let answer = cleo.sign_in_with_provider(sign_in);
+        assert!(answer.text.contains("Example didn't let you sign in: You are not assigned"));
+    }
+
+    fn look(_: &str, _: &str) -> Look {
+        let environments = vec![("main".into(), "~/code".into(), true), ("old".into(), "~/old".into(), false)];
+        Look { memory: 0.25, processors: 0.5, disk: 7 << 30, environments, created: None }
+    }
+
+    /// Adds a host that only says that it has bays, until the test ends.
+    fn pretend(server: &Server, admin: &Person, name: &str) -> tokio::runtime::Runtime {
+        let output = admin.succeed(&["admin", "host", "add", name]);
+        let code = output.split(&server.address()).nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+        let Joined { token, .. } =
+            hangar_link::Server::new(&server.address(), None).unwrap().ask("POST", "/hosts/join", &Join { code }).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let machine = Machine { architecture: "x86_64".into(), memory: 64 << 30, processors: 16, disk: Some(1 << 40) };
+        runtime.spawn(pretend::host(server.address(), token, machine, look));
+        wait_until("the host is connected", || {
+            let hosts = admin.json(&["admin", "host", "list", "--json"]);
+            hosts.as_array().unwrap().iter().any(|host| host["name"] == name && host["is_connected"] == true)
+        });
+        runtime
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn pages_learn_what_there_is() {
+        let backups = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let server = Server::start_with(&["--backups", backups.path().to_str().unwrap(), "--keep-backups", "3"]);
+        let admin = server.admin();
+        server.person(&admin, "ana");
+        admin.succeed(&["admin", "team", "add", "core"]);
+        admin.succeed(&["admin", "user", "team", "ana", "core"]);
+        admin.succeed(&["admin", "limit", "set", "--bays", "3", "--memory", "48G", "--unused", "8h"]);
+        admin.succeed(&["admin", "limit", "set", "--user", "ana", "--memory", "32G"]);
+        admin.succeed(&["admin", "limit", "set", "--team", "core", "--cpus", "20"]);
+        let browser = Browser::new(&server);
+        browser.sign_in("ana", PASSWORD);
+
+        let about = browser.ask("GET", "/server", None).json();
+        assert_eq!((&about["types"], &about["sizes"]), (&json!(["vm"]), &Value::Null));
+        assert_eq!(about["backups"], json!({"every": 24, "kept": 3, "kept_of_deleted": 30}));
+        let _host = pretend(&server, &admin, "north");
+        let about = browser.ask("GET", "/server", None).json();
+        let gigabytes = |size: &Value| (size["memory"].as_u64().unwrap() >> 30, size["processors"].as_u64().unwrap());
+        assert_eq!((gigabytes(&about["sizes"]["usual"]), gigabytes(&about["sizes"]["most"])), ((4, 4), (64, 16)));
+
+        let events = browser.ask("POST", "/bays", Some(json!({"name": "watch", "type": "vm", "template": "ubuntu"}))).text;
+        assert!(events.contains("Downloading ubuntu") && events.trim().ends_with("\"done\""), "{events}");
+        let bay = || browser.ask("GET", "/own-bays", None).json()[0].clone();
+        wait_until("it was measured twice", || bay()["used"]["processors"].is_f64());
+        let bay = bay();
+        assert_eq!((&bay["owner"], &bay["host"], &bay["name"]), (&json!("ana"), &json!("north"), &json!("watch")));
+        assert_eq!((&bay["used"]["memory"], &bay["used"]["disk"]), (&json!(1_u64 << 30), &json!(7_u64 << 30)));
+        assert!((1.5..2.5).contains(&bay["used"]["processors"].as_f64().unwrap()));
+        assert_eq!(gigabytes(&bay["most"]), (64, 16));
+
+        let limits = browser.ask("GET", "/me/limits", None).json();
+        let person = &limits["person"];
+        assert_eq!((&person["limits"]["bays"], &person["limits"]["memory"]), (&json!(3), &json!(32_u64 << 30)));
+        assert_eq!((&person["limits"]["unused"], &person["used"]["memory"]), (&json!(8 * 60 * 60), &json!(4_u64 << 30)));
+        assert_eq!((&limits["team"]["whom"], &limits["team"]["limits"]["processors"]), (&json!({"team": "core"}), &json!(20)));
+
+        assert!(browser.ask("POST", "/bays/watch/backup", Some(Value::Null)).text.trim().ends_with("\"done\""));
+        assert_eq!(browser.ask("GET", "/backups", None).json()[0]["bay"], "watch");
+        assert!(browser.ask("POST", "/bays/watch/stop", Some(Value::Null)).text.trim().ends_with("\"done\""));
+        let stopped = browser.ask("GET", "/own-bays", None).json()[0]["used"].clone();
+        assert_eq!(stopped, json!({"processors": null, "memory": null, "disk": 7_u64 << 30}));
+        // Its name is also a part of the API.
+        assert_eq!(browser.ask("DELETE", "/bays/watch", None).status, 200);
+        assert_eq!(browser.ask("GET", "/own-bays", None).json(), json!([]));
+
+        let found = |action: &str| {
+            let entries = record(&admin, &["--about", "ana/watch", "--action", action]);
+            entries.iter().map(|entry| entry.split(' ').nth(1).unwrap().to_owned()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(found("bay.*"), "bay.create bay.backup bay.stop bay.remove");
+        assert_eq!(found("bay.stop, bay.create"), "bay.create bay.stop");
+        assert_eq!(found("bay"), "");
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn addresses_of_pages_are_pages() {
+        let server = Server::start();
+        let browser = Browser::new(&server);
+        let page = browser.send("GET", "/hosts/north-1", None, &[]);
+        assert!(page.headers.contains("content-type: text/html") && page.headers.contains("frame-ancestors 'none'"));
+        assert_eq!(browser.send("GET", "/assets/none.js", None, &[]).status, 404);
+        // Programs get what they can read.
+        assert!(browser.send("GET", "/api/v1/none", None, &[]).json()["error"].is_string());
+        assert!(browser.send("POST", "/none", None, &[]).json()["error"].is_string());
     }
 }
 

@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hangar_types::api::{BeginSignIn, FinishSignIn, Session as NewSession, Ways};
+use hangar_types::api::{BeginSignIn, BrowserSignIn, FinishSignIn, Session as NewSession, Ways};
 use tokio::time::sleep;
 
 use super::{COLUMNS, Caller, FREE_FOR_ADDRESS, People, Row, check_name, lock_admins, new_session};
 use crate::db::Transaction;
 use crate::error::{Result, refuse};
-use crate::oidc::{Answer, Begun, Found, Link, Next, Provider, Session, Who};
+use crate::oidc::{Answer, Begun, Found, Link, Next, Place, Provider, Session, Who};
 use crate::record::{Actor, note};
 use crate::secrets;
 
@@ -31,10 +31,24 @@ impl People {
 
     /// Where the person has to go with a browser. If there is a caller, it is to be for their account.
     pub async fn begin(&self, begin: BeginSignIn, caller: Option<Caller>, address: &str) -> Result<String> {
+        let Some(challenge) = decode_hex(&begin.challenge) else { refuse!(BAD_REQUEST, "The challenge is no hash") };
+        let link = caller.map(|caller| Link { person: caller.id, code: None, session: None });
+        let place = begin.port.map_or(Place::Page, Place::Port);
+        self.go(Begun { challenge, place, computer: begin.computer, link }, begin.code, address).await
+    }
+
+    /// The same for the server's own pages. Also tells the secret, which the browser has to bring back.
+    pub async fn begin_in_browser(&self, begin: BrowserSignIn, caller: Option<Caller>, address: &str) -> Result<(String, String)> {
+        let verifier = secrets::token("sign-in")?;
+        let link = caller.map(|caller| Link { person: caller.id, code: None, session: Some(caller.session) });
+        let begun = Begun { challenge: secrets::hash(&verifier), place: Place::Browser, computer: begin.computer, link };
+        Ok((self.go(begun, begin.code, address).await?, verifier))
+    }
+
+    async fn go(&self, mut begun: Begun, code: Option<String>, address: &str) -> Result<String> {
         let provider = self.provider()?;
         self.slowdown.attempt(&format!("address {address}"), FREE_FOR_ADDRESS)?;
-        let mut link = caller.map(|caller| Link { person: caller.id, code: None });
-        if let Some(code) = &begin.code {
+        if let Some(code) = &code {
             let hash = secrets::hash(&code.to_lowercase());
             let mut tx = self.db.begin().await?;
             let person: Option<(i64,)> =
@@ -42,10 +56,9 @@ impl People {
             let Some((person,)) = person else {
                 refuse!(UNAUTHORIZED, "The code is wrong, or was used already, or is too old. An administrator can make another");
             };
-            link = Some(Link { person, code: Some(hash) });
+            begun.link = Some(Link { person, code: Some(hash), session: None });
         }
-        let Some(challenge) = decode_hex(&begin.challenge) else { refuse!(BAD_REQUEST, "The challenge is no hash") };
-        provider.begin(Begun { challenge, port: begin.port, computer: begin.computer, link }).await
+        provider.begin(begun).await
     }
 
     pub async fn take_back(&self, answer: Answer) -> Result<Next> {
@@ -58,6 +71,7 @@ impl People {
         self.slowdown.attempt(&key, FREE_FOR_ADDRESS)?;
         let (Begun { computer, link, .. }, Found { who, refresh }) = provider.finish(&code, &verifier)?;
         self.slowdown.succeeded(&key);
+        let replaced = link.as_ref().and_then(|link| link.session);
 
         let mut tx = self.db.begin().await?;
         // Has two sign-ins of someone new take turns.
@@ -127,7 +141,9 @@ impl People {
             .execute(&mut *tx)
             .await?;
         note(&mut tx, &actor(&row.name), "user.sign-in", &row.name, &format!("{computer}, with {}", provider.name)).await?;
+        sqlx::query("delete from sessions where id = $1 and person = $2").bind(replaced).bind(person).execute(&mut *tx).await?;
         tx.commit().await?;
+        let _ = self.ended.send(person);
         Ok(NewSession { token, person: row.into() })
     }
 
@@ -243,8 +259,8 @@ async fn new_name(tx: &mut Transaction, provider: &Provider, who: &Who) -> Resul
             Some((true,)) => {}
             Some((false,)) => refuse!(
                 CONFLICT,
-                "There is an account named {new} here already, that isn't linked to {}. If it is yours, sign in with its password, and then \
-                 again with --link. Otherwise ask an administrator",
+                "There is an account named {new} here already, that isn't linked to {}. If it is yours, sign in with its password and \
+                 link the two: on the page Account, or with hangar login --link. Otherwise ask an administrator",
                 provider.name
             ),
         }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use axum::extract::ws::WebSocket;
 use hangar_link::host::{BayTask, HostTask, Machine, Report, Used};
-use hangar_types::api::{Everything, NewBay, NewSize, OwnedBay};
+use hangar_types::api::{self, BackupRules, Everything, NewBay, NewSize, OwnedBay, Sizes};
 use hangar_types::{Bay, BayStatus, BayType, EnvironmentStatus, Size};
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -34,6 +34,9 @@ pub use saving::Backup;
 const USUAL_SIZE: Size = Size { memory: 4 << 30, processors: 4, disk: Some(100 << 30) };
 const LEAST_MEMORY: u64 = 512 << 20;
 const LEAST_DISK: u64 = 5 << 30;
+
+/// The most that a bay can have, however many its host has.
+const MOST_PROCESSORS: u8 = 64;
 
 /// How long the host of a new bay may take to dial.
 const TIME_TO_DIAL: Duration = Duration::from_secs(60);
@@ -90,7 +93,16 @@ pub struct Bays {
     saving: Mutex<HashSet<String>>,
     backups: Backups,
     /// What bays said last that they use.
-    used: Mutex<HashMap<String, Used>>,
+    used: Mutex<HashMap<String, Measured>>,
+}
+
+/// What a bay used at some time.
+#[derive(Clone, Copy)]
+struct Measured {
+    at: Instant,
+    used: Used,
+    /// How many processors' time it took since it was measured before.
+    processors: Option<f64>,
 }
 
 /// Holds that something is being done with a bay, which nobody else can begin to do until this is dropped.
@@ -296,20 +308,27 @@ impl Bays {
         Ok(())
     }
 
-    /// Keeps what the bay uses, for [`Bays::measured`].
+    /// Keeps what the bay uses.
     pub fn uses(&self, id: &str, used: Used) {
-        self.used.lock().unwrap().insert(id.to_owned(), used);
+        let at = Instant::now();
+        let mut all = self.used.lock().unwrap();
+        let processors = all.get(id).and_then(|before| {
+            let taken = used.processor_time - before.used.processor_time;
+            // It counts from the bay's start, so it was started in between if there is less.
+            (taken >= 0.0).then(|| taken / (at - before.at).as_secs_f64())
+        });
+        all.insert(id.to_owned(), Measured { at, used, processors });
     }
 
     /// All bays, with what those that run use.
     pub async fn measured(&self) -> Result<Vec<(OwnedBay, Size, Option<Used>)>> {
         let rows = self.rows(None).await?;
-        let mut used = self.used.lock().unwrap();
-        used.retain(|id, _| rows.iter().any(|row| row.id == *id));
+        self.used.lock().unwrap().retain(|id, _| rows.iter().any(|row| row.id == *id));
         let measured = |row: Row| {
             let (id, size) = (row.id.clone(), row.wanted().size);
             let owned = self.owned(row)?;
-            let used = used.get(&id).copied().filter(|_| owned.bay.status == BayStatus::Running);
+            let used = self.used.lock().unwrap().get(&id).map(|measured| measured.used);
+            let used = used.filter(|_| owned.bay.status == BayStatus::Running);
             Some((owned, size, used))
         };
         Ok(rows.into_iter().filter_map(measured).collect())
@@ -377,14 +396,23 @@ impl Bays {
         self.everything(owner).await
     }
 
-    pub async fn all(&self) -> Result<Vec<OwnedBay>> {
-        let rows = self.rows(None).await?;
+    /// The person's bays with what else is known of them, or everyone's.
+    pub async fn owned_by(&self, owner: Option<i64>) -> Result<Vec<OwnedBay>> {
+        let rows = self.rows(owner).await?;
         Ok(rows.into_iter().filter_map(|row| self.owned(row)).collect())
     }
 
     fn owned(&self, row: Row) -> Option<OwnedBay> {
         let bay = self.bay(&row)?;
-        Some(OwnedBay { owner: row.owner_name, host: row.host_name, backup: row.backup.map(|time| time as u64), bay })
+        let measured = self.used.lock().unwrap().get(&row.id).copied();
+        let running = measured.filter(|_| bay.status == BayStatus::Running);
+        let used = api::Used {
+            processors: running.and_then(|measured| measured.processors),
+            memory: running.map(|measured| measured.used.memory),
+            disk: measured.and_then(|measured| measured.used.disk),
+        };
+        let backup = row.backup.map(|time| time as u64);
+        Some(OwnedBay { most: self.most(row.host), owner: row.owner_name, host: row.host_name, backup, used, bay })
     }
 
     fn bay(&self, row: &Row) -> Option<Bay> {
@@ -585,10 +613,34 @@ impl Bays {
         Ok(host)
     }
 
+    /// Which types of bays there can be.
+    pub fn types(&self) -> &[BayType] {
+        self.cluster.as_ref().map_or(&[BayType::Vm], |cluster| &cluster.cluster.settings.types)
+    }
+
+    /// Which backups are made and kept, if any are.
+    pub fn backup_rules(&self) -> Option<BackupRules> {
+        let Backups { store, hours, number, days } = &self.backups;
+        let has_some = self.cluster.as_ref().map_or(store.is_some(), |cluster| cluster.cluster.settings.snapshots.is_some());
+        has_some.then_some(BackupRules { every: *hours as u32, kept: *number as u32, kept_of_deleted: *days as u32 })
+    }
+
+    /// The sizes that a new bay can have, on the largest host that would get it.
+    pub async fn sizes(&self) -> Result<Option<Sizes>> {
+        let mut tx = self.db.begin().await?;
+        let open: Vec<(i64,)> = sqlx::query_as("select id from hosts where is_open and (is_cluster or $1)")
+            .bind(self.cluster.is_none())
+            .fetch_all(&mut *tx)
+            .await?;
+        let connected = open.into_iter().map(|(id,)| id).filter(|id| self.is_connected(*id));
+        let largest = connected.filter_map(|id| Some((id, self.most(id)?))).max_by_key(|(_, most)| most.memory);
+        Ok(largest.and_then(|(host, most)| Some(Sizes { usual: size(self.usual(host, NewSize::default()), most).ok()?, most })))
+    }
+
     /// Checks that the bay can be made, and takes its name.
     pub async fn begin(&self, by: &Actor, owner: Owner, new: NewBay, origin: Origin) -> Result<Creation> {
         check_name(&new.name)?;
-        let types = self.cluster.as_ref().map_or(&[BayType::Vm][..], |cluster| &cluster.cluster.settings.types);
+        let types = self.types();
         if !types.contains(&new.bay_type) {
             match new.bay_type {
                 BayType::Container => refuse!(BAD_REQUEST, "This server has no bays that are containers. Use --type vm"),
@@ -673,10 +725,11 @@ impl Bays {
     fn most(&self, host: i64) -> Option<Size> {
         if let Some(cluster) = self.cluster_of(host) {
             let Settings { most_memory, most_processors, most_disk, .. } = cluster.settings;
-            return Some(Size { memory: most_memory, processors: most_processors, disk: Some(most_disk) });
+            return Some(Size { memory: most_memory, processors: most_processors.min(MOST_PROCESSORS), disk: Some(most_disk) });
         }
-        let machine = self.machines.lock().unwrap().get(&host)?.clone();
-        Some(Size { memory: machine.memory, processors: u8::try_from(machine.processors).unwrap_or(u8::MAX), disk: machine.disk })
+        let machine = self.machines.lock().unwrap().get(&host).filter(|_| self.is_connected(host))?.clone();
+        let processors = u8::try_from(machine.processors).unwrap_or(u8::MAX).min(MOST_PROCESSORS);
+        Some(Size { memory: machine.memory, processors, disk: machine.disk })
     }
 
     /// Makes the bay, or leaves nothing of it.
@@ -980,7 +1033,6 @@ fn prepare(source: &Source) -> HostTask {
 
 /// What a bay gets where it can have at most that.
 fn size(wanted: NewSize, most: Size) -> Result<Size> {
-    let most = Size { processors: most.processors.min(64), ..most };
     let memory = wanted.memory.unwrap_or(USUAL_SIZE.memory.min(most.memory / 2));
     let processors = wanted.processors.unwrap_or(USUAL_SIZE.processors.min(most.processors));
     if memory > most.memory {

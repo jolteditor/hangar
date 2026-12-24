@@ -4,6 +4,7 @@
 
 mod backups;
 mod bays;
+mod browser;
 mod cluster;
 mod db;
 mod error;
@@ -36,6 +37,7 @@ use tokio::time::interval;
 
 use backups::Backups;
 use bays::{Bays, InCluster};
+use browser::Browsers;
 use cluster::Cluster;
 use db::Db;
 use hosts::Hosts;
@@ -160,6 +162,7 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         Some(InCluster { cluster, .. }) => Some(Ready::listen(options.listen_bays, Some(cluster.certificate())).await?),
         None => None,
     };
+    let is_encrypted = options.certificate.is_some();
     let app = Arc::new(App {
         people,
         hosts,
@@ -168,11 +171,15 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         limits: Limits::new(db.clone()),
         templates: Templates::open(db.clone(), options.registries, options.only_named_templates).map_err(failed)?,
         bays: Bays::new(db, cluster, backups),
+        browsers: Browsers {
+            is_encrypted: is_encrypted || options.proxy || options.address.starts_with("https://"),
+            has_proxy: options.proxy,
+            address: options.address.clone(),
+        },
         has_proxy: options.proxy,
     });
     app.bays.tidy().await.map_err(failed)?;
     let certificate = options.certificate.zip(options.key).map(|(chain, key)| Certificate::Files { chain, key });
-    let is_encrypted = certificate.is_some();
     let listener = Ready::listen(options.listen, certificate).await?;
     log::info!("Listening on {}", listener.address());
     if !is_encrypted {

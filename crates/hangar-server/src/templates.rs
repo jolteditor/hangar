@@ -40,6 +40,10 @@ impl Templates {
         Ok(templates)
     }
 
+    pub fn has_only_named(&self) -> bool {
+        self.only_named
+    }
+
     /// Those that people can use, by name.
     pub async fn list(&self) -> Result<Vec<Template>> {
         let mut tx = self.db.begin().await?;

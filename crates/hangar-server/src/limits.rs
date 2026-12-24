@@ -1,7 +1,7 @@
 //! What people and teams may use, and which bays are stopped as nobody uses them.
 
 use hangar_types::Size;
-use hangar_types::api::{BayLimits, ChangeLimits, LimitsOf, Whom};
+use hangar_types::api::{BayLimits, ChangeLimits, LimitsOf, OwnLimits, Whom};
 use sqlx::FromRow;
 
 use crate::db::{Db, Transaction};
@@ -85,6 +85,17 @@ impl Limits {
         Ok(all)
     }
 
+    /// What this person may use, and what their team may.
+    pub async fn of(&self, person: i64) -> Result<OwnLimits> {
+        let mut tx = self.db.begin().await?;
+        let (name,): (String,) = sqlx::query_as("select name from people where id = $1").bind(person).fetch_one(&mut *tx).await?;
+        let limits = for_person(&mut tx, person).await?.into();
+        let used = used_by(&mut tx, person, "").await?.into();
+        let team = for_team(&mut tx, person, "").await?;
+        let team = team.map(|(name, limits, used)| LimitsOf { whom: Whom::Team(name), limits: limits.into(), used: Some(used.into()) });
+        Ok(OwnLimits { person: LimitsOf { whom: Whom::Person(name), limits, used: Some(used) }, team })
+    }
+
     pub async fn change(&self, by: &Actor, ChangeLimits { whom, bays, memory, processors, disk, unused }: ChangeLimits) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let (person, team) = match &whom {
@@ -125,31 +136,44 @@ async fn used_by(tx: &mut Transaction, person: i64, except: &str) -> Result<Row>
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(used)).bind(person).bind(except).fetch_one(&mut **tx).await?)
 }
 
+/// What applies to someone: their own limits, or else those of their team for unused bays and of everyone.
+async fn for_person(tx: &mut Transaction, person: i64) -> Result<Row> {
+    let limits = sqlx::query_as(
+        "select coalesce(own.bays, everyone.bays) as bays, coalesce(own.memory, everyone.memory) as memory,
+             coalesce(own.processors, everyone.processors) as processors, coalesce(own.disk, everyone.disk) as disk,
+             coalesce(own.unused, of_team.unused, everyone.unused) as unused
+         from people cross join limits everyone left join limits own on own.person = people.id
+             left join limits of_team on of_team.team = people.team
+         where people.id = $1 and everyone.person is null and everyone.team is null",
+    );
+    Ok(limits.bind(person).fetch_one(&mut **tx).await?)
+}
+
+/// The name of the person's team, with its limits and what it uses besides this bay.
+async fn for_team(tx: &mut Transaction, person: i64, except: &str) -> Result<Option<(String, Row, Row)>> {
+    let team: Option<(i64, String)> =
+        sqlx::query_as("select teams.id, teams.name from teams join people on team = teams.id where people.id = $1")
+            .bind(person)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((team, name)) = team else { return Ok(None) };
+    let limits: Option<Row> = sqlx::query_as("select bays, memory, processors, disk, unused from limits where team = $1")
+        .bind(team)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let used = format!("{USED} owner in (select id from people where team = $1) and id <> $2");
+    let used = sqlx::query_as(sqlx::AssertSqlSafe(used)).bind(team).bind(except).fetch_one(&mut **tx).await?;
+    Ok(Some((name, limits.unwrap_or_default(), used)))
+}
+
 /// Refuses a bay of this size, or this new size of a bay, if its owner or their team would have too much then. Those who call this take
 /// turns, as they lock all hosts.
 pub async fn check(tx: &mut Transaction, owner: i64, bay: &str, old: Option<Size>, new: Size) -> Result<()> {
-    let limits: Row = sqlx::query_as(
-        "select coalesce(own.bays, everyone.bays) as bays, coalesce(own.memory, everyone.memory) as memory,
-             coalesce(own.processors, everyone.processors) as processors, coalesce(own.disk, everyone.disk) as disk
-         from limits everyone left join limits own on own.person = $1 where everyone.person is null and everyone.team is null",
-    )
-    .bind(owner)
-    .fetch_one(&mut **tx)
-    .await?;
+    let limits = for_person(tx, owner).await?;
     let used = used_by(tx, owner, bay).await?;
     compare("You", "your", limits, used, old, new)?;
-
-    let team: Option<(i64, String)> =
-        sqlx::query_as("select teams.id, teams.name from teams join people on team = teams.id where people.id = $1")
-            .bind(owner)
-            .fetch_optional(&mut **tx)
-            .await?;
-    let Some((team, name)) = team else { return Ok(()) };
-    let limits: Option<Row> =
-        sqlx::query_as("select bays, memory, processors, disk from limits where team = $1").bind(team).fetch_optional(&mut **tx).await?;
-    let used = format!("{USED} owner in (select id from people where team = $1) and id <> $2");
-    let used: Row = sqlx::query_as(sqlx::AssertSqlSafe(used)).bind(team).bind(bay).fetch_one(&mut **tx).await?;
-    compare(&format!("The team {name}"), "its", limits.unwrap_or_default(), used, old, new)
+    let Some((name, limits, used)) = for_team(tx, owner, bay).await? else { return Ok(()) };
+    compare(&format!("The team {name}"), "its", limits, used, old, new)
 }
 
 fn compare(who: &str, whose: &str, limits: Row, used: Row, old: Option<Size>, new: Size) -> Result<()> {

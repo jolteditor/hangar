@@ -45,6 +45,7 @@ socket2 = "0.6"
 sqlx = { version = "0.9", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs-native-roots"] }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
+ts-rs = { version = "12", features = ["no-serde-warnings"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-stream = { version = "0.1", features = ["net"] }

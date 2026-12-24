@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// A Linux system that holds environments.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Bay {
     pub name: String,
     #[serde(rename = "type")]
@@ -28,6 +29,7 @@ pub struct Bay {
 
 /// Something with a name that bays can be made from.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Template {
     pub name: String,
     /// The image that an administrator of the server gave this name. None for Hangar's own.
@@ -39,6 +41,7 @@ pub const TEMPLATES: [&str; 2] = ["ubuntu", "rocky"];
 
 /// What a bay is made of.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BayType {
     /// A virtual machine.
@@ -48,6 +51,7 @@ pub enum BayType {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BayStatus {
     Running,
@@ -58,6 +62,7 @@ pub enum BayStatus {
 
 /// What a VM, or any bay in a cluster, has from its next start on. One that runs may still have another.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Size {
     /// In bytes.
     pub memory: u64,
@@ -69,6 +74,7 @@ pub struct Size {
 
 /// A folder of the computer that a bay has too.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Shared {
     /// On the computer.
     pub folder: String,
@@ -80,6 +86,7 @@ pub struct Shared {
 
 /// A place in a bay with its own network, Docker and programs.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Environment {
     /// The bay's name.
     pub bay: String,
@@ -93,6 +100,7 @@ pub struct Environment {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentStatus {
     Running,
@@ -102,6 +110,7 @@ pub enum EnvironmentStatus {
 
 /// What all that runs in an environment may use together. None is no limit.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Limits {
     /// In bytes.
     pub memory: Option<u64>,
@@ -111,6 +120,7 @@ pub struct Limits {
 
 /// What a bay and its environments use.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct BayStats {
     pub name: String,
     pub status: BayStatus,
@@ -120,6 +130,7 @@ pub struct BayStats {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct EnvironmentStats {
     pub name: String,
     pub status: EnvironmentStatus,
@@ -129,6 +140,7 @@ pub struct EnvironmentStats {
 
 /// What something uses of the computer.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Usage {
     /// How many processors' time it took of late: 1.5 is one and a half.
     pub processors: f64,
@@ -140,6 +152,7 @@ pub struct Usage {
 
 /// A terminal in a bay or an environment.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct TerminalInfo {
     pub name: String,
     /// What runs in it last set as its title.
@@ -152,6 +165,7 @@ pub struct TerminalInfo {
 
 /// A place that the command can work in: this computer, or a server that the person signed in to.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Server {
     /// What `hangar use` and `--server` take. This computer is `local`.
     pub name: String,

@@ -109,6 +109,7 @@ impl Bays {
         sqlx::query("update backups set state = 'removing' where id = $1 and state = 'made'").bind(&backup.id).execute(&mut *tx).await?;
         note(&mut tx, by, "backup.remove", &backup.full_name(), &format!("The backup {}", backup.id)).await?;
         tx.commit().await?;
+        self.changed(backup.owner);
         self.delete(&backup.id, backup.is_snapshot).await
     }
 
@@ -185,6 +186,7 @@ impl Bays {
             }
         }
         tx.commit().await?;
+        self.changed(row.owner);
         if result.is_err()
             && let Err(error) = self.delete(&id, cluster.is_some()).await
         {

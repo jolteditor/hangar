@@ -2,7 +2,7 @@
 //!
 //! The browser goes to the provider, which sends it back to the server with a code. The server asks the provider itself whose that is. It
 //! then gives the browser a code of its own, for the command that began this. Nobody else can use it, as only that has the secret whose
-//! hash it began with.
+//! hash it began with. If the browser itself began, it has the secret as a cookie.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -109,19 +109,31 @@ struct Endpoints {
 
 /// Who began to sign in, and how.
 pub struct Begun {
-    /// The hash of a secret that only the command knows.
+    /// The hash of a secret that only the command or the browser knows.
     pub challenge: Vec<u8>,
-    /// Where the command waits on the person's computer. If it doesn't, they are shown the code.
-    pub port: Option<u16>,
+    pub place: Place,
     pub computer: String,
     /// The account that this is to be for from now on.
     pub link: Option<Link>,
+}
+
+/// Who gets the code once the browser is back from the provider.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Place {
+    /// The command, which waits on this port of the person's computer.
+    Port(u16),
+    /// The person, who pastes it where the command runs.
+    Page,
+    /// The browser itself, for the server's own pages.
+    Browser,
 }
 
 pub struct Link {
     pub person: i64,
     /// The hash of the administrator's code that allows it, if it isn't the person's own session.
     pub code: Option<Vec<u8>>,
+    /// The browser's session that the new one takes the place of.
+    pub session: Option<i64>,
 }
 
 struct Waiting {
@@ -160,9 +172,11 @@ pub struct Answer {
     error_description: Option<String>,
 }
 
-/// Where the person gets the code.
+/// The code, and who gets it.
 pub struct Next {
-    pub port: Option<u16>,
+    pub place: Place,
+    /// Whether the person was signed in before, and linked the account.
+    pub is_linked: bool,
     pub computer: String,
     pub code: String,
 }
@@ -288,7 +302,7 @@ impl Provider {
     /// Takes the person back from the provider. If that didn't let them in, whoever began learns so with the code.
     pub async fn take_back(self: &Arc<Self>, answer: Answer) -> error::Result<Next> {
         let Some(Waiting { nonce, verifier, begun }) = answer.state.and_then(|state| take(&self.waiting, &state)) else {
-            refuse!(BAD_REQUEST, "This sign-in took too long, or was completed already. Run hangar login again");
+            refuse!(BAD_REQUEST, "This sign-in took too long, or was completed already. Sign in again");
         };
         let found = match (answer.code, answer.error) {
             (Some(code), _) => {
@@ -305,16 +319,17 @@ impl Provider {
             }
         };
         let code = secrets::code()?;
-        let next = Next { port: begun.port, computer: begun.computer.clone(), code: code.clone() };
+        let is_linked = begun.link.as_ref().is_some_and(|link| link.code.is_none());
+        let next = Next { place: begun.place, is_linked, computer: begun.computer.clone(), code: code.clone() };
         keep(&self.returned, secrets::hash(&code), Returned { begun, found })?;
         Ok(next)
     }
 
-    /// Who has signed in, for the command that began it. The code works once.
+    /// Who has signed in, for whoever began it. The code works once.
     pub fn finish(&self, code: &str, verifier: &str) -> error::Result<(Begun, Found)> {
         let returned = take(&self.returned, &secrets::hash(&code.to_lowercase()));
         let Some(Returned { begun, found }) = returned.filter(|returned| returned.begun.challenge == secrets::hash(verifier)) else {
-            refuse!(UNAUTHORIZED, "The code is wrong, or was used already, or is too old. Run hangar login again");
+            refuse!(UNAUTHORIZED, "The code is wrong, or was used already, or is too old. Sign in again");
         };
         let found = found.map_err(|(status, text)| Error::new(status, text))?;
         Ok((begun, found))
