@@ -6,7 +6,27 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/jolteditor/hangar"
 publish = false
 
 [workspace.dependencies]
+hangar-box = { path = "crates/hangar-box" }
+hangar-proto = { path = "crates/hangar-proto" }
+
+anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+nix = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+signal-hook = "0.4"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+vt100 = "0.18"
+
+# It hashes the agent each time the command runs.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+strip = true

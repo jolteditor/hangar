@@ -3,7 +3,8 @@
 Hangar gives coding agents environments that keep out of each other's way, on this computer or one
 reached over SSH. It is a command-line tool, for people and for programs such as editors.
 
-Nothing here is built. **Decided** and **proposed** mark where each part stands.
+**Built**, **decided** and **proposed** mark where each part stands. So far there are container boxes,
+with programs and terminals in them, on this computer.
 
 ## In short
 
@@ -39,15 +40,17 @@ hangar freeze api                   # also: thaw, stop, start, remove
 
 hangar box create work --from ubuntu --type vm
 hangar box list                     # also: start, stop, rebuild, remove
+hangar box shell work               # a terminal in the box itself; also: run, terminals, close
 
 hangar --host devbox list           # any command, on another computer
 ```
 
-Without `--box`, commands use the default box, so most people never name one.
+Someone with one box never has to name it. **Built:** `hangar box`, without `rebuild` and VMs. Any command
+that needs a box starts it.
 
 ## Boxes
 
-**Decided:** a box is a VM-like Linux system holding many environments. The person chooses its kind.
+**Decided:** a box is a VM-like Linux system holding many environments. The person chooses its type.
 
 | | VM (libkrun 2) | Container |
 |---|---|---|
@@ -60,13 +63,14 @@ Without `--box`, commands use the default box, so most people never name one.
 **Proposed:**
 
 - The VM is the default. Hangar never falls back to a container by itself: it says why and asks.
-- The kind is set when the box is made.
+- The type is set when the box is made.
 - A box doesn't see the host's files, except folders shared with it.
-- The person's user in the box has their name and user ID, and `sudo`.
+
+**Built:** the person's user in the box has their name and user ID, and `sudo` without a password.
 
 ### What is stored where
 
-**Proposed.** A box has three parts, so that each can be replaced without the others:
+**Built** for containers. A box has three parts, so that each can be replaced without the others:
 
 | Part | Holds | Replaced by |
 |---|---|---|
@@ -81,12 +85,15 @@ Nothing a person installs may end up in Hangar's part. That was v1's mistake.
 
 ### Templates
 
-**Decided:** a box starts from an OCI image. **Proposed:**
+**Built:**
 
-- The image is copied, then has no part in the box. A newer one affects only boxes made later.
-- Hangar publishes small Ubuntu and Rocky images, a `Dockerfile` each: the distribution's own plus
-  systemd and network tools. Anyone can build on them.
-- `ENTRYPOINT` and `CMD` are ignored, as systemd starts the box. `ENV` is kept.
+- A box starts from an OCI image, which is copied and then has no part in it. A newer one affects only
+  boxes made later.
+- Hangar's own, `ubuntu` and `rocky`, are a `Dockerfile` each (`templates/`): the distribution's image plus
+  systemd and common tools. Docker builds them where they are used. VM boxes will need them published, as
+  they can't rely on Docker. Any other image with systemd works too.
+- `ENTRYPOINT` and `CMD` are ignored, as systemd starts the box. `ENV` is kept, in
+  `/etc/environment`.
 
 ## Environments
 
@@ -114,37 +121,50 @@ visible. That is the price of `pkill node` staying inside.
 
 ## The agent
 
-**Proposed.** `hangar-agent` is a service in the box. It makes environments, starts programs in them and
-passes bytes between them and clients.
+**Built.** `hangar-agent` is Hangar's part in the box. Nothing of it keeps running to serve connections:
+each connection starts its own (`docker exec` for a container; systemd will for a VM), serves one request
+and ends.
 
-- **Restarting it ends nothing.** Each terminal is held by a small process of its own, which keeps its
-  recent output; the agent only connects to it. Docker runs as separate services. So the agent can be
-  updated, or crash, under running work.
-- **It uses the client's SSH keys** while a client is connected, through SSH agent forwarding. Keys
-  aren't copied into the box.
+- **The command brings its own agent.** It asks for the agent it was built with, by a hash of the file, and
+  puts it into the box if it isn't there. So an update needs no restart, two versions of Hangar can use one
+  box, and the protocol needs no versions.
+- **A program ends with its connection.** Each runs in a systemd scope, so all that it started can be ended
+  with it.
+- **A terminal outlives connections.** Each is held by a process of its own, a systemd service, which keeps
+  the agent it was started with. So what is said to one may only gain optional fields. It follows what is on
+  the screen and draws it for a client that attaches. Sending old output again would not do: a terminal would
+  answer the questions in it, into the shell.
+- **Programs start through a login shell**, as many tools add themselves to the `PATH` in its startup files.
+  What those print is kept out of the program's output.
+
+**Proposed:** the box uses the client's SSH keys while a client is connected, through SSH agent forwarding.
+Keys aren't copied into the box.
 
 ## Reaching it
 
-**Proposed.** The command works the same here and on another computer:
+**Built** on this computer. A connection carries one request, and messages both ways: input, output, window
+sizes, signals and the exit code. The command may send only so much input that the program hasn't taken,
+so a program that doesn't read never holds up an interrupt.
+
+**Proposed:** on another computer, the command runs itself:
 
 ```text
-hangar ── the box's agent                            this computer
-hangar ── ssh HOST hangar connect ── the box's agent another one
+hangar ── the box's agent                     this computer
+hangar ── ssh HOST hangar ── the box's agent  another one
 ```
 
-- `hangar connect` speaks Hangar's protocol on its standard input and output. It answers for boxes
-  itself and passes the rest to the agent.
 - The user's own `ssh` brings its configuration, keys and jump hosts. If the other computer has no
-  matching Hangar, the client offers to install it.
-- The protocol carries many streams at once: JSON messages, and raw bytes for terminals and ports. Both
-  sides first say their version and features.
+  matching Hangar, the command offers to install it.
+- `hangar forward` needs many connections at once, for which starting an agent each is slow. It is to
+  carry them all over one.
 
 ### Editors and other programs
 
 **Decided:** Hangar has no editor and no UI, and its plan doesn't depend on any editor. In Jolt, a plugin
 is to offer environments as places to work in. That is Jolt's work.
 
-**Proposed.** Such a program runs the `hangar` command, and needs three things of it:
+**Proposed.** Such a program runs the `hangar` command, and needs three things of it. For boxes, the first
+and last are built.
 
 - `hangar list --json`, and `--json` on every command that reports something. Its format is stable.
 - `hangar list --json --watch`, which keeps running and writes a line for each change, so that nobody has
@@ -172,13 +192,27 @@ box, the agent and the protocol stay the same; the server is another way to reac
 Later: `hangar-krun`, the process that runs a VM box (macOS requires such a program to be signed for it),
 and `hangar-server`.
 
+## libkrun
+
+**Decided:** VM boxes use upstream's libkrun, 2.0 or newer, not a fork. v1 had a fork with 49 changes. Those
+that a box needs are in 2.0.0: huge pages, pausing, faster device notifications, and fixes for a network that
+died under fast downloads and for one slow reader that held up all connections. The rest:
+
+| Not in 2.0.0 | For Hangar |
+|---|---|
+| Suspending to disk | Left out |
+| Growing a VM's memory (virtio-mem) | Not needed: free memory goes back to the host |
+| Parallel disk writes, more queues, io_uring | To be measured. If it matters, upstream first |
+| PCI on arm64 Linux, more for the GPU | Not needed |
+| A longer queue for new connections, 5 now | Keep to few connections at once |
+
 ## Order of work
 
 Each step ends with something usable:
 
-1. **A box and a shell.** Container boxes from a template, the agent, the protocol, `run` and `shell`.
+1. **A box and a shell.** Built.
 2. **Environments.** Network, processes, Docker with shared layers, `forward`, freezing, limits.
-3. **VM boxes.** libkrun 2 on a Mac, then Linux. They become the default.
+3. **VM boxes.** libkrun on a Mac, then Linux. They become the default.
 4. **Other computers.** `--host`, and installing Hangar there.
 5. **Windows.**
 
@@ -188,7 +222,7 @@ Left out for now: the GPU, a Linux desktop, suspending to disk, saving a box as 
 
 - **Sharing Docker's layers** needs a storage plugin for containerd, which skips unpacking a layer the
   plugin says it has. If it doesn't work out, layers are stored once per environment.
-- **A box under libkrun 2**, unpatched. v1 used a patched one.
+- **A box under libkrun**, as upstream has it.
 - **An environment as a slice** with its own process IDs, and Docker started at first use.
 - **libkrun on Windows**, new in 2.0 and still called "in development".
 

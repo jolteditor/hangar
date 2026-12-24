@@ -1,7 +1,17 @@
 [package]
 name = "hangar-box"
-description = "Boxes on this host: their systems, configuration and what runs them."
+description = "The boxes on this computer: Linux systems that hold environments."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hangar-proto.workspace = true
+nix = { workspace = true, features = ["user"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true

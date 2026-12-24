@@ -1,0 +1,6 @@
+# The agent is a static Linux program, linked by Rust's own linker, so any computer can build it.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"

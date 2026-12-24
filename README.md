@@ -3,7 +3,7 @@
 A hangar for your coding agents: isolated environments on your own machine, or on one you reach over
 SSH.
 
-> **Status:** being designed. Nothing works yet.
+> **Status:** early. Boxes work, as containers on this computer. The environments in them don't exist yet.
 
 Several agents working at once get in each other's way: they fight over ports, containers and
 databases. Hangar gives each piece of work an environment with its own network and its own Docker,
@@ -14,14 +14,26 @@ places to work in, as [Jolt](https://github.com/jolteditor/jolt) is meant to.
 
 See [`docs/architecture.md`](docs/architecture.md) for the design and what is still open.
 
-## Building
+## Trying it
 
-Hangar needs a recent stable Rust toolchain (edition 2024).
+It needs Docker, such as OrbStack or Docker Desktop on a Mac, and a recent stable Rust toolchain. On a
+computer with an Intel or AMD processor, replace `aarch64` with `x86_64`.
 
 ```sh
-cargo run -p hangar  # runs the command
-cargo test           # runs the tests
-cargo fmt            # formats the code; run before every commit
+rustup target add aarch64-unknown-linux-musl
+cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # Hangar's part inside a box
+cargo run -p hangar -- box create work                           # Ubuntu; or --from rocky
+cargo run -p hangar -- box shell                                 # a terminal, which outlives its window
+cargo run -p hangar -- box run -- uname -a
+cargo run -p hangar -- box remove work                           # with all files in it
+```
+
+## Building
+
+```sh
+cargo test                           # runs the tests that need nothing else
+cargo test -p hangar -- --ignored    # runs those with real boxes, in Docker
+cargo fmt                            # formats the code; run before every commit
 ```
 
 ## License

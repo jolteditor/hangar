@@ -1,3 +1,49 @@
-//! The agent: runs in a box and holds its environments.
+//! Hangar's part inside a box. Linux only.
+//!
+//! - `boot` is a container box's first process. It starts the box's system.
+//! - `serve` serves one connection of the `hangar` command, over its standard streams. Nothing of the
+//!   agent keeps running between connections, so there is nothing to update in a running box.
+//! - `hold` holds a terminal, so that it outlives connections.
+//! - `enter` turns into the program to run, as the person's user.
 
-fn main() {}
+#[cfg(target_os = "linux")]
+mod boot;
+#[cfg(target_os = "linux")]
+mod enter;
+#[cfg(target_os = "linux")]
+mod program;
+#[cfg(target_os = "linux")]
+mod serve;
+#[cfg(target_os = "linux")]
+mod terminal;
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    use anyhow::{Context as _, Result, bail};
+    use std::process::ExitCode;
+
+    fn argument<T: serde::de::DeserializeOwned>(text: Option<&String>) -> Result<T> {
+        serde_json::from_str(text.context("An argument is missing")?).context("The argument can't be read")
+    }
+
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let run = || -> Result<ExitCode> {
+        match arguments.first().map(String::as_str) {
+            Some("boot") => match boot::boot(&argument(arguments.get(1))?)? {},
+            Some("serve") => serve::serve().map(|()| ExitCode::SUCCESS),
+            Some("hold") => terminal::hold(argument(arguments.get(1))?).map(|()| ExitCode::SUCCESS),
+            Some("enter") => match enter::enter(&argument(arguments.get(1))?)? {},
+            _ => bail!("hangar-agent is started by the hangar command"),
+        }
+    };
+    run().unwrap_or_else(|error| {
+        eprintln!("hangar: {error:#}");
+        // What a shell exits with when it can't start a program.
+        ExitCode::from(126)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("hangar-agent runs in a box, on Linux");
+}

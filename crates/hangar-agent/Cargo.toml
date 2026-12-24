@@ -1,7 +1,16 @@
 [package]
 name = "hangar-agent"
-description = "Runs in a box and holds its environments."
+description = "Starts a box, and runs programs and terminals in it."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+hangar-proto.workspace = true
+nix = { workspace = true, features = ["fs", "ioctl", "mount", "poll", "process", "signal", "term", "user"] }
+serde.workspace = true
+serde_json.workspace = true
+vt100.workspace = true

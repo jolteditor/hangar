@@ -1,0 +1,67 @@
+use std::io::ErrorKind;
+
+use hangar_proto::{MAX_PAYLOAD, Message, Reply, Request, Run, Signal, Size, Terminal, TerminalInfo};
+
+#[test]
+fn every_message_is_read_as_it_was_written() {
+    let size = Size { columns: 120, rows: 40 };
+    let messages = [
+        Message::Ready,
+        Message::Request(Request::Run(Run {
+            command: vec!["echo".into(), "two words".into()],
+            folder: Some("/src".into()),
+            variables: vec![("TERM".into(), "xterm-256color".into())],
+            size: Some(size),
+        })),
+        Message::Request(Request::Terminal(Terminal { name: Some("build".into()), folder: None, variables: vec![], size })),
+        Message::Request(Request::Terminals),
+        Message::Request(Request::CloseTerminal("build".into())),
+        Message::Reply(Reply::Started { terminal: None }),
+        Message::Reply(Reply::Terminals(vec![TerminalInfo { name: "1".into(), title: "vim".into(), started: 1_800_000_000, clients: 2 }])),
+        Message::Reply(Reply::Done),
+        Message::Reply(Reply::Failed("No".into())),
+        Message::Input(vec![0, 255, 10]),
+        Message::Input(vec![]),
+        Message::InputEnd,
+        Message::Taken(70_000),
+        Message::Resize(size),
+        Message::Signal(Signal::Interrupt),
+        Message::Output(vec![7; MAX_PAYLOAD]),
+        Message::ErrorOutput(b"oops".to_vec()),
+        Message::Exit(-1),
+        Message::Exit(130),
+    ];
+    let mut stream = vec![];
+    for message in &messages {
+        message.write(&mut stream).unwrap();
+    }
+    let mut stream = stream.as_slice();
+    for message in messages {
+        assert_eq!(Message::read(&mut stream).unwrap(), Some(message));
+    }
+    assert_eq!(Message::read(&mut stream).unwrap(), None);
+}
+
+#[test]
+fn a_stream_that_ends_within_a_message_is_an_error() {
+    let mut stream = vec![];
+    Message::Output(b"hello".to_vec()).write(&mut stream).unwrap();
+    for length in 1..stream.len() {
+        assert_eq!(Message::read(&mut &stream[..length]).unwrap_err().kind(), ErrorKind::UnexpectedEof, "after {length} bytes");
+    }
+}
+
+#[test]
+fn what_is_no_message_is_an_error() {
+    let too_long = [&b"o"[..], &(MAX_PAYLOAD as u32 + 1).to_be_bytes()].concat();
+    for stream in [&b"?\0\0\0\0"[..], b"q\0\0\0\x02{}", b"x\0\0\0\x01\0", &too_long] {
+        assert_eq!(Message::read(&mut &stream[..]).unwrap_err().kind(), ErrorKind::InvalidData, "{stream:?}");
+    }
+}
+
+#[test]
+fn a_message_too_long_to_be_read_is_not_written() {
+    let mut stream = vec![];
+    assert!(Message::Output(vec![0; MAX_PAYLOAD + 1]).write(&mut stream).is_err());
+    assert!(stream.is_empty());
+}
