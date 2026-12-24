@@ -1,30 +1,32 @@
 # A shared server
 
-Nothing of this is built. All of it is **proposed**, except what is marked as **decided**. It adds to
-[the architecture](architecture.md), whose words it uses.
+The first of its [steps](#order-of-work) is **built**: a server for VM bays on plain machines. Everything else is **proposed**, except
+what is marked as **decided**. This adds to [the architecture](architecture.md), whose words it uses.
 
 People sign in to a server, and get bays on its machines or in a Kubernetes cluster. They use them with the same `hangar`
 command, and editors do too. It is for companies, and as much for a small team or a home lab.
 
-**Decided:** it is open source, like the rest of Hangar. It is to be in the same repository.
+**Decided:** it is open source, like the rest of Hangar, and in the same repository.
 
 ## In short
 
 - **`hangar-server`** knows who people are, what they may do, and where each bay is. It passes connections on.
-- **A host** holds bays and dials out to the server. On a plain machine, one host has many bays. In Kubernetes, **each
-  pod is a host with one bay**. The server sees no difference, besides who makes the host.
+- **Each bay has a host process of its own**, which dials out to the server. On a plain machine, a service makes room for them. In
+  Kubernetes, a pod is to run the same process. The server sees no difference, besides who makes it.
 - **The bay, its environments, the agent and its protocol stay as they are.**
-- **VM bays are the usual type**, in Kubernetes as well. They run in a pod without any privileges, which has been tried.
+- **Its bays are VMs**, in Kubernetes as well. They run in a pod without any privileges, which has been tried.
 - **Accounts are Hangar's own, or the company's** (OIDC), or both.
 - **It can be small:** a Compose file with the server and its Postgres, and one machine for bays, which can be the same.
 
 ```
- hangar, editor ──HTTPS──▶ hangar-server ◀──HTTPS── host: a machine ── bay, bay, bay
-                            │   │        ◀──HTTPS── host: a pod ────── bay
+ hangar, editor ──HTTPS──▶ hangar-server ◀──HTTPS── a machine: its service, and a process for each bay
+                            │   │        ◀──HTTPS── a pod: the process of one bay
           company's sign-in ┘   └ Postgres
 ```
 
 ## Using it
+
+**Built.**
 
 ```sh
 hangar login https://hangar.example.com --name server1    # and any number of others
@@ -49,53 +51,79 @@ between them. Other computers are still for `ssh`.
 - **Editors and scripts** say `--server` each time, `local` included. Otherwise what they work with would change when the person types
   `hangar use` somewhere. `hangar servers --json` tells them which there are.
 
-Until there is a web interface, administrators use the command as well: `hangar admin user add ana`, for example.
+Until there is a web interface, administrators use the command as well: `hangar admin user`, `host` and `bay`.
+
+## Setting it up
+
+**Built.** No builds are published yet, so all of it is built from source.
+
+1. **The server:** [`deploy/compose.yaml`](../deploy/compose.yaml) has it and its Postgres, and says what to fill in. The server's log
+   says how the first administrator signs in.
+2. **A machine for bays:** Linux with systemd and `/dev/kvm`, which can be the one that the server is on. `/opt/hangar` needs
+   `hangar-host` and `hangar-krun`, and beside them the agent and the kernel as `hangar-agent-ARCHITECTURE` and
+   `hangar-kernel-ARCHITECTURE`, where that is `aarch64` or `x86_64`.
+3. `hangar admin host add NAME` prints a command, `hangar-host join …`, to run there as `root`. Its code works once, for a day.
+4. [`deploy/hangar-host.service`](../deploy/hangar-host.service) goes to `/etc/systemd/system`, and is enabled there.
+5. **People:** `hangar admin user add NAME` prints a code to pass on, with which its owner signs in.
+
+To try Hangar on a computer without all that, `hangar-host run --unconfined --data FOLDER` runs bays as whoever starts it, on a Mac too.
+They end with it.
 
 ## The parts
 
 ### The server
 
-One program, and the only one that uses the database. **Decided:** that is Postgres, for everyone. There is a Compose file with both,
-and a Helm chart for Kubernetes. Whoever runs a server instead of using `ssh` can run that. The server has:
+**Built.** One program, and the only one that uses the database. **Decided:** that is Postgres, for everyone. There is a Compose file with both,
+and there is to be a Helm chart for Kubernetes. Whoever runs a server instead of using `ssh` can run that. The server has:
 
 - **An API** over HTTPS, `/api/v1`, for the command now and a web interface later. Unlike the agent's protocol, it is
   versioned, and may only gain things, as people update when they like.
-- **The list of bays**, and what each should be: running or stopped, its size, its owner. It compares that with what hosts
-  report, again and again, and corrects differences. So a lost message costs a few seconds, and nothing has to be replayed.
+- **The list of bays:** whose each is, where, and what its host last reported.
+- **Requests to hosts,** each with one answer. The bay's host knows best how the bay is, so the server keeps no wish of its own beside
+  that. Only for making and removing a bay does it remember that it isn't done. What it was making when it ended, it removes, and a
+  host that wasn't there for a removal does it once it is back.
 - **Connections**, which it passes on without reading them.
 
 If the server is down, bays go on running, and terminals in them too. Nobody can connect until it is back.
 
 ### Hosts
 
-A host dials out to the server and needs no open port, as v1's workers did. It keeps one connection for what the server wants.
-For each connection to a bay, it then opens another, and the server joins the two:
+**Built.** Each bay has a process of its own, `hangar-host`, which dials out to the server and needs no open port. It has a token that is
+only for this bay. It keeps one connection for what the server wants. For each connection to the bay, it then opens another, and the
+server joins the two:
 
 1. `hangar shell api` asks the server for a connection to the bay.
-2. The server checks that the person may have one, and tells the host.
-3. The host dials back, and connects that to the bay's socket.
-4. The command and the agent talk as they do today. The command still brings its own agent.
+2. The server checks that the person may have one, and tells the bay's host.
+3. The host dials back, starts the bay if it has to, and connects that to the bay's socket.
+4. The command and the agent talk as they do without a server. The command brings its own agent there too.
 
 Point 4 is worth a lot: neither the server nor hosts have to be of the same version as anyone's command. All of it is
-WebSockets, which get through company proxies. One each is simpler than many in one, and none holds up the others.
+WebSockets, which get through company proxies. One each is simpler than many in one, and none holds up the others. So far, the
+command and hosts don't use a proxy that `HTTPS_PROXY` names.
 
 ## Plain machines
 
-`hangar-host` is a systemd service, installed with a token that works once. It uses what `hangar` uses today to run bays. The
-server can be on the same machine, which is all that a small set-up needs.
+**Built.** `hangar-host run` is a systemd service that makes room for bays: it prepares templates, and gives each bay a folder, a user and
+a unit of its own. Then it has no part in it. Bays go on when it ends or is replaced, and take a new version when they next stop.
 
-- **Placement:** the machine with the most memory to spare, among those that fit. The bay stays there, as its disks do.
+- **Placement:** the machine with the most memory that isn't promised to a bay. The bay stays there, as its disks do.
+- **Size:** 4 GB of memory and 4 processors unless the person says otherwise, and at most half of the machine's memory.
 - **Confinement:** libkrun says that a VM's process is to be confined by the system, as a guest that breaks out has what the
-  process has. So each bay gets a systemd unit with a user of its own, no privileges, only `/dev/kvm`, limits on memory and
-  processors, and no way into the company's network unless allowed. That is what a pod is in Kubernetes.
+  process has. So it has a user without privileges that only this bay has, and besides:
+  - It sees its own folder and the templates, no other bay's, and no home. It can change only its own.
+  - `/dev/kvm` is its only device. Which system calls it may make is limited, and so is its memory, to a bit more than the bay's.
+  - It can't connect to private networks or the machine itself, nor listen on a port. `--allow` names networks that bays may reach all
+    the same. The machine's own servers for DNS are always allowed, on all their ports.
+  - It reaches Hangar's server through a socket that leads nowhere else.
+- **It checks this when it starts,** from inside such a unit. Where the network turns out to be open, it runs no bays.
 - **Container bays** are privileged with Docker, so whoever has one can become `root` on the machine. An administrator can
-  allow them, for a team that trusts each other. They are off by default.
+  allow them, for a team that trusts each other. They are off by default. **Proposed**, and until then all bays are VMs.
 - **Disks** are on one machine. If it breaks, its bays are gone unless they are backed up. Until Hangar can do that, it is for the
   administrator's own backups of the machine.
 
 ## Kubernetes
 
-The server makes, for each bay, a **StatefulSet** of one pod and a **volume**. Stopping a bay sets it to none, and keeps the
+**Proposed.** The server makes, for each bay, a **StatefulSet** of one pod and a **volume**. Stopping a bay sets it to none, and keeps the
 volume. It needs a role in one namespace, and no resource types of its own, so no rights over the cluster.
 
 | | VM bay | Container bay |
@@ -107,8 +135,8 @@ volume. It needs a role in one namespace, and no resource types of its own, so n
 | Needs in Hangar | Nothing | Two small changes in the agent |
 | **Tried** (k3s 1.37, arm64) | Yes, Docker included | Yes, Docker included, with those two changes |
 
-A pod has two containers: one is the bay, the other dials out to the server, and only that one has its token. The token is
-the pod's own from Kubernetes, which the server can verify, so there is none to hand out.
+The pod runs `hangar-host` for its bay, as a plain machine does. The token is the pod's own from Kubernetes, which the server can
+verify, so there is none to hand out.
 
 What follows from a pod per bay:
 
@@ -136,19 +164,23 @@ What follows from a pod per bay:
 
 **Decided:** there are accounts of Hangar's own, as not everyone has a provider such as Entra.
 
-What both kinds share:
+What both kinds share, of which teams and the right to connect to someone's bay are still **proposed**:
 
 - **An account is one thing,** and how someone signs in to it another. So it can have a password, a provider, or both, and
   bays, teams and limits don't depend on which.
-- **Sessions** are kept in the server, so that ending one works at once. Turning off an account ends all of its.
+- **Sessions** are kept in the server, so that ending one works at once. Turning off an account ends all of its, and its connections. One
+  that isn't used for 30 days ends too.
 - **There is always an administrator** who can sign in. The server refuses to turn off, remove or demote the last one.
 - **A bay belongs to one person.** All in it can become `root` and see everything, so sharing a bay is trusting someone with all
   of it. Sharing with named people can come later.
-- **Administrators** see all bays, and can stop, resize and remove them. Connecting to someone's bay is a separate right, off by
-  default, and is recorded.
+- **Administrators** see all bays, and can stop and remove them. Connecting to someone's bay is to be a separate right, off by
+  default, and recorded. Until there is such a record, nothing tells who used a code for a new password: an administrator could use one
+  themselves, and get into that person's bays. The person would notice only that their own password doesn't work.
 - **An account that has bays** can be turned off, but not removed before someone decides about the bays.
 
 ### Hangar's own accounts
+
+**Built**, except a second factor and teams.
 
 - **`hangar login`** asks for the name and password in the terminal. So it needs no web page, and works over SSH.
 - **New people:** an administrator adds a name, and gets a code that works once, for three days, to pass on. Its owner chooses the
@@ -157,12 +189,14 @@ What both kinds share:
   `hangar-server recover NAME`, run where the server is, gives another.
 - **Passwords** have at least 15 characters, and no rules on which, as NIST asks for when there is nothing besides. Common ones are
   refused. They are kept as Argon2id hashes.
-- **Guessing** is slowed down after each failure, for the account and for the address it comes from. v1 lacked that.
+- **Guessing** is slowed down: after 5 failures for an account and 20 for an address, each doubles the wait, up to a minute.
 - **A second factor** (codes of an app) comes with the later steps. Passkeys come with the web interface, and only for servers with a
   domain name, as the standard demands one.
-- **Teams** are made by administrators.
+- **Teams** come with the later steps. Administrators make them.
 
 ### A company's accounts
+
+**Proposed.**
 
 - **Any OIDC provider:** Okta, Entra, Google, or Keycloak, which a home lab may run too. GitHub isn't one, and gets a small part of its
   own if wanted. Someone is known by the provider's ID for them, never by their email address, which can be given to someone else.
@@ -177,8 +211,8 @@ What both kinds share:
 
 ## Certificates
 
-The command sends passwords and sessions, so it uses HTTPS. The certificate is for the administrator to provide: as files, or by a proxy
-before the server, such as Caddy. The command and hosts trust what their system trusts, so a company or a home lab can use an
+**Built.** The command sends passwords and sessions, so it uses HTTPS. The certificate is for the administrator to provide: as files,
+which the server reads again every hour, or by a proxy before the server, such as Caddy. The command and hosts trust what their system trusts, so a company or a home lab can use an
 authority of its own. Without HTTPS, `hangar login` refuses unless told otherwise, as for a network that is encrypted already.
 
 ## What larger set-ups need besides
@@ -216,17 +250,17 @@ Kubernetes has had by default since 1.33.
 
 Each step ends with something usable:
 
-1. **One machine.** The server and its Compose file, Hangar's own accounts, `hangar login`, and VM bays on a host beside it, confined and kept apart. This
+1. **One machine. Built.** The server and its Compose file, Hangar's own accounts, `hangar login`, and VM bays on a host beside it, confined and kept apart. This
    is what a home lab or a small team needs.
 2. **Kubernetes.** VM bays in pods and a Helm chart, then container bays in user namespaces. Tried on each of the three clouds.
 3. **Companies.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
-4. **Several machines.** Placement and backups.
+4. **Several machines.** Several can join already, and a new bay goes to the one with the most room. Moving bays and backups are missing.
 5. **Later.** The web interface, on the same API. A second factor and passkeys, several servers at once, web pages of a bay
    in the browser, SCIM, direct connections, sharing a bay.
 
 **Decided:** Kubernetes comes before several machines.
 
-**First of all,** VM bays have to be tried on x86-64, which most servers are.
+**Before anyone relies on it,** VM bays have to be tried on x86-64, which most servers are.
 
 ## What has been tried
 
@@ -240,6 +274,13 @@ In December 2026, on Kubernetes 1.37 (k3s) in an arm64 Linux VM, so slower than 
   program's out-of-memory score. Whether limits and freezing work there is still to be checked.
 - **Cost:** a pod whose bay had little to do took 1% of one processor, and about 620 MB of memory after use, mostly what its VM of 2 GB
   kept of files.
+
+**Step 1**, on arm64 Linux and a Mac:
+
+- **A confined bay:** neither it nor its VM's process reached the machine's own services, Docker's socket, other bays' folders or
+  private networks. The internet and DNS worked. Killing the service left the bay and its programs running. Removing a bay left nothing.
+- **The bay's network router** (`gvproxy`) takes requests from the bay, such as to open a port on the machine, unless it is told to ask for
+  a token. Bays don't have it.
 
 ## Sources
 

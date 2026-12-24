@@ -15,6 +15,7 @@ their environments. VM bays have been tried on a Mac and on arm64 Linux, but not
 - A bay starts as a copy of an OCI image, then lives on its own and updates with `apt` or `dnf`.
 - The `hangar` command is the whole interface: no daemon, accounts or open ports. On another computer, it is
   run over SSH like any other.
+- For companies, teams and home labs, there is [a server](server.md) with accounts, whose bays the same command uses.
 
 ## Why not v1's design
 
@@ -158,7 +159,8 @@ no daemon. Its files are in a folder, and whether it runs is told by a lock that
   from the VM's next start on, so that nothing that runs is ended for it. What the bay frees goes back to the computer. So does, over some
   minutes, what it keeps of files that it no longer reads.
 - **Network:** `gvproxy`, a separate program, makes the bay's connections with the computer's own. A bay can't reach
-  services that listen only on the computer's `localhost`. Hangar downloads it at the first use, pinned by hash.
+  services that listen only on the computer's `localhost`, nor have ports opened there. Hangar downloads it at the first use, pinned by
+  hash.
 - **Way in:** a socket on the computer that leads to one in the bay (vsock), where systemd starts an agent for each
   connection.
 - **Clock:** the bay's stands still while the computer sleeps, so a small service follows the computer's.
@@ -249,8 +251,8 @@ asked for, as in `ssh`, since all that runs in the environment could use the key
 sizes, signals and the exit code. The command may send only so much input that the program hasn't taken,
 so a program that doesn't read never holds up an interrupt.
 
-**Decided:** Hangar knows the bays of the computer that it runs on, and later those of [servers](server.md) that the
-person signed in to. Those of any other computer are used by running it there, so connecting, signing in and installing it
+**Decided:** Hangar knows the bays of the computer that it runs on, and those of [servers](server.md) that the person
+signed in to. Those of any other computer are used by running it there, so connecting, signing in and installing it
 there are left to `ssh` and to editors, which need them for more than bays:
 
 ```sh
@@ -285,10 +287,10 @@ editor, which can run a helper of its own in the environment.
 
 The protocol between the command and the agent stays internal, so it can change freely.
 
-**Proposed:** `hangar-types`, a small crate for such programs that are in Rust. It has the types of what `--json` writes, which the
-command itself uses too, and makes the arguments of commands. It runs nothing and opens nothing, so it also works in a plugin that is
-WebAssembly, as Jolt's are and will stay: the plugin says what to run, and the editor runs it. It is to be written along with the first
-such plugin.
+**Built:** `hangar-types`, a small crate for such programs that are in Rust. It has the types of what `--json` writes, which the
+command itself uses too. It runs nothing and opens nothing, so it also works in a plugin that is WebAssembly, as Jolt's are and will
+stay: the plugin says what to run, and the editor runs it. **Proposed:** it also makes the arguments of commands, which is to be written
+along with the first such plugin.
 
 A crate that does the work itself would not do. WebAssembly can't run a VM, over `ssh` the command is needed anyway, and a program with
 a Hangar of its own inside could be of another version than the one that has the bays. If starting a command each time is ever too slow
@@ -296,21 +298,23 @@ a Hangar of its own inside could be of another version than the one that has the
 
 ## A shared server
 
-Later: a server that people sign in to, for companies, teams and home labs. It gives them bays on its machines or in
-Kubernetes, where each bay is a pod. The bay, the agent and the protocol stay the same; the server is another way to reach
-them. [`server.md`](server.md) has the plan.
+A server that people sign in to, for companies, teams and home labs. It gives them bays on its machines, which is **built**, or in
+Kubernetes, where each bay is to be a pod. The bay, the agent and the protocol are the same; the server is another way to reach
+them. [`server.md`](server.md) has the design.
 
 ## Crates
 
 | Crate | Purpose |
 |---|---|
+| `hangar-types` | What other programs read: `--json`, and the server's API. Only types |
 | `hangar-proto` | The protocol, and carrying many connections over one |
 | `hangar-bay` | Bays on this host: settings, storage, templates, and the two kinds |
 | `hangar-agent` | Runs in a bay and holds its environments. Linux only |
 | `hangar-krun` | The process that runs a VM bay, with libkrun |
+| `hangar-link` | How the command and hosts reach a server |
+| `hangar-server` | The server: accounts, whose bay is where, and passing on connections |
+| `hangar-host` | Runs a server's bays on a machine, each confined |
 | `hangar` | The command |
-
-Later: `hangar-server`, and `hangar-host` for its machines.
 
 ## libkrun
 
@@ -338,7 +342,7 @@ Each step ends with something usable:
 6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
 7. **Resource use.** Built. `hangar stats`: what each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Built. `hangar bay share`: some of the computer's folders in a bay.
-9. **A shared server.** See [`server.md`](server.md), which has steps of its own.
+9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first is built.
 10. **Windows.**
 
 Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
