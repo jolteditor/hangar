@@ -1,6 +1,6 @@
 # A shared server
 
-The first four of its [steps](#order-of-work) are **built**. Everything that isn't marked as **built** or **decided** is **proposed**. This adds to [the architecture](architecture.md), whose words it uses.
+The first five of its [steps](#order-of-work) are **built**. Everything that isn't marked as **built** or **decided** is **proposed**. This adds to [the architecture](architecture.md), whose words it uses.
 
 People sign in to a server, and get bays on its machines or in a Kubernetes cluster. They use them with the same `hangar`
 command, and editors do too. It is for companies, and as much for a small team or a home lab.
@@ -51,7 +51,7 @@ between them. Other computers are still for `ssh`.
 - **Editors and scripts** say `--server` each time, `local` included. Otherwise what they work with would change when the person types
   `hangar use` somewhere. `hangar servers --json` tells them which there are.
 
-Until there is a web interface, administrators use the command as well: `hangar admin user`, `host` and `bay`.
+Administrators use the command as well, with `hangar admin`, or [the web interface](#the-web-interface).
 
 ## Setting it up
 
@@ -79,8 +79,9 @@ They end with it.
 **Built.** One program, and the only one that uses the database. **Decided:** that is Postgres, for everyone. There is a Compose file with both,
 and a Helm chart for Kubernetes. Whoever runs a server instead of using `ssh` can run that. The server has:
 
-- **An API** over HTTPS, `/api/v1`, for the command now and a web interface later. Unlike the agent's protocol, it is
+- **An API** over HTTPS, `/api/v1`, for the command and the web interface. Unlike the agent's protocol, it is
   versioned, and may only gain things, as people update when they like.
+- **The web interface**, whose files the program has in it.
 - **The list of bays:** whose each is, where, and what its host last reported.
 - **Requests to hosts,** each with one answer. The bay's host knows best how the bay is, so the server keeps no wish of its own beside
   that. Only for making and removing a bay does it remember that it isn't done. What it was making when it ended, it removes, and a
@@ -103,6 +104,34 @@ server joins the two:
 Point 4 is worth a lot: neither the server nor hosts have to be of the same version as anyone's command. All of it is
 WebSockets, which get through company proxies. One each is simpler than many in one, and none holds up the others. So far, the
 command and hosts don't use a proxy that `HTTPS_PROXY` names.
+
+### The web interface
+
+**Built.** It is at the server's address, for browsers, with nothing to set up. The program has it only if the pages were built before it:
+
+```sh
+(cd web && npm ci && npm run build)    # needs Node.js 22 or later
+cargo build --release -p hangar-server
+```
+
+`deploy/build.sh` puts them into the server's image too if they were built before it. It doesn't build them itself yet. Without them, the
+server says so in place of its pages, and is otherwise the same.
+
+- **Everyone** sees their bays there, with what these use of their size and of the person's limits. They create, start, stop, resize,
+  rebuild, back up, restore and delete them, change their password, and link the company's account.
+- **Administrators** also have everyone's bays, hosts, people and teams, limits, templates, backups and the record, as the audit log. They
+  can do all that `hangar admin` can.
+- **Decided:** it has no terminal and no editor. It shows the command that opens a terminal.
+- **It is up to date by itself.** The server tells a page when bays change, and the page then asks for what it shows. What takes a while
+  goes on while the person does something else, with its progress at the bottom of the window.
+- **Signing in** gives the browser a session like that of the command, though as a cookie, which no script can read and which the browser
+  doesn't send for other sites. It can't open connections to bays. The server refuses what a page of another site asks for, and has
+  browsers load nothing from elsewhere and show its pages in no other page. With HTTPS, the cookie has the prefix `__Host-`.
+- **Behind a proxy,** `--proxy` has to be set, as for the command, and `--address` be what people type.
+- **It is written with React** in [`web`](../web). The types of the API come from those in Rust, and a test keeps them the same.
+
+To work on it, `cargo run -p hangar-server --example sample` starts a server with people, hosts and bays that are only pretended, for which
+it needs Docker. `npm run dev` in `web` then shows the pages as they are changed, at `http://127.0.0.1:5173`.
 
 ## Plain machines
 
@@ -252,8 +281,8 @@ What both kinds share, of which the right to connect to someone's bay is still *
 - **Passwords** have at least 15 characters, and no rules on which, as NIST asks for when there is nothing besides. Common ones are
   refused. They are kept as Argon2id hashes.
 - **Guessing** is slowed down: after 5 failures for an account and 20 for an address, each doubles the wait, up to a minute.
-- **A second factor** (codes of an app) comes with the later steps. Passkeys come with the web interface, and only for servers with a
-  domain name, as the standard demands one.
+- **A second factor** (codes of an app) comes with the later steps, and so do passkeys in the web interface. These are only for servers
+  with a domain name, as the standard demands one.
 
 ### A company's accounts
 
@@ -403,8 +432,9 @@ Each step ends with something usable:
    three clouds.
 3. **Companies: built.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
 4. **Several machines. Built.** A new bay goes to the one with the most room, bays can be moved, and all are backed up, in a cluster too.
-5. **Later.** The web interface, on the same API. A second factor and passkeys, several servers at once, web pages of a bay
-   in the browser, SCIM, direct connections, sharing a bay.
+5. **The web interface. Built.**
+6. **Later.** A second factor and passkeys, several servers at once, web pages of a bay in the browser, SCIM, direct connections, sharing
+   a bay.
 
 **Decided:** Kubernetes comes before several machines.
 

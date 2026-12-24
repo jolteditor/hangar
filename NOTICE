@@ -3,3 +3,8 @@ Copyright 2026 The Hangar authors
 
 crates/hangar-agent/proto has files from containerd (https://github.com/containerd/containerd).
 Copyright The containerd Authors, licensed under the Apache License 2.0.
+
+The web interface uses the fonts IBM Plex Sans (https://github.com/IBM/plex), Copyright IBM Corp., and
+JetBrains Mono (https://github.com/JetBrains/JetBrainsMono), Copyright The JetBrains Mono Project Authors,
+both licensed under the SIL Open Font License 1.1. A server has the licenses of all that its pages
+are made of at /licenses.md.

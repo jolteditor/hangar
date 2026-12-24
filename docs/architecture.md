@@ -316,6 +316,8 @@ them. [`server.md`](server.md) has the design.
 | `hangar-host` | Runs a server's bays on a machine, each confined, and the one bay of a pod |
 | `hangar` | The command |
 
+[`web`](../web) has the pages of the server's web interface, which the server has in it once they are built.
+
 ## libkrun
 
 **Built:** VM bays use upstream's libkrun, 2.0 or newer, as a crate from crates.io, not a fork. v1 had a fork with 49 changes. Those
@@ -342,7 +344,7 @@ Each step ends with something usable:
 6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
 7. **Resource use.** Built. `hangar stats`: what each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Built. `hangar bay share`: some of the computer's folders in a bay.
-9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first four are built.
+9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first five are built.
 10. **Windows.**
 
 Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused

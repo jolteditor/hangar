@@ -10,11 +10,11 @@ Several agents working at once get in each other's way: they fight over ports, c
 databases. Hangar gives each piece of work an environment with its own network and its own Docker,
 while your files, tools and caches stay shared.
 
-Hangar is a command-line tool without an editor or a UI of its own. Editors can use its environments as
+Hangar is a command-line tool without an editor or a terminal of its own. Editors can use its environments as
 places to work in, as [Jolt](https://github.com/jolteditor/jolt) is meant to.
 
 For a team or a home lab, there is also a server that people sign in to, with bays on its machines or in a Kubernetes
-cluster. See [`docs/server.md`](docs/server.md) for how to set it up, and what is still missing.
+cluster, and a web interface to manage them. See [`docs/server.md`](docs/server.md) for how to set it up, and what is still missing.
 
 See [`docs/architecture.md`](docs/architecture.md) for the design and what is still open.
 
@@ -49,6 +49,16 @@ cargo test                           # runs the tests that need nothing else
 cargo test -p hangar -- --ignored    # runs those with real bays; or only container:: or vm::
 cargo test -p hangar-server -- --ignored    # runs those of the server, which start a Postgres in Docker
 cargo fmt                            # formats the code; run before every commit
+```
+
+The server's web interface is in `web`, and needs Node.js 22 or later. A server that is built after it has it:
+
+```sh
+cd web
+npm ci
+npm run build                        # and then `cargo build` for a server with these pages
+npm run check                        # checks the types, and runs the tests that need nothing else
+npm test                             # runs those with Google Chrome and a sample server, which needs Docker
 ```
 
 ## License
