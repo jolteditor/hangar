@@ -41,7 +41,7 @@ hangar limit api --memory 8G --cpus 4
 hangar freeze api                   # also: thaw, stop, start, remove, terminals, close
 
 hangar bay create work --type vm    # or container, which has to be said; --from ubuntu or rocky
-hangar bay list                     # also: start, stop, rebuild, remove
+hangar bay list                     # also: start, stop, resize, rebuild, remove
 hangar bay shell work               # a terminal in the bay itself; also: run, terminals, close
 ```
 
@@ -125,7 +125,8 @@ no daemon. Its files are in a folder, and whether it runs is told by a lock that
 - **Templates:** Hangar downloads the image from its registry, without Docker. A VM unpacks it and installs the
   packages, as macOS can't write ext4. Bays are copies of the result, which share its space where the file system can
   do that (APFS, Btrfs, XFS).
-- **Memory:** at most half of the computer's, or `--memory`. What the bay frees goes back to the computer. So does, over some
+- **Memory:** at most half of the computer's, or `--memory`. `hangar bay resize` changes it and the number of processors
+  from the VM's next start on, so that nothing that runs is ended for it. What the bay frees goes back to the computer. So does, over some
   minutes, what it keeps of files that it no longer reads.
 - **Network:** `gvproxy`, a separate program, makes the bay's connections with the computer's own. A bay can't reach
   services that listen only on the computer's `localhost`. Hangar downloads it at the first use, pinned by hash.
@@ -292,7 +293,7 @@ Each step ends with something usable:
 2. **Environments.** Built.
 3. **VM bays.** Built. Still to be tried on x86-64.
 4. **Following changes.** Built. `hangar list --watch`.
-5. **Changing a VM's size.**
+5. **Changing a VM's size.** Built. `hangar bay resize`.
 6. **Rebuilding a bay.** A new system with the same data.
 7. **Resource use.** What each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Some of the computer's folders in a bay.

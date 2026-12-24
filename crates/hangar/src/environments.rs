@@ -154,7 +154,9 @@ pub fn run(command: Command) -> Result<ExitCode> {
             change(&bays, &place, Request::CreateEnvironment { name, folder })?;
         }
         Command::List { watch: true, .. } => {
-            watch(&bays, true, |found| found.into_iter().flat_map(|bay| listed(bay.settings.name, bay.environments)).collect::<Vec<_>>())?;
+            watch(&bays, true, |found| {
+                Ok(found.into_iter().flat_map(|bay| listed(bay.settings.name, bay.environments)).collect::<Vec<_>>())
+            })?;
         }
         Command::List { json, .. } => list(&bays, json)?,
         Command::Start(named) => change_to(&bays, named, Change::Start)?,

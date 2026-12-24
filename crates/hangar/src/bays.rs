@@ -43,6 +43,16 @@ pub enum Command {
         #[arg(long, requires = "json")]
         watch: bool,
     },
+    /// Change how much of this computer a VM may use, from its next start on
+    Resize {
+        name: String,
+        /// The most memory that it takes, as in `8G`
+        #[arg(long, value_parser = memory, required_unless_present = "cpus")]
+        memory: Option<u64>,
+        /// How many processors it has
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+        cpus: Option<u8>,
+    },
     /// Start a bay. Other commands do so too, when they need it
     Start { name: String },
     /// Stop a bay and all that runs in it
@@ -104,6 +114,16 @@ struct Listed {
     template: String,
     status: Status,
     created: u64,
+    /// None for a container, which uses what there is.
+    size: Option<ListedSize>,
+}
+
+/// What a VM has from its next start on. One that runs may still have another.
+#[derive(Serialize)]
+struct ListedSize {
+    /// In bytes.
+    memory: u64,
+    processors: u8,
 }
 
 pub fn run(command: Command) -> Result<ExitCode> {
@@ -118,9 +138,14 @@ pub fn run(command: Command) -> Result<ExitCode> {
             bays.create(&name, bay_type, &from, Size { memory, processors: cpus }, &mut progress)?;
         }
         Command::List { watch: true, .. } => {
-            watch(&bays, false, |found| found.into_iter().map(|bay| listed(bay.settings, bay.status)).collect::<Vec<_>>())?;
+            watch(&bays, false, |found| found.into_iter().map(|bay| listed(bay.settings, bay.status)).collect::<Result<Vec<_>>>())?;
         }
         Command::List { json, .. } => list(bays.list()?, json)?,
+        Command::Resize { name, memory, cpus } => {
+            if bays.resize(&name, Size { memory, processors: cpus })? == Status::Running {
+                eprintln!("The bay {name} keeps its old size until it is stopped and started again");
+            }
+        }
         Command::Start { name } => bays.start(&name, &mut progress)?,
         Command::Stop { name } => bays.stop(&name)?,
         Command::Remove { name, yes } => {
@@ -189,16 +214,20 @@ pub fn confirm(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn listed(Settings { name, bay_type, template, created, .. }: Settings, status: Status) -> Listed {
-    Listed { name, bay_type, template, status, created }
+fn listed(Settings { name, bay_type, template, created, size, .. }: Settings, status: Status) -> Result<Listed> {
+    let size = match bay_type {
+        Type::Vm => Some(size.resolve().map(|(memory, processors)| ListedSize { memory, processors })?),
+        Type::Container => None,
+    };
+    Ok(Listed { name, bay_type, template, status, created, size })
 }
 
 /// Writes what `list` makes of the bays, and again each time that it is something else, until nobody reads it.
-pub fn watch<T: Serialize>(bays: &Bays, with_environments: bool, list: impl Fn(Vec<Found>) -> T) -> Result<()> {
+pub fn watch<T: Serialize>(bays: &Bays, with_environments: bool, list: impl Fn(Vec<Found>) -> Result<T>) -> Result<()> {
     let mut output = std::io::stdout().lock();
     let mut last = String::new();
     bays.watch(with_environments, |found| {
-        let line = serde_json::to_string(&list(found))? + "\n";
+        let line = serde_json::to_string(&list(found)?)? + "\n";
         if line != last {
             match output.write_all(line.as_bytes()).and_then(|()| output.flush()) {
                 Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(ControlFlow::Break(())),
@@ -216,7 +245,7 @@ pub fn watch<T: Serialize>(bays: &Bays, with_environments: bool, list: impl Fn(V
 }
 
 fn list(bays: Vec<(Settings, Status)>, json: bool) -> Result<()> {
-    let bays: Vec<_> = bays.into_iter().map(|(settings, status)| listed(settings, status)).collect();
+    let bays: Vec<_> = bays.into_iter().map(|(settings, status)| listed(settings, status)).collect::<Result<_>>()?;
     if json {
         println!("{}", serde_json::to_string(&bays)?);
         return Ok(());

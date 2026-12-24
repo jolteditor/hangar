@@ -54,6 +54,7 @@ for_both_types! {
     environments_have_dockers_that_store_images_once
     changes_are_told_as_they_happen
     people_can_use_the_same_names
+    a_vm_can_have_another_size
 }
 
 /// A bay that is removed at the end of the test.
@@ -788,4 +789,41 @@ fn people_can_use_the_same_names(bay_type: &'static str) {
     assert_eq!((one.status(), other.status()), ("running".to_owned(), "stopped".to_owned()));
     other.succeed(&["remove", &name, "--yes"]);
     assert_eq!(one.read("cat ~/owner"), "one");
+}
+
+fn a_vm_can_have_another_size(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    let resize = |arguments: &[&str]| made.hangar(&[&["resize", &made.name], arguments].concat()).output().unwrap();
+    if bay_type == "container" {
+        assert!(text(&resize(&["--cpus", "2"]).stderr).contains("Only a VM has a size"));
+        return;
+    }
+    let size = || {
+        let megabytes = made.read("awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo").parse::<u32>().unwrap();
+        // The kernel keeps some for itself.
+        (made.read("nproc"), megabytes.div_ceil(1024))
+    };
+    let listed = || {
+        let bays: serde_json::Value = serde_json::from_str(&made.succeed(&["list", "--json"])).unwrap();
+        (bays[0]["size"]["processors"].as_u64().unwrap(), bays[0]["size"]["memory"].as_u64().unwrap() >> 30)
+    };
+    assert_eq!((size(), listed()), (("4".to_owned(), 2), (4, 2)));
+
+    // What runs goes on.
+    made.read("echo kept > /tmp/file");
+    let output = resize(&["--memory", "3G", "--cpus", "2"]);
+    assert!(output.status.success() && text(&output.stderr).contains("until it is stopped"), "{}", text(&output.stderr));
+    assert_eq!(made.read("cat /tmp/file"), "kept");
+    assert_eq!((size(), listed()), (("4".to_owned(), 2), (2, 3)));
+
+    made.succeed(&["stop", &made.name]);
+    assert_eq!(size(), ("2".to_owned(), 3));
+    made.succeed(&["stop", &made.name]);
+    // What isn't said stays. A bay that is stopped has nothing to go on with.
+    let output = resize(&["--cpus", "3"]);
+    assert!(output.status.success() && output.stderr.is_empty(), "{}", text(&output.stderr));
+    assert_eq!(size(), ("3".to_owned(), 3));
+
+    assert!(text(&resize(&["--memory", "100M"]).stderr).contains("at least 512 MB"));
+    assert!(text(&resize(&["--memory", "9999G"]).stderr).contains("This computer has only"));
 }

@@ -70,12 +70,12 @@ impl Machines {
     /// Starts a machine. Its files have to be in the folder.
     pub(super) fn start(&self, folder: &Path, start: &Start, agent: &Agent, size: Size) -> Result<()> {
         let disks = DISKS.into_iter().chain(matches!(start, Start::Install).then_some(super::template::LAYERS));
-        let processors = thread::available_parallelism()?.get().min(MAX_PROCESSORS) as u8;
+        let (memory, processors) = size.resolve()?;
         let machine = Machine {
             kernel: programs::kernel()?,
             kernel_options: kernel_options(),
-            processors: size.processors.unwrap_or(processors),
-            memory: (size.memory.unwrap_or(host_memory() / 2) >> 20).try_into().context("That is too much memory")?,
+            processors,
+            memory: (memory >> 20).try_into().context("That is too much memory")?,
             disks: disks.map(PathBuf::from).collect(),
             network: self.gvproxy()?,
         };
@@ -195,11 +195,11 @@ pub fn problem(folder: &Path) -> String {
     lines.join("\n")
 }
 
-/// This computer's, in bytes.
-fn host_memory() -> u64 {
+/// This computer's memory, in bytes, and how many processors a machine can have on it.
+pub(crate) fn computer() -> Result<(u64, u8)> {
     // SAFETY: only system calls.
     let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-    pages.max(0) as u64 * size.max(0) as u64
+    Ok((pages.max(0) as u64 * size.max(0) as u64, thread::available_parallelism()?.get().min(MAX_PROCESSORS) as u8))
 }
 
 /// Writes the archive that the kernel makes its first files of, in cpio's `newc` format.

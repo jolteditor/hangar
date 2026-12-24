@@ -84,6 +84,31 @@ pub struct Size {
     pub processors: Option<u8>,
 }
 
+impl Size {
+    /// What a VM of this size has on this computer.
+    pub fn resolve(self) -> Result<(u64, u8)> {
+        let (memory, processors) = vm::machine::computer()?;
+        Ok((self.memory.unwrap_or(memory / 2), self.processors.unwrap_or(processors)))
+    }
+
+    fn check(self) -> Result<()> {
+        let (memory, processors) = vm::machine::computer()?;
+        if self.memory.is_some_and(|wanted| wanted > memory) {
+            bail!("This computer has only {} MB of memory", memory >> 20);
+        }
+        if self.memory.is_some_and(|wanted| wanted < LEAST_MEMORY) {
+            bail!("A VM needs at least {} MB of memory", LEAST_MEMORY >> 20);
+        }
+        if self.processors.is_some_and(|wanted| wanted > processors) {
+            bail!("A VM can have only {processors} processors on this computer");
+        }
+        Ok(())
+    }
+}
+
+/// With half of it, a VM starts, but Docker in it has too little.
+const LEAST_MEMORY: u64 = 512 << 20;
+
 /// Told what is being done, for the person who waits.
 pub type Progress<'a> = &'a mut dyn FnMut(&str);
 
@@ -162,6 +187,7 @@ impl Bays {
         if self.path(name).exists() {
             bail!("There is already a bay named {name}");
         }
+        size.check()?;
         let settings = Settings {
             name: name.to_owned(),
             // A new hasher starts with random numbers.
@@ -181,11 +207,27 @@ impl Bays {
             Type::Vm => self.machines.create(&settings, progress)?,
             Type::Container => container::create(&settings, progress)?,
         }
-        // Another command may read them just now, and has to find all or nothing.
-        let new = self.folder.join(format!("{name}.new"));
-        fs::write(&new, serde_json::to_string_pretty(&settings)? + "\n").context("Couldn't keep the bay's settings")?;
-        fs::rename(new, self.path(name))?;
+        self.keep(&settings)?;
         self.start(name, progress)
+    }
+
+    /// Changes what is given of a VM's size, from its next start on. Tells whether it runs, and so still has the old one.
+    pub fn resize(&self, name: &str, size: Size) -> Result<Status> {
+        let mut settings = self.settings(name)?;
+        if settings.bay_type == Type::Container {
+            bail!("Only a VM has a size. A container uses what there is");
+        }
+        size.check()?;
+        settings.size = Size { memory: size.memory.or(settings.size.memory), processors: size.processors.or(settings.size.processors) };
+        self.keep(&settings)?;
+        Ok(self.status(&settings, None))
+    }
+
+    fn keep(&self, settings: &Settings) -> Result<()> {
+        // Another command may read them just now, and has to find all or nothing.
+        let new = self.folder.join(format!("{}.{}.new", settings.name, std::process::id()));
+        fs::write(&new, serde_json::to_string_pretty(settings)? + "\n").context("Couldn't keep the bay's settings")?;
+        Ok(fs::rename(new, self.path(&settings.name))?)
     }
 
     /// All bays, by name.
