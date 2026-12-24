@@ -285,7 +285,7 @@ editor, which can run a helper of its own in the environment.
 
 The protocol between the command and the agent stays internal, so it can change freely.
 
-**Proposed:** `hangar-client`, a small crate for such programs that are in Rust. It has the types of what `--json` writes, which the
+**Proposed:** `hangar-types`, a small crate for such programs that are in Rust. It has the types of what `--json` writes, which the
 command itself uses too, and makes the arguments of commands. It runs nothing and opens nothing, so it also works in a plugin that is
 WebAssembly, as Jolt's are and will stay: the plugin says what to run, and the editor runs it. It is to be written along with the first
 such plugin.
