@@ -70,6 +70,10 @@ pub fn most_memory(size: Size) -> u64 {
 pub struct Report {
     pub bay: Option<Bay>,
     pub environments: Vec<Environment>,
+    /// Since when nobody has been connected to the bay while it runs, and nothing worked in it, in seconds since 1970. None if someone or
+    /// something uses it.
+    #[serde(default)]
+    pub unused_since: Option<u64>,
 }
 
 /// For the host of a machine.
@@ -111,6 +115,10 @@ pub enum BayTask {
     Resize(NewSize),
     Start,
     Stop,
+    /// The same if it is still unused since then. Otherwise this fails.
+    StopUnused {
+        since: u64,
+    },
     /// Sends a [`Report`], as it does by itself after each change.
     Report,
     /// Dials the server for a connection to the bay, which is started if needed. Done when that has ended.

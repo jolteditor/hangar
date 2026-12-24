@@ -9,11 +9,13 @@ mod error;
 mod hosts;
 mod hub;
 mod kubernetes;
+mod limits;
 mod listen;
 mod people;
 mod record;
 mod secrets;
 mod slowdown;
+mod teams;
 mod web;
 
 use std::net::SocketAddr;
@@ -32,9 +34,11 @@ use bays::{Bays, InCluster};
 use cluster::Cluster;
 use db::Db;
 use hosts::Hosts;
+use limits::Limits;
 use listen::{Certificate, Client, Ready};
 use people::People;
 use record::Record;
+use teams::Teams;
 use web::App;
 
 /// Gives people bays on shared machines
@@ -130,6 +134,8 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
         people,
         hosts,
         record: Record::new(db.clone(), options.keep_record),
+        teams: Teams::new(db.clone()),
+        limits: Limits::new(db.clone()),
         bays: Bays::new(db, cluster),
         has_proxy: options.proxy,
     });
@@ -159,6 +165,11 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
                 }
             }
         }
+    });
+
+    tokio::spawn({
+        let app = app.clone();
+        async move { app.bays.stop_unused().await }
     });
 
     if let Some(listener) = for_bays {

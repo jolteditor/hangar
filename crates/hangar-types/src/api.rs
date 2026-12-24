@@ -2,7 +2,7 @@
 //!
 //! What takes longer, such as making a bay, answers with an [`Event`] on each line, and with empty lines in between.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{Bay, BayType, Environment};
 
@@ -59,6 +59,8 @@ pub struct Person {
     pub is_enabled: bool,
     /// Whether they have chosen a password yet.
     pub has_password: bool,
+    #[serde(default)]
+    pub team: Option<String>,
     /// In seconds since 1970.
     pub created: u64,
 }
@@ -135,10 +137,82 @@ pub struct NewPerson {
 }
 
 /// `PATCH /people/{name}`, for administrators.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ChangePerson {
     pub is_admin: Option<bool>,
     pub is_enabled: Option<bool>,
+    /// Null takes them out of the team that they are in.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub team: Option<Option<String>>,
+}
+
+/// Tells null from what isn't given.
+fn given<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// `GET /teams`, for administrators. `POST /teams` takes a [`NewTeam`], and `DELETE /teams/{name}` nothing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Team {
+    pub name: String,
+    /// The names of those in it. Nobody is in two.
+    pub people: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NewTeam {
+    pub name: String,
+}
+
+/// What bays may use together, or do use, those that are stopped included. None is no limit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BayLimits {
+    /// How many there are.
+    pub bays: Option<u64>,
+    /// In bytes.
+    pub memory: Option<u64>,
+    pub processors: Option<u64>,
+    /// In bytes.
+    pub disk: Option<u64>,
+    /// After how many seconds a bay is stopped to which nobody is connected, and in which nothing works.
+    pub unused: Option<u64>,
+}
+
+/// Whom limits are for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whom {
+    /// Each person who has none of their own.
+    Everyone,
+    /// All in the team together.
+    Team(String),
+    Person(String),
+}
+
+/// `GET /limits`, for administrators: those of everyone, of all teams, and of people who have their own.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LimitsOf {
+    pub whom: Whom,
+    pub limits: BayLimits,
+    /// What their bays use now. None for everyone.
+    pub used: Option<BayLimits>,
+}
+
+/// `PATCH /limits`, for administrators. What isn't given stays, and null takes a limit away. For a person, what applies to everyone
+/// counts again then.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChangeLimits {
+    pub whom: Whom,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub bays: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub memory: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub processors: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub disk: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub unused: Option<Option<u64>>,
 }
 
 /// Lets one person choose their password, or one machine join, once. For people, `POST /people/{name}/code` makes a new one.

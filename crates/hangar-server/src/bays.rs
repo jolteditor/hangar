@@ -18,6 +18,7 @@ use crate::cluster::{Cluster, Settings, State, Wanted};
 use crate::db::Db;
 use crate::error::{Result, refuse};
 use crate::hub::{Peer, Peers, join};
+use crate::limits;
 use crate::people::Caller;
 use crate::record::{Actor, note};
 use crate::secrets;
@@ -47,6 +48,9 @@ const TIME_TO_LOOK: Duration = Duration::from_millis(500);
 
 /// How long a bay may be stopped before its pod ends. It starts sooner with one.
 const TIME_TO_PARK: Duration = Duration::from_secs(5 * 60);
+
+/// How often it is looked for bays that nobody uses.
+const TIME_TO_LOOK_FOR_UNUSED: Duration = Duration::from_secs(30);
 
 /// How often it is recorded that someone uses a bay, as each command connects anew.
 const TIME_TO_NOTE: Duration = Duration::from_secs(60 * 60);
@@ -393,6 +397,46 @@ impl Bays {
         }
     }
 
+    /// Stops bays that nobody has used for as long as their owner's limits say, or those of the owner's team or of everyone.
+    pub async fn stop_unused(&self) {
+        loop {
+            sleep(TIME_TO_LOOK_FOR_UNUSED).await;
+            if let Err(error) = self.stop_unused_now().await {
+                log::error!("Couldn't stop bays that nobody uses: {}", error.text());
+            }
+        }
+    }
+
+    async fn stop_unused_now(&self) -> Result<()> {
+        for row in self.unused().await? {
+            self.stop_if_unused(&row).await?;
+        }
+        Ok(())
+    }
+
+    async fn unused(&self) -> Result<Vec<Row>> {
+        let mut tx = self.db.begin().await?;
+        let select = format!(
+            "{SELECT} and (report->>'unused_since')::bigint + (
+                 select coalesce(own.unused, of_team.unused, everyone.unused) from limits everyone
+                 left join limits own on own.person = people.id left join limits of_team on of_team.team = people.team
+                 where everyone.person is null and everyone.team is null
+             ) <= extract(epoch from now())"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(select)).fetch_all(&mut *tx).await?)
+    }
+
+    async fn stop_if_unused(&self, row: &Row) -> Result<()> {
+        let since = row.report.as_ref().and_then(|report| report.unused_since);
+        let (Some(host), Some(since)) = (self.connected.get(&row.id).filter(|_| row.is_running()), since) else { return Ok(()) };
+        // It may be used again by now.
+        if let Err(error) = host.ask(&BayTask::StopUnused { since })?.done(|_| ()).await {
+            log::info!("The bay {} isn't stopped: {}", row.full_name(), error.text());
+            return Ok(());
+        }
+        self.note(&Actor::default(), "bay.stop", row, "Nobody used it").await
+    }
+
     /// Ends the pods of bays that have been stopped for a while, as someone may shut a bay down from inside. Also deletes what couldn't be
     /// deleted before.
     pub async fn look_after_cluster(&self) {
@@ -467,6 +511,7 @@ impl Bays {
             refuse!(SERVICE_UNAVAILABLE, "No host is connected that could have the bay");
         };
         let size = size(self.usual(host, new.size), self.most(host).context("The host was connected")?)?;
+        limits::check(&mut tx, caller.id, &id, None, size).await?;
         let added = sqlx::query(
             "insert into bays (id, owner, host, name, state, token, memory, processors, disk, is_container)
              values ($1, $2, $3, $4, 'creating', $5, $6, $7, $8, $9)
@@ -689,28 +734,47 @@ impl Bays {
             if size.disk < now.disk {
                 refuse!(BAD_REQUEST, "The bay's volume can't get smaller");
             }
-            if size.disk > now.disk {
-                cluster.grow(&Wanted { size, ..row.wanted() }).await?;
+            self.set_size(by, row, Some(now), size).await?;
+            if size.disk > now.disk
+                && let Err(error) = cluster.grow(&Wanted { size, ..row.wanted() }).await
+            {
+                self.set_size(&Actor::default(), row, None, now).await?;
+                return Err(error.into());
             }
         } else {
-            let bay = self.host(row)?;
-            self.machine(row)?.ask(&HostTask::Resize { id: row.id.clone(), size })?.done(|_| ()).await?;
-            bay.ask(&BayTask::Resize(new))?.done(|_| ()).await?;
+            let (bay, machine) = (self.host(row)?, self.machine(row)?);
+            self.set_size(by, row, Some(now), size).await?;
+            let resize = async {
+                machine.ask(&HostTask::Resize { id: row.id.clone(), size })?.done(|_| ()).await?;
+                bay.ask(&BayTask::Resize(new))?.done(|_| ()).await
+            };
+            if let Err(error) = resize.await {
+                self.set_size(&Actor::default(), row, None, now).await?;
+                return Err(error);
+            }
         }
-        let mut tx = self.db.begin().await?;
-        sqlx::query("update bays set memory = $1, processors = $2, disk = $3 where id = $4")
-            .bind(size.memory as i64)
-            .bind(i16::from(size.processors))
-            .bind(size.disk.map(|disk| disk as i64))
-            .bind(&row.id)
-            .execute(&mut *tx)
-            .await?;
-        note(&mut tx, by, "bay.resize", &row.full_name(), &describe(size)).await?;
-        tx.commit().await?;
         self.changed(row.owner);
         let row = self.find(row.owner, &row.name).await?;
         let Some(bay) = self.bay(&row) else { refuse!(BAD_GATEWAY, "The bay's host said nothing of it") };
         Ok(bay)
+    }
+
+    /// Keeps a new size, if the owner's limits allow it. They aren't looked at if no old one is given.
+    async fn set_size(&self, by: &Actor, row: &Row, old: Option<Size>, new: Size) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("select from hosts order by id for update").execute(&mut *tx).await?;
+        if old.is_some() {
+            limits::check(&mut tx, row.owner, &row.id, old, new).await?;
+        }
+        sqlx::query("update bays set memory = $1, processors = $2, disk = $3 where id = $4")
+            .bind(new.memory as i64)
+            .bind(i16::from(new.processors))
+            .bind(new.disk.map(|disk| disk as i64))
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
+        note(&mut tx, by, "bay.resize", &row.full_name(), &describe(new)).await?;
+        Ok(tx.commit().await?)
     }
 
     /// A connection to the bay, dialled by its host.

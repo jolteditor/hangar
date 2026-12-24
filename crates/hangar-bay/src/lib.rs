@@ -551,9 +551,21 @@ impl Bays {
         Ok(self.environments_now(name, status)?.into_iter().map(|environment| told(name, environment)).collect())
     }
 
+    /// How many seconds of a processor's time all in the bay has taken since it started. None if it doesn't run.
+    pub fn processor_time(&self, name: &str) -> Result<Option<f64>> {
+        let Some(connection) = self.connect_running(&self.settings(name)?)? else { return Ok(None) };
+        let Reply::ProcessorTime(seconds) = connection.ask(Request::ProcessorTime, &mut |_| ())? else {
+            bail!("Unexpected answer from the bay {name}");
+        };
+        Ok(Some(seconds))
+    }
+
     fn environments_now(&self, name: &str, status: Status) -> Result<Vec<EnvironmentInfo>> {
-        if status == Status::Running {
-            let Reply::Environments(environments) = self.connect(name, &mut |_| ())?.ask(Request::Environments, &mut |_| ())? else {
+        // It may have been stopped since.
+        if status == Status::Running
+            && let Some(connection) = self.connect_running(&self.settings(name)?)?
+        {
+            let Reply::Environments(environments) = connection.ask(Request::Environments, &mut |_| ())? else {
                 bail!("Unexpected answer from the bay {name}");
             };
             self.remember(name, &environments)?;

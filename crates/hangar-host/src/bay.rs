@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -33,6 +34,11 @@ pub const SETTINGS: &str = "host.json";
 
 /// Locked for as long as the bay's host runs.
 pub const LOCK: &str = "host.lock";
+
+/// How often it is looked whether anything works in the bay, and how much of a processor's time that takes at least. A bay
+/// with an idle database takes a quarter of it.
+const TIME_TO_MEASURE: Duration = Duration::from_secs(30);
+const LITTLE: f64 = 0.01;
 
 /// The person's user in a bay has this ID, as the first one of a system does.
 const USER: u32 = 1000;
@@ -116,6 +122,17 @@ struct Host {
     known: Arc<Mutex<Option<i32>>>,
     /// How many tasks and connections there are.
     busy: Arc<AtomicUsize>,
+    /// How the bay is used.
+    used: Arc<Mutex<Used>>,
+}
+
+struct Used {
+    /// How many connections there are.
+    connections: usize,
+    /// When someone or something last used it, in seconds since 1970.
+    last: u64,
+    /// The same once that is a while ago.
+    unused_since: Option<u64>,
 }
 
 pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
@@ -143,6 +160,7 @@ pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
         environments: Arc::default(),
         known: Arc::default(),
         busy: Arc::default(),
+        used: Arc::new(Mutex::new(Used { connections: 0, last: now(), unused_since: None })),
     };
     if let (Some(size), Some(bay)) = (size, only(&host.bays)?) {
         host.bays.resize(&bay.name, size)?;
@@ -151,6 +169,10 @@ pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
     thread::spawn({
         let host = host.clone();
         move || host.watch(build)
+    });
+    thread::spawn({
+        let host = host.clone();
+        move || host.measure()
     });
     Runtime::new()?.block_on(async move {
         let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
@@ -177,6 +199,11 @@ fn build() -> Option<(u64, u64)> {
     Some((data.ino(), data.mtime() as u64))
 }
 
+/// In seconds since 1970.
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
 /// The bay, if it has been made.
 fn only(bays: &Bays) -> Result<Option<Bay>> {
     Ok(bays.list()?.into_iter().next())
@@ -192,7 +219,7 @@ impl Host {
                 let environments: Vec<_> = found.environments.into_iter().map(|(environment, _)| environment).collect();
                 *self.environments.lock().unwrap() = environments.clone();
                 let is_running = found.bay.status == BayStatus::Running;
-                let report = Report { bay: Some(found.bay), environments };
+                let report = Report { bay: Some(found.bay), environments, unused_since: self.unused_since() };
                 if last.as_ref() != Some(&report) {
                     last = Some(report.clone());
                     self.told.tell(FromHost::Bay(report));
@@ -206,20 +233,58 @@ impl Host {
             if let Err(error) = watched {
                 log::error!("Couldn't follow the bay: {error:#}");
             }
-            thread::sleep(std::time::Duration::from_secs(1));
+            thread::sleep(Duration::from_secs(1));
         }
     }
 
+    /// Finds out whether the bay is used.
+    fn measure(&self) {
+        let time = || {
+            let bay = only(&self.bays)?.filter(|bay| bay.status == BayStatus::Running);
+            bay.map_or(Ok(None), |bay| self.bays.processor_time(&bay.name))
+        };
+        let mut before: Option<(Instant, f64)> = None;
+        loop {
+            thread::sleep(TIME_TO_MEASURE);
+            let taken = time().unwrap_or_else(|error| {
+                log::warn!("Couldn't ask the bay whether anything works in it: {error:#}");
+                None
+            });
+            let at = Instant::now();
+            // One that doesn't run isn't unused, and one that has just started isn't yet.
+            let is_quiet = before
+                .zip(taken)
+                .is_some_and(|((before_at, before), taken)| (0.0..LITTLE).contains(&((taken - before) / (at - before_at).as_secs_f64())));
+            before = taken.map(|taken| (at, taken));
+            let is_new = {
+                let mut used = self.used.lock().unwrap();
+                if used.connections > 0 || !is_quiet {
+                    used.last = now();
+                }
+                let since = (now().saturating_sub(used.last) >= TIME_TO_MEASURE.as_secs()).then_some(used.last);
+                std::mem::replace(&mut used.unused_since, since) != since
+            };
+            if is_new && let Ok(report) = self.report() {
+                self.told.tell(FromHost::Bay(report));
+            }
+        }
+    }
+
+    fn unused_since(&self) -> Option<u64> {
+        self.used.lock().unwrap().unused_since
+    }
+
     fn report(&self) -> Result<Report> {
-        Ok(Report { bay: only(&self.bays)?, environments: self.environments.lock().unwrap().clone() })
+        let environments = self.environments.lock().unwrap().clone();
+        Ok(Report { bay: only(&self.bays)?, environments, unused_since: self.unused_since() })
     }
 
     /// The same, after having asked the bay.
     fn report_now(&self) -> Result<Report> {
-        let Some(bay) = only(&self.bays)? else { return Ok(Report { bay: None, environments: vec![] }) };
+        let Some(bay) = only(&self.bays)? else { return Ok(Report { bay: None, environments: vec![], unused_since: None }) };
         let environments = self.bays.environments(&bay.name, bay.status)?;
         *self.environments.lock().unwrap() = environments.clone();
-        Ok(Report { bay: Some(bay), environments })
+        Ok(Report { bay: Some(bay), environments, unused_since: self.unused_since() })
     }
 
     fn start(&self, task: BayTask, answer: Answer) {
@@ -227,12 +292,25 @@ impl Host {
         self.busy.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let result = match task {
-                BayTask::Connect { connection } => host.connect(&connection).await,
+                BayTask::Connect { connection } => {
+                    host.use_bay(true);
+                    let result = host.connect(&connection).await;
+                    host.use_bay(false);
+                    result
+                }
                 task => host.work(task, answer.clone()).await,
             };
             answer.end(result);
             host.busy.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+
+    /// Someone connects to the bay, or did until now.
+    fn use_bay(&self, is_new: bool) {
+        let mut used = self.used.lock().unwrap();
+        used.connections = if is_new { used.connections + 1 } else { used.connections - 1 };
+        used.last = now();
+        used.unused_since = None;
     }
 
     async fn work(&self, task: BayTask, answer: Answer) -> Result<()> {
@@ -279,6 +357,12 @@ impl Host {
             }
             BayTask::Start => self.bays.start(&self.name()?, progress),
             BayTask::Stop => self.bays.stop(&self.name()?),
+            BayTask::StopUnused { since } => {
+                if self.unused_since() != Some(since) {
+                    bail!("The bay is used again");
+                }
+                self.bays.stop(&self.name()?)
+            }
             BayTask::Report | BayTask::Connect { .. } => Ok(()),
         }
     }

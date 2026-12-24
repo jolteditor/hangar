@@ -157,6 +157,8 @@ pub enum Request {
     WatchEnvironments,
     /// Answers every second or so with what the bay and its environments use, until the connection ends.
     WatchUsage,
+    /// Answers with [`Reply::ProcessorTime`].
+    ProcessorTime,
     CreateEnvironment {
         name: String,
         folder: String,
@@ -238,6 +240,8 @@ pub enum Reply {
         bay: Usage,
         environments: Vec<(EnvironmentInfo, Usage)>,
     },
+    /// How many seconds of a processor's time all that runs in the bay has taken since it started.
+    ProcessorTime(f64),
     /// Not the answer yet: what is being done, for the person who waits.
     Progress(String),
     Done,

@@ -10,6 +10,7 @@ use crate::error::{Result, refuse};
 use crate::record::{Actor, note};
 use crate::secrets;
 use crate::slowdown::Slowdown;
+use crate::teams;
 
 /// How many wrong passwords in a row cost nothing: for an account, and for an address, which many people may share.
 const FREE_FOR_ACCOUNT: u32 = 5;
@@ -81,18 +82,20 @@ struct Row {
     is_admin: bool,
     is_enabled: bool,
     has_password: bool,
+    team: Option<String>,
     created: i64,
 }
 
 impl From<Row> for Person {
     fn from(row: Row) -> Self {
-        let Row { name, is_admin, is_enabled, has_password, created, .. } = row;
-        Self { name, is_admin, is_enabled, has_password, created: created as u64 }
+        let Row { name, is_admin, is_enabled, has_password, team, created, .. } = row;
+        Self { name, is_admin, is_enabled, has_password, team, created: created as u64 }
     }
 }
 
 const COLUMNS: &str =
-    "id, name, is_admin, is_enabled, password is not null as has_password, extract(epoch from created)::bigint as created";
+    "id, name, is_admin, is_enabled, password is not null as has_password, (select teams.name from teams where teams.id = team) as team,
+        extract(epoch from created)::bigint as created";
 
 impl People {
     pub fn new(db: Db) -> Self {
@@ -329,6 +332,15 @@ impl People {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        if let Some(team) = &change.team {
+            let team_id = match team {
+                Some(team) => Some(teams::find(&mut tx, team).await?),
+                None => None,
+            };
+            sqlx::query("update people set team = $1 where id = $2").bind(team_id).bind(id).execute(&mut *tx).await?;
+            let details = team.as_ref().map_or_else(|| "None".into(), |team| format!("To {team}"));
+            note(&mut tx, by, "user.change-team", name, &details).await?;
+        }
         if change.is_enabled == Some(false) {
             for table in ["sessions", "codes"] {
                 sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table} where person = $1"))).bind(id).execute(&mut *tx).await?;
@@ -377,7 +389,7 @@ impl People {
     }
 }
 
-async fn find(tx: &mut Transaction, name: &str) -> Result<i64> {
+pub async fn find(tx: &mut Transaction, name: &str) -> Result<i64> {
     let found: Option<(i64,)> = sqlx::query_as("select id from people where name = $1").bind(name).fetch_optional(&mut **tx).await?;
     let Some((id,)) = found else { refuse!(NOT_FOUND, "There is nobody named {name}") };
     Ok(id)

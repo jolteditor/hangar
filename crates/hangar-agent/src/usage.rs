@@ -92,11 +92,16 @@ pub fn watch(mut input: impl Read + AsFd, mut tell: impl FnMut(Usage, Vec<(Envir
     }
 }
 
+/// The processors' time that all in the bay has taken, in seconds.
+pub fn processor_time() -> Result<f64> {
+    Ok(time(Path::new(BAY)).context("The bay's control group doesn't tell its time")?.as_secs_f64())
+}
+
 fn taken(environments: &[EnvironmentInfo]) -> Result<Taken> {
     let of = |EnvironmentInfo { name, .. }: &EnvironmentInfo| Some((name.clone(), time(&environment::group_of_slice(name))?));
     Ok(Taken {
         at: Instant::now(),
-        bay: time(Path::new(BAY)).context("The bay's control group doesn't tell its time")?,
+        bay: Duration::from_secs_f64(processor_time()?),
         environments: environments.iter().filter_map(of).collect(),
     })
 }

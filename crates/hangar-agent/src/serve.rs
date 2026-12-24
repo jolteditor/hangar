@@ -58,6 +58,7 @@ pub fn serve() -> Result<()> {
         Request::WatchEnvironments => {
             environment::watch(input.into_inner(), |environments| reply(&output, Reply::Environments(environments)))
         }
+        Request::ProcessorTime => reply(&output, Reply::ProcessorTime(usage::processor_time()?)),
         Request::WatchUsage => usage::watch(input.into_inner(), |bay, environments| reply(&output, Reply::Usage { bay, environments })),
         Request::CreateEnvironment { name, folder } => {
             environment::create(&name, &folder, &mut progress(&output))?;

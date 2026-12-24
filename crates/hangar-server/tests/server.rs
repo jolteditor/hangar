@@ -698,6 +698,89 @@ mod bays {
 
     #[test]
     #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn people_and_teams_have_limits() {
+        let server = Server::start();
+        let admin = server.admin();
+        let _host = Host::join(&server, &admin, "box");
+        let (ana, ben) = (server.person(&admin, "ana"), server.person(&admin, "ben"));
+        let limit = |arguments: &[&str]| admin.succeed(&[&["admin", "limit", "set"], arguments].concat());
+        let refused = |person: &Person, arguments: &[&str]| person.fail(&[&["bay"], arguments, &["--memory", "2G"]].concat());
+        let new = ["create", "other", "--type", "vm"];
+
+        limit(&["--bays", "1", "--memory", "3G"]);
+        create(&ana, "work");
+        assert!(refused(&ana, &new).contains("You can have 1 bays"));
+        limit(&["--user", "ana", "--bays", "5"]);
+        let said = refused(&ana, &new);
+        assert!(
+            said.contains("You can have 3072 MB of memory in all of your bays. The others have 2048, and this one would have 2048"),
+            "{said}"
+        );
+        assert!(ana.fail(&["bay", "resize", "work", "--memory", "4G"]).contains("this one would have 4096"));
+        assert_eq!(ana.json(&["bay", "list", "--json"])[0]["size"]["memory"], 2u64 << 30);
+
+        // A team has its limits together.
+        admin.succeed(&["admin", "team", "add", "core"]);
+        for name in ["ana", "ben"] {
+            admin.succeed(&["admin", "user", "team", name, "core"]);
+        }
+        assert_eq!(admin.json(&["admin", "team", "list", "--json"])[0]["people"], serde_json::json!(["ana", "ben"]));
+        limit(&["--team", "core", "--cpus", "3"]);
+        let said = refused(&ben, &["create", "work", "--type", "vm", "--cpus", "2"]);
+        assert!(said.contains("The team core can have 3 processors in all of its bays. The others have 2"), "{said}");
+        let all = admin.json(&["admin", "limit", "list", "--json"]);
+        assert_eq!((&all[0]["whom"], &all[0]["limits"]["bays"]), (&"everyone".into(), &1.into()));
+        assert_eq!((&all[1]["whom"]["team"], &all[1]["used"]["processors"]), (&"core".into(), &2.into()));
+        assert_eq!((&all[2]["whom"]["person"], &all[2]["used"]["memory"]), (&"ana".into(), &(2u64 << 30).into()));
+
+        // What there is already may stay as it is and get smaller, whatever the limits are now.
+        limit(&["--user", "ana", "--memory", "1G"]);
+        ana.succeed(&["bay", "resize", "work", "--memory", "1536M"]);
+        admin.succeed(&["admin", "team", "remove", "core"]);
+        create(&ben, "work");
+        assert!(admin.fail(&["admin", "limit", "set", "--team", "core", "--bays", "1"]).contains("no team named core"));
+        assert_eq!(record(&admin, &["--action", "team.limit"]), ["admin team.limit core"]);
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn bays_that_nobody_uses_are_stopped() {
+        let server = Server::start();
+        let admin = server.admin();
+        let _host = Host::join(&server, &admin, "box");
+        let names = ["unused", "connected", "working"];
+        thread::scope(|scope| {
+            for name in names {
+                let admin = &admin;
+                scope.spawn(move || create(admin, name));
+            }
+        });
+        let mut connected = admin.command(&["bay", "run", "connected", "--", "sleep", "1000"]).spawn().unwrap();
+        // Nobody is connected to it, as when an agent goes on by itself.
+        let work = "sudo systemd-run --quiet sh -c 'while :; do timeout 0.1 sh -c \"while :; do :; done\"; sleep 1; done'";
+        admin.succeed(&["bay", "run", "working", "--", "sh", "-c", work]);
+        admin.succeed(&["admin", "limit", "set", "--unused", "1m"]);
+        let running = || {
+            let bays = admin.json(&["bay", "list", "--json"]);
+            let running = bays.as_array().unwrap().iter().filter(|bay| bay["status"] == "running");
+            running.map(|bay| bay["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let start = Instant::now();
+        while running().len() == 3 && start.elapsed() < 4 * PATIENCE {
+            thread::sleep(Duration::from_secs(1));
+        }
+        assert_eq!(running(), ["connected", "working"]);
+        assert_eq!(record(&admin, &["--action", "bay.stop"]), ["- bay.stop admin/unused"]);
+        thread::sleep(PATIENCE);
+        assert_eq!(running(), ["connected", "working"]);
+        connected.kill().unwrap();
+        connected.wait().unwrap();
+        // It starts again when it is needed.
+        admin.succeed(&["bay", "run", "unused", "--", "true"]);
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
     fn nothing_is_left_of_a_bay_that_cannot_be_made() {
         let server = Server::start();
         let admin = server.admin();

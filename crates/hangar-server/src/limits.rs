@@ -1,0 +1,183 @@
+//! What people and teams may use, and which bays are stopped as nobody uses them.
+
+use hangar_types::Size;
+use hangar_types::api::{BayLimits, ChangeLimits, LimitsOf, Whom};
+use sqlx::FromRow;
+
+use crate::db::{Db, Transaction};
+use crate::error::{Result, refuse};
+use crate::people;
+use crate::record::{Actor, note};
+use crate::teams;
+
+pub struct Limits {
+    db: Db,
+}
+
+#[derive(Clone, Copy, Default, FromRow)]
+struct Row {
+    bays: Option<i64>,
+    memory: Option<i64>,
+    processors: Option<i64>,
+    disk: Option<i64>,
+    #[sqlx(default)]
+    unused: Option<i64>,
+}
+
+impl From<Row> for BayLimits {
+    fn from(row: Row) -> Self {
+        let amount = |amount: Option<i64>| amount.map(|amount| amount as u64);
+        Self {
+            bays: amount(row.bays),
+            memory: amount(row.memory),
+            processors: amount(row.processors),
+            disk: amount(row.disk),
+            unused: amount(row.unused),
+        }
+    }
+}
+
+/// What all bays use together whose owner this condition is about.
+const USED: &str =
+    "select count(*) as bays, coalesce(sum(memory), 0)::bigint as memory, coalesce(sum(processors), 0)::bigint as processors,
+        coalesce(sum(disk), 0)::bigint as disk
+    from bays where state <> 'removing' and";
+
+impl Limits {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// Those of everyone, of all teams, and of people who have their own.
+    pub async fn list(&self) -> Result<Vec<LimitsOf>> {
+        let mut tx = self.db.begin().await?;
+        let mut all = vec![];
+        let select =
+            "select person, limits.team, people.name as person_name, teams.name as team_name, bays, memory, processors, disk, unused
+            from limits full join teams on teams.id = team left join people on people.id = person
+            order by team_name nulls first, person_name nulls first";
+        #[derive(FromRow)]
+        struct Named {
+            person: Option<i64>,
+            person_name: Option<String>,
+            team_name: Option<String>,
+            #[sqlx(flatten)]
+            limits: Row,
+        }
+        for Named { person, person_name, team_name, limits } in sqlx::query_as::<_, Named>(select).fetch_all(&mut *tx).await? {
+            let (whom, used) = match (team_name, person_name.zip(person)) {
+                (Some(team), _) => {
+                    let used =
+                        format!("{USED} owner in (select people.id from people join teams on teams.id = team where teams.name = $1)");
+                    let used: Row = sqlx::query_as(sqlx::AssertSqlSafe(used)).bind(&team).fetch_one(&mut *tx).await?;
+                    (Whom::Team(team), Some(used.into()))
+                }
+                (None, Some((name, person))) => (Whom::Person(name), Some(used_by(&mut tx, person, "").await?.into())),
+                (None, None) => (Whom::Everyone, None),
+            };
+            all.push(LimitsOf { whom, limits: limits.into(), used });
+        }
+        all.sort_by_key(|limits| match &limits.whom {
+            Whom::Everyone => (0, String::new()),
+            Whom::Team(name) => (1, name.clone()),
+            Whom::Person(name) => (2, name.clone()),
+        });
+        Ok(all)
+    }
+
+    pub async fn change(&self, by: &Actor, ChangeLimits { whom, bays, memory, processors, disk, unused }: ChangeLimits) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let (person, team) = match &whom {
+            Whom::Everyone => (None, None),
+            Whom::Person(name) => (Some(people::find(&mut tx, name).await?), None),
+            Whom::Team(name) => (None, Some(teams::find(&mut tx, name).await?)),
+        };
+        if person.or(team).is_some() {
+            sqlx::query("insert into limits (person, team) values ($1, $2) on conflict do nothing")
+                .bind(person)
+                .bind(team)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mut told = vec![];
+        for (column, change) in [("bays", bays), ("memory", memory), ("processors", processors), ("disk", disk), ("unused", unused)] {
+            let Some(amount) = change else { continue };
+            let update = format!("update limits set {column} = $1 where person is not distinct from $2 and team is not distinct from $3");
+            sqlx::query(sqlx::AssertSqlSafe(update))
+                .bind(amount.map(|amount| i64::try_from(amount).unwrap_or(i64::MAX)))
+                .bind(person)
+                .bind(team)
+                .execute(&mut *tx)
+                .await?;
+            told.push(format!("{column}: {}", amount.map_or_else(|| "none".into(), |amount| amount.to_string())));
+        }
+        let about = match &whom {
+            Whom::Everyone => "everyone",
+            Whom::Person(name) | Whom::Team(name) => name,
+        };
+        note(&mut tx, by, if team.is_some() { "team.limit" } else { "user.limit" }, about, &told.join(", ")).await?;
+        Ok(tx.commit().await?)
+    }
+}
+
+async fn used_by(tx: &mut Transaction, person: i64, except: &str) -> Result<Row> {
+    let used = format!("{USED} owner = $1 and id <> $2");
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(used)).bind(person).bind(except).fetch_one(&mut **tx).await?)
+}
+
+/// Refuses a bay of this size, or this new size of a bay, if its owner or their team would have too much then. Those who call this take
+/// turns, as they lock all hosts.
+pub async fn check(tx: &mut Transaction, owner: i64, bay: &str, old: Option<Size>, new: Size) -> Result<()> {
+    let limits: Row = sqlx::query_as(
+        "select coalesce(own.bays, everyone.bays) as bays, coalesce(own.memory, everyone.memory) as memory,
+             coalesce(own.processors, everyone.processors) as processors, coalesce(own.disk, everyone.disk) as disk
+         from limits everyone left join limits own on own.person = $1 where everyone.person is null and everyone.team is null",
+    )
+    .bind(owner)
+    .fetch_one(&mut **tx)
+    .await?;
+    let used = used_by(tx, owner, bay).await?;
+    compare("You", "your", limits, used, old, new)?;
+
+    let team: Option<(i64, String)> =
+        sqlx::query_as("select teams.id, teams.name from teams join people on team = teams.id where people.id = $1")
+            .bind(owner)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((team, name)) = team else { return Ok(()) };
+    let limits: Option<Row> =
+        sqlx::query_as("select bays, memory, processors, disk from limits where team = $1").bind(team).fetch_optional(&mut **tx).await?;
+    let used = format!("{USED} owner in (select id from people where team = $1) and id <> $2");
+    let used: Row = sqlx::query_as(sqlx::AssertSqlSafe(used)).bind(team).bind(bay).fetch_one(&mut **tx).await?;
+    compare(&format!("The team {name}"), "its", limits.unwrap_or_default(), used, old, new)
+}
+
+fn compare(who: &str, whose: &str, limits: Row, used: Row, old: Option<Size>, new: Size) -> Result<()> {
+    let size = |size: Size| [size.memory >> 20, size.processors.into(), size.disk.unwrap_or_default() >> 30];
+    let is_over =
+        |limit: Option<i64>, used: Option<i64>, new: u64| limit.filter(|limit| used.unwrap_or_default() as u64 + new > *limit as u64);
+    if old.is_none()
+        && let Some(limit) = is_over(limits.bays, used.bays, 1)
+    {
+        refuse!(FORBIDDEN, "{who} can have {limit} bays, and {} there already", if limit == 1 { "that one is" } else { "those are" });
+    }
+    let megabytes = |bytes: Option<i64>| bytes.map(|bytes| bytes >> 20);
+    let gigabytes = |bytes: Option<i64>| bytes.map(|bytes| bytes >> 30);
+    let all = [
+        (megabytes(limits.memory), megabytes(used.memory), "MB of memory"),
+        (limits.processors, used.processors, "processors"),
+        (gigabytes(limits.disk), gigabytes(used.disk), "GB of disk"),
+    ];
+    let old = old.map_or([0; 3], size);
+    for (((limit, used, what), old), new) in all.into_iter().zip(old).zip(size(new)) {
+        // One that gets smaller is no worse than before.
+        if let Some(limit) = is_over(limit, used, new).filter(|_| new > old) {
+            let used = used.unwrap_or_default();
+            refuse!(
+                FORBIDDEN,
+                "{who} can have {limit} {what} in all of {whose} bays. The others have {used}, and this one would have {new}"
+            );
+        }
+    }
+    Ok(())
+}

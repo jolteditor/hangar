@@ -2,16 +2,19 @@
 
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use hangar_types::BayStatus;
-use hangar_types::api::{ChangePerson, Code, Entry, Host, NewHost, NewPerson, OwnedBay, Person, Search};
+use hangar_types::api::{
+    ChangeLimits, ChangePerson, Code, Entry, Host, LimitsOf, NewHost, NewPerson, NewTeam, OwnedBay, Person, Search, Team, Whom,
+};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::bays::{confirm, print_table};
+use crate::environments::memory;
 use crate::location::Remote;
 use crate::servers;
 
@@ -26,6 +29,12 @@ pub enum Command {
     /// Manage everyone's bays
     #[command(subcommand)]
     Bay(Bay),
+    /// Manage teams, whose people have limits together
+    #[command(subcommand)]
+    Team(TeamCommand),
+    /// Manage what bays may use
+    #[command(subcommand)]
+    Limit(Limit),
     /// List what people did, the newest last
     Record {
         /// Only what this person did
@@ -69,8 +78,84 @@ pub enum User {
     Promote { name: String },
     /// Don't let someone manage the server any more
     Demote { name: String },
+    /// Have someone be in a team, and in no other
+    Team {
+        name: String,
+        /// The team. They are in none if it is left out
+        team: Option<String>,
+    },
     /// Remove someone who has no bays
     Remove { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum TeamCommand {
+    /// Add a team. Who is in it is for `hangar admin user team` to say
+    Add { name: String },
+    /// List the teams, and who is in them
+    List(Format),
+    /// Remove a team. Its people stay
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum Limit {
+    /// List the limits, and what is used of them
+    List(Format),
+    /// Set limits for each person, or for one, or for a team together. `none` takes one away. What there is already stays
+    Set {
+        /// Only for this person, for whom they count instead of everyone's
+        #[arg(long, value_name = "NAME", conflicts_with = "team")]
+        user: Option<String>,
+        /// For all in this team together
+        #[arg(long, value_name = "NAME")]
+        team: Option<String>,
+        /// How many bays there can be. Those that are stopped count too, here and in the others
+        #[arg(long, value_parser = number_or_none)]
+        bays: Option<Amount>,
+        /// How much memory all bays can have together, as in `16G`
+        #[arg(long, value_parser = memory_or_none)]
+        memory: Option<Amount>,
+        /// How many processors
+        #[arg(long, value_parser = number_or_none)]
+        cpus: Option<Amount>,
+        /// How much disk, as in `200G`
+        #[arg(long, value_parser = memory_or_none)]
+        disk: Option<Amount>,
+        /// After how long a bay is stopped to which nobody is connected and in which nothing works, as in `8h` or `30m`
+        #[arg(long, value_parser = time_or_none, value_name = "TIME")]
+        unused: Option<Amount>,
+    },
+}
+
+/// A limit, or that there is none.
+#[derive(Clone, Copy)]
+pub struct Amount(Option<u64>);
+
+fn number_or_none(text: &str) -> Result<Amount, String> {
+    if text == "none" {
+        return Ok(Amount(None));
+    }
+    text.parse().map(|amount| Amount(Some(amount))).map_err(|_| "write a number, or none".into())
+}
+
+fn memory_or_none(text: &str) -> Result<Amount, String> {
+    if text == "none" { Ok(Amount(None)) } else { memory(text).map(|bytes| Amount(Some(bytes))) }
+}
+
+fn time_or_none(text: &str) -> Result<Amount, String> {
+    if text == "none" {
+        return Ok(Amount(None));
+    }
+    let (number, unit) = text.split_at(text.len().saturating_sub(1));
+    let seconds = match unit {
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return Err("write it as in 8h or 30m, or none".into()),
+    };
+    let number: u64 = number.parse().map_err(|_| "write it as in 8h or 30m, or none")?;
+    Ok(Amount(Some(number.checked_mul(seconds).filter(|seconds| *seconds > 0).ok_or("that is no time")?)))
 }
 
 #[derive(Subcommand)]
@@ -122,6 +207,8 @@ pub fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
         Command::User(command) => users(command, &remote)?,
         Command::Host(command) => hosts(command, &remote)?,
         Command::Bay(command) => bays(command, &remote)?,
+        Command::Team(command) => teams(command, &remote)?,
+        Command::Limit(command) => limits(command, &remote)?,
         Command::Record { by, about, action, limit, before, format } => {
             record(&Search { who: by, about, action, before, limit: Some(limit) }, &format, &remote)?;
         }
@@ -142,19 +229,21 @@ fn users(command: User, remote: &Remote) -> Result<()> {
         }
         User::List(format) => {
             let people: Vec<Person> = remote.ask("GET", "/people", &())?;
-            write(&format, &people, ["NAME", "ROLE", "STATUS"], |person| {
+            write(&format, &people, ["NAME", "ROLE", "TEAM", "STATUS"], |person| {
                 let status = match (person.is_enabled, person.has_password) {
                     (false, _) => "disabled",
                     (true, false) => "no password yet",
                     (true, true) => "enabled",
                 };
-                [person.name.clone(), if person.is_admin { "administrator" } else { "user" }.into(), status.into()]
+                let role = if person.is_admin { "administrator" } else { "user" };
+                [person.name.clone(), role.into(), person.team.clone().unwrap_or_else(|| "-".into()), status.into()]
             })?;
         }
-        User::Disable { name } => change(&name, ChangePerson { is_enabled: Some(false), is_admin: None })?,
-        User::Enable { name } => change(&name, ChangePerson { is_enabled: Some(true), is_admin: None })?,
-        User::Promote { name } => change(&name, ChangePerson { is_admin: Some(true), is_enabled: None })?,
-        User::Demote { name } => change(&name, ChangePerson { is_admin: Some(false), is_enabled: None })?,
+        User::Disable { name } => change(&name, ChangePerson { is_enabled: Some(false), ..Default::default() })?,
+        User::Enable { name } => change(&name, ChangePerson { is_enabled: Some(true), ..Default::default() })?,
+        User::Promote { name } => change(&name, ChangePerson { is_admin: Some(true), ..Default::default() })?,
+        User::Demote { name } => change(&name, ChangePerson { is_admin: Some(false), ..Default::default() })?,
+        User::Team { name, team } => change(&name, ChangePerson { team: Some(team), ..Default::default() })?,
         User::Remove { name } => remote.ask("DELETE", &format!("/people/{name}"), &())?,
     }
     Ok(())
@@ -213,6 +302,60 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn teams(command: TeamCommand, remote: &Remote) -> Result<()> {
+    match command {
+        TeamCommand::Add { name } => remote.ask("POST", "/teams", &NewTeam { name })?,
+        TeamCommand::List(format) => {
+            let teams: Vec<Team> = remote.ask("GET", "/teams", &())?;
+            write(&format, &teams, ["NAME", "PEOPLE"], |team| [team.name.clone(), team.people.join(", ")])?;
+        }
+        TeamCommand::Remove { name } => remote.ask("DELETE", &format!("/teams/{name}"), &())?,
+    }
+    Ok(())
+}
+
+fn limits(command: Limit, remote: &Remote) -> Result<()> {
+    match command {
+        Limit::Set { user, team, bays, memory, cpus, disk, unused } => {
+            let whom = team.map(Whom::Team).or(user.map(Whom::Person)).unwrap_or(Whom::Everyone);
+            let [bays, memory, processors, disk, unused] =
+                [bays, memory, cpus, disk, unused].map(|amount| amount.map(|Amount(amount)| amount));
+            if [bays, memory, processors, disk, unused].iter().all(Option::is_none) {
+                bail!("Say which limit, as with --bays 3");
+            }
+            remote.ask("PATCH", "/limits", &ChangeLimits { whom, bays, memory, processors, disk, unused })
+        }
+        Limit::List(format) => {
+            let all: Vec<LimitsOf> = remote.ask("GET", "/limits", &())?;
+            write(&format, &all, ["FOR", "BAYS", "MEMORY", "CPUS", "DISK", "STOPPED UNUSED"], |of| {
+                let whom = match &of.whom {
+                    Whom::Everyone => "each person".to_owned(),
+                    Whom::Team(name) => format!("the team {name}"),
+                    Whom::Person(name) => name.clone(),
+                };
+                let used = of.used.unwrap_or_default();
+                let amount = |used: Option<u64>, limit: Option<u64>, shift: u32, unit: &str| {
+                    let show = |amount: u64| format!("{}{unit}", amount >> shift);
+                    match (used.map(show), limit.map(show)) {
+                        (Some(used), Some(limit)) => format!("{used} of {limit}"),
+                        (None, Some(limit)) => limit,
+                        (Some(used), None) => used,
+                        (None, None) => "-".into(),
+                    }
+                };
+                [
+                    whom,
+                    amount(used.bays, of.limits.bays, 0, ""),
+                    amount(used.memory, of.limits.memory, 30, "G"),
+                    amount(used.processors, of.limits.processors, 0, ""),
+                    amount(used.disk, of.limits.disk, 30, "G"),
+                    of.limits.unused.map_or_else(|| "-".into(), |seconds| format!("after {}h{:02}m", seconds / 3600, seconds / 60 % 60)),
+                ]
+            })
+        }
+    }
 }
 
 fn record(search: &Search, format: &Format, remote: &Remote) -> Result<()> {

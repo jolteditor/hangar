@@ -16,8 +16,8 @@ use futures_util::{SinkExt, StreamExt};
 use hangar_link::host::{BAY, CONNECTIONS, FromHost, HOST, Join, Joined};
 use hangar_types::Bay;
 use hangar_types::api::{
-    ChangePassword, ChangePerson, Code, Entry, Event, Everything, Failure, Host, NewBay, NewHost, NewPerson, NewSize, Opening, OwnedBay,
-    PATH, Person, Rebuild, Redeem, Search, Session, SignIn, SignOut,
+    ChangeLimits, ChangePassword, ChangePerson, Code, Entry, Event, Everything, Failure, Host, LimitsOf, NewBay, NewHost, NewPerson,
+    NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search, Session, SignIn, SignOut, Team,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{interval, sleep};
@@ -27,9 +27,11 @@ use crate::bays::{Bays, Dialler};
 use crate::error::{Error, Result, refuse};
 use crate::hosts::Hosts;
 use crate::hub::join;
+use crate::limits::Limits;
 use crate::listen::Client;
 use crate::people::{Caller, People};
 use crate::record::Record;
+use crate::teams::Teams;
 
 /// How often something is sent. Proxies end connections on which nothing is said for a minute.
 const PING: Duration = Duration::from_secs(25);
@@ -44,6 +46,8 @@ pub struct App {
     pub people: People,
     pub hosts: Hosts,
     pub record: Record,
+    pub teams: Teams,
+    pub limits: Limits,
     pub bays: Bays,
     /// Whether requests come from a proxy, which says for whom.
     pub has_proxy: bool,
@@ -72,6 +76,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/hosts", get(hosts).post(add_host))
         .route("/hosts/join", post(join_host))
         .route("/hosts/{name}", delete(remove_host))
+        .route("/teams", get(teams).post(add_team))
+        .route("/teams/{name}", delete(remove_team))
+        .route("/limits", get(limits).patch(change_limits))
         .route("/record", get(record))
         .route("/all-bays", get(all_bays))
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
@@ -330,6 +337,26 @@ async fn remove_person(State(app): Shared, Admin(by): Admin, Path(name): Path<St
 
 async fn new_code(State(app): Shared, Admin(by): Admin, Path(name): Path<String>) -> Result<Json<Code>> {
     Ok(Json(app.people.new_code(&by.actor(), &name).await?))
+}
+
+async fn teams(State(app): Shared, _: Admin) -> Result<Json<Vec<Team>>> {
+    Ok(Json(app.teams.list().await?))
+}
+
+async fn add_team(State(app): Shared, Admin(by): Admin, Json(new): Json<NewTeam>) -> Result<Json<()>> {
+    Ok(Json(app.teams.add(&by.actor(), &new.name).await?))
+}
+
+async fn remove_team(State(app): Shared, Admin(by): Admin, Path(name): Path<String>) -> Result<Json<()>> {
+    Ok(Json(app.teams.remove(&by.actor(), &name).await?))
+}
+
+async fn limits(State(app): Shared, _: Admin) -> Result<Json<Vec<LimitsOf>>> {
+    Ok(Json(app.limits.list().await?))
+}
+
+async fn change_limits(State(app): Shared, Admin(by): Admin, Json(change): Json<ChangeLimits>) -> Result<Json<()>> {
+    Ok(Json(app.limits.change(&by.actor(), change).await?))
 }
 
 async fn hosts(State(app): Shared, _: Admin) -> Result<Json<Vec<Host>>> {

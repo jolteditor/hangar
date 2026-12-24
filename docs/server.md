@@ -211,7 +211,7 @@ What follows from a pod per bay:
 
 **Decided:** there are accounts of Hangar's own, as not everyone has a provider such as Entra.
 
-What both kinds share, of which teams and the right to connect to someone's bay are still **proposed**:
+What both kinds share, of which the right to connect to someone's bay is still **proposed**:
 
 - **An account is one thing,** and how someone signs in to it another. So it can have a password, a provider, or both, and
   bays, teams and limits don't depend on which.
@@ -224,10 +224,11 @@ What both kinds share, of which teams and the right to connect to someone's bay 
   default. An administrator could use a code for a new password themselves, and get into that person's bays. The person's own password
   doesn't work then, and [the record](#the-record) has who made the code, and from where it was used.
 - **An account that has bays** can be turned off, but not removed before someone decides about the bays.
+- **Teams** are for [limits](#limits). Each person is in one at most, so that it is clear whose a bay counts as.
 
 ### Hangar's own accounts
 
-**Built**, except a second factor and teams.
+**Built**, except a second factor.
 
 - **`hangar login`** asks for the name and password in the terminal. So it needs no web page, and works over SSH.
 - **New people:** an administrator adds a name, and gets a code that works once, for three days, to pass on. Its owner chooses the
@@ -239,7 +240,6 @@ What both kinds share, of which teams and the right to connect to someone's bay 
 - **Guessing** is slowed down: after 5 failures for an account and 20 for an address, each doubles the wait, up to a minute.
 - **A second factor** (codes of an app) comes with the later steps. Passkeys come with the web interface, and only for servers with a
   domain name, as the standard demands one.
-- **Teams** come with the later steps. Administrators make them.
 
 ### A company's accounts
 
@@ -262,6 +262,28 @@ What both kinds share, of which teams and the right to connect to someone's bay 
 which the server reads again every hour, or by a proxy before the server, such as Caddy. The command and hosts trust what their system trusts, so a company or a home lab can use an
 authority of its own. Without HTTPS, `hangar login` refuses unless told otherwise, as for a network that is encrypted already.
 
+## Limits
+
+**Built.** There are none until an administrator sets them:
+
+```sh
+hangar admin limit set --bays 3 --memory 16G --cpus 8 --disk 200G    # for each person
+hangar admin limit set --user ana --bays 10                          # for one person instead
+hangar admin team add core
+hangar admin user team ana core
+hangar admin limit set --team core --memory 128G                     # for all in the team together
+hangar admin limit set --unused 8h                                   # when bays are stopped
+hangar admin limit list                                              # with what is used of them
+```
+
+- **Bays count with all that they may use,** and also while they are stopped. So a bay that was allowed once always starts.
+- **A lower limit** takes nothing away. The person can't get more until they are below it.
+- **Stopping what nobody uses:** a bay is unused when nobody is connected to it, and all in it takes less than 1% of a processor. So an
+  agent that goes on by itself keeps its bay running, and so does a terminal that someone left open. An idle bay with a database and a
+  web server took 0.24%. Its files stay, and it starts again when it is next used, but terminals and other programs in it have ended.
+  The team's time counts before everyone's, and the person's own before that.
+- **Which types** of bays there are is a setting of the cluster. Which templates is still **proposed**.
+
 ## The record
 
 **Built.** The server records who did what, when and from where: signing in and failing to, every change to people, hosts and bays, and
@@ -273,9 +295,6 @@ who connected to which bay, once an hour for each session. `hangar admin record`
 
 ## What larger set-ups need besides
 
-- **Limits:** for a person and a team, on the number of bays, processors, memory and disk; and which types, templates and sizes
-  there are.
-- **Stopping what nobody uses,** after some hours that the administrator sets. A bay starts again when someone connects, as today.
 - **Backups** of bays, to storage like S3 for plain machines, and as volume snapshots in Kubernetes.
 - **Templates** of the company's own. They are prepared once for each server rather than for each person.
 - **Measurements** for its own monitoring, from what `hangar stats` uses.
