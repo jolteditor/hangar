@@ -49,9 +49,9 @@ export function SignIn() {
   const withCode = isCode ? code.trim() : null
   return (
     <div className="sign-in">
-      <div className="brand">
+      <header className="brand">
         <strong>Hangar</strong>
-      </div>
+      </header>
       <main>
         <form onSubmit={send} aria-label="Sign in">
           <div>

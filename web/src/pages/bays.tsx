@@ -19,7 +19,7 @@ import {
   size,
   typeOf,
 } from '../format.ts'
-import { Add, Bar, BayName, Button, Command, Failed, Filter, Pairs, Panel, Section, State, Table, Tree, Use, Who, type Column } from '../kit.tsx'
+import { Add, Bar, BayName, Button, Command, Failed, Filter, Missing, Pairs, Panel, Section, State, Table, Tree, Use, Who, type Column } from '../kit.tsx'
 import { address, go, Link, usePlace } from '../route.tsx'
 import type { LimitsOf, OwnedBay, Person } from '../types.ts'
 import { useWork, useWorkOn, type Work } from '../work.ts'
@@ -139,7 +139,7 @@ export function Bays({ me }: { me: Person }) {
   return (
     <>
       {me.is_admin && <Browse bays={bays ?? []} hosts={hosts.map(({ name }) => name)} teams={teams} chosen={address(['bays'], filter)} />}
-      <div className="center">
+      <main className="center">
         <Panel title={isFirst ? 'Bays' : title} className="fill" tools={isFirst ? undefined : tools}>
           {isFirst ? (
             <FirstBay me={me} />
@@ -169,8 +169,9 @@ export function Bays({ me }: { me: Person }) {
           )}
         </Panel>
         {me.is_admin ? <Newest /> : <OwnLimitsPanel />}
-      </div>
+      </main>
       {bay && <BayPanel key={chosen} bay={bay} me={me} closes={address(['bays'], filter)} />}
+      {chosen && bays && !all.some((row) => row.id === chosen) && <Missing kind="bay" name={chosen} closes={address(['bays'], filter)} />}
       {query.has('new') && <CreateBay me={me} onClose={() => go(address(parts, filter), true)} />}
     </>
   )

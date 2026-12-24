@@ -30,12 +30,12 @@
   --soft: light-dark(#f5f5f3, #2a2b2e);
   --line: light-dark(#dcdcd8, #36383b);
   --ink: light-dark(#1e1f20, #dcddde);
-  --mute: light-dark(#5f6163, #a0a2a6);
+  --mute: light-dark(#5f6163, #abadb1);
   --accent: light-dark(#0e6b73, #58b3bb);
   --on: light-dark(#ffffff, #0d2224);
   --sel: light-dark(#d3e5e6, #234548);
   --run: light-dark(#23824f, #4db47c);
-  --warn: light-dark(#a04a00, #e59a4e);
+  --warn: light-dark(#a04a00, #e8a058);
   --on-warn: light-dark(#ffffff, #231304);
   --track: light-dark(#e2e2de, #3a3c3f);
   --link: light-dark(#0e6b73, #6cc1c8);
@@ -229,6 +229,13 @@ strong {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
+}
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 .shell > header {
   display: flex;
@@ -1229,5 +1236,70 @@ input::placeholder {
     position: sticky;
     top: 0;
     background: var(--panel);
+  }
+}
+
+/* There is no room beside the list, so what is chosen from it is over it. */
+@media (max-width: 999px) {
+  .panel.closes {
+    position: fixed;
+    z-index: 1;
+    inset: 0 0 0 auto;
+    width: 340px;
+    border-left: 1px solid var(--edge);
+    border-radius: 0;
+    box-shadow: 0 0 24px rgb(0 0 0 / 0.2);
+    overflow-y: auto;
+  }
+  .panel.closes > header {
+    position: sticky;
+    z-index: 1;
+    top: 0;
+    background: var(--panel);
+  }
+  .panel.closes > * {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 699px) {
+  .shell > header {
+    padding: 6px 12px 4px 16px;
+    flex-wrap: nowrap;
+  }
+  .shell > header > * {
+    flex: none;
+  }
+  .shell > header > .find {
+    flex: 1;
+    min-width: 0;
+  }
+  .brand span,
+  .find kbd {
+    display: none;
+  }
+  .middle {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    padding-left: 6px;
+  }
+  .middle > .center,
+  .middle > .panel {
+    flex: none;
+  }
+  .stripe {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .stripe a {
+    flex: 1 0 64px;
+  }
+  .panel.tree {
+    max-height: 190px;
+    overflow-y: auto;
+  }
+  .panel.closes {
+    width: 100%;
+    border-left: 0;
   }
 }

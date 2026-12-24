@@ -92,3 +92,23 @@ test('someone chooses between light and dark', async ({ as }) => {
   await expect(button(page, 'ana')).toBeVisible()
   expect(await ground()).toBe('rgb(21, 22, 23)')
 })
+
+test('a narrow window has room for a list and for what is chosen from it', async ({ as }) => {
+  const page = await as('priya', '/bays')
+  await page.setViewportSize({ width: 390, height: 700 })
+  await page.getByRole('link', { name: 'Running ledger' }).click()
+  await expect(button(page, 'Stop')).toBeInViewport()
+  await expect(panel(page, 'Running ledger').getByText('Open a terminal')).toBeVisible()
+  await button(page, 'Close panel').click()
+  await expect(page.getByRole('link', { name: 'Running ledger' })).toBeInViewport()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+})
+
+test('an address of something that is gone says so', async ({ as }) => {
+  const page = await as('ana', '/bays/ana/gone')
+  await expect(panel(page, 'ana/gone')).toContainText('This bay does not exist.')
+  await button(page, 'Close panel').click()
+  await expect(page).toHaveURL('/bays')
+  await page.goto('/nothing')
+  await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible()
+})

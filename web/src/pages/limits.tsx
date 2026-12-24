@@ -69,11 +69,11 @@ export function Limits() {
           }
         />
       ) : (
-        <div className="center">
+        <main className="center">
           <Panel title="Limits" className="fill">
             <div className="text">{error ? <Failed error={error} /> : limits && 'There is nobody with this name.'}</div>
           </Panel>
-        </div>
+        </main>
       )}
     </>
   )
@@ -127,7 +127,7 @@ function Edit({ whom, all, team, bays }: EditProps) {
 
   return (
     <>
-      <div className="center">
+      <main className="center">
         <Panel
           className="fill"
           title={name}
@@ -240,7 +240,7 @@ function Edit({ whom, all, team, bays }: EditProps) {
             )}
           </form>
         </Panel>
-      </div>
+      </main>
       <Aside whom={whom} name={name} bays={bays} />
     </>
   )

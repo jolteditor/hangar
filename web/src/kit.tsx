@@ -103,7 +103,7 @@ interface PanelProps {
 export function Panel({ title, tools, children, className = '', closes }: PanelProps) {
   const id = useId()
   return (
-    <section className={`panel ${className}`} aria-labelledby={id}>
+    <section className={`panel ${className}${closes ? ' closes' : ''}`} aria-labelledby={id}>
       <header>
         <h2 id={id}>{title}</h2>
         {tools && <div className="tools">{tools}</div>}
@@ -115,6 +115,15 @@ export function Panel({ title, tools, children, className = '', closes }: PanelP
       </header>
       {children}
     </section>
+  )
+}
+
+/** In place of the panel of something that an address names. It may have been deleted. */
+export function Missing({ kind, name, closes }: { kind: string; name: string; closes: string }) {
+  return (
+    <Panel title={name} className="side" closes={closes}>
+      <p className="text">This {kind} does not exist.</p>
+    </Panel>
   )
 }
 
@@ -224,7 +233,8 @@ export function Table<T>({ label, columns, rows, id, href, chosen, empty, least 
     to.click()
   }
   return (
-    <div className="scroll">
+    // Without links in it, it has to be reached with the keyboard itself, to scroll.
+    <div className="scroll" tabIndex={href ? undefined : 0}>
       <table aria-label={label} style={{ minWidth: least }}>
         <thead>
           <tr>

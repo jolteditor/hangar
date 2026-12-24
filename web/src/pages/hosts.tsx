@@ -4,7 +4,7 @@ import { ask } from '../api.ts'
 import { MoveBays } from '../bays.tsx'
 import { refresh, useBays, useEntries, useHosts } from '../data.ts'
 import { architecture, clock, date, dayOf, fullName, gigabytes, isRunning, moment, part, size, taken } from '../format.ts'
-import { Add, Bar, BayName, Button, Check, Command, Dialog, Failed, Field, Pairs, Panel, Section, State, Table, Use, type Column } from '../kit.tsx'
+import { Add, Bar, BayName, Button, Check, Command, Dialog, Failed, Field, Missing, Pairs, Panel, Section, State, Table, Use, type Column } from '../kit.tsx'
 import { address, go, Link, usePlace } from '../route.tsx'
 import type { Code, Host, OwnedBay } from '../types.ts'
 
@@ -59,8 +59,8 @@ export function Hosts() {
   const host = rows.find((row) => row.name === chosen)
   return (
     <>
-      <div className="center">
-        <Panel title="Hosts" tools={<Add href={address(parts, { new: 'host' })}>Add host</Add>}>
+      <main className="center">
+        <Panel title="Hosts" className={hosts?.length === 0 ? 'fill' : ''} tools={<Add href={address(parts, { new: 'host' })}>Add host</Add>}>
           <Failed error={error} />
           <Table
             label="Hosts"
@@ -74,8 +74,9 @@ export function Hosts() {
           />
         </Panel>
         <Scale rows={rows.filter((row) => row.memory)} />
-      </div>
+      </main>
       {host && <HostPanel key={host.name} host={host} />}
+      {chosen && hosts && !host && <Missing kind="host" name={chosen} closes="/hosts" />}
       {query.has('new') && <AddHost onClose={() => go(address(parts), true)} />}
     </>
   )
@@ -83,7 +84,7 @@ export function Hosts() {
 
 /** Each host's bays, as wide as the memory that they may use. */
 function Scale({ rows }: { rows: Row[] }) {
-  if (!rows.length) return <Panel title="Memory by host" className="fill">{null}</Panel>
+  if (!rows.length) return null
   const most = Math.max(...rows.map((row) => Math.max(row.memory!, row.allocated)))
   return (
     <Panel title="Memory by host" className="fill" tools={<span className="mute">Width shows allocated memory</span>}>

@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { ask } from '../api.ts'
 import { refresh, useAbout, useBays, useTemplates } from '../data.ts'
 import { fullName } from '../format.ts'
-import { Add, BayName, Button, Dialog, Failed, Field, Panel, Section, Table, type Column } from '../kit.tsx'
+import { Add, BayName, Button, Dialog, Failed, Field, Missing, Panel, Section, Table, type Column } from '../kit.tsx'
 import { address, go, Link, usePlace } from '../route.tsx'
 import type { OwnedBay, Template } from '../types.ts'
 
@@ -33,7 +33,7 @@ export function Templates() {
   const template = rows.find((row) => row.name === chosen)
   return (
     <>
-      <div className="center">
+      <main className="center">
         <Panel title="Templates" className="fill" tools={<Add href={address(parts, { new: 'template' })}>Add template</Add>}>
           <Failed error={error} />
           <Table
@@ -54,8 +54,9 @@ export function Templates() {
             </footer>
           )}
         </Panel>
-      </div>
+      </main>
       {template && <TemplatePanel key={template.name} template={template} />}
+      {chosen && templates && !template && <Missing kind="template" name={chosen} closes="/templates" />}
       {query.has('new') && <AddTemplate known={rows} onClose={() => go(address(parts), true)} />}
     </>
   )

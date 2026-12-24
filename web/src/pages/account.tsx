@@ -25,7 +25,7 @@ export function Account({ me }: { me: Person }) {
   const [isAsked, setAsked] = useState(false)
   const [error, setError] = useState<unknown>()
   return (
-    <div className="center">
+    <main className="center">
       <Panel title="Account" className="fill">
         <div className="block-of-settings">
           <h3>Profile</h3>
@@ -68,7 +68,7 @@ export function Account({ me }: { me: Person }) {
           <p>All your sessions end, including this one. Open terminals are disconnected. Bays continue to run.</p>
         </Dialog>
       )}
-    </div>
+    </main>
   )
 }
 

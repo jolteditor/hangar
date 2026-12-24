@@ -47,6 +47,9 @@ struct Options {
     /// Without a company's provider, and so with passwords only
     #[arg(long)]
     no_provider: bool,
+    /// As on its first day: only with the administrator `admin`, and without a provider or a place for backups
+    #[arg(long)]
+    empty: bool,
 }
 
 struct Sample {
@@ -320,7 +323,7 @@ fn pass_time() -> String {
 }
 
 fn main() -> Result<()> {
-    let Options { port, address: public, no_provider } = Options::parse();
+    let Options { port, address: public, no_provider, empty } = Options::parse();
     let address = format!("http://127.0.0.1:{port}");
     ensure!(TcpStream::connect(("127.0.0.1", port)).is_err(), "Something else is at {address}");
     let runtime = Runtime::new()?;
@@ -331,12 +334,13 @@ fn main() -> Result<()> {
     let (database, place) = Database::start()?;
     let backups = folder.path().join("backups");
     fs::create_dir(&backups)?;
-    let mut arguments: Vec<String> = ["--listen", &format!("127.0.0.1:{port}"), "--database", &place, "--address", &public]
-        .into_iter()
-        .chain(["--backups", backups.to_str().context("The folder for temporary files has an odd name")?])
-        .map(str::to_owned)
-        .collect();
-    if !no_provider {
+    let mut arguments: Vec<String> =
+        ["--listen", &format!("127.0.0.1:{port}"), "--database", &place, "--address", &public].map(str::to_owned).to_vec();
+    if !empty {
+        let backups = backups.to_str().context("The folder for temporary files has an odd name")?;
+        arguments.extend(["--backups", backups].map(str::to_owned));
+    }
+    if !no_provider && !empty {
         arguments.extend(provider.options().into_iter().chain(["--oidc-add-people".into()]));
     }
     // Both end when this function does, which the thread doesn't keep it from.
@@ -344,7 +348,10 @@ fn main() -> Result<()> {
     let (told, filled) = oneshot::channel();
     let container = database.container.clone();
     let handle = runtime.handle().clone();
-    thread::spawn(move || told.send(fill(&address, code, &container, &handle).inspect(|()| println!("Ready at {address}"))));
+    thread::spawn(move || {
+        let filled = if empty { redeem(&address, code).map(drop) } else { fill(&address, code, &container, &handle) };
+        told.send(filled.inspect(|()| println!("Ready at {address}")))
+    });
     runtime.block_on(async {
         let mut terminated = signal(SignalKind::terminate())?;
         let ended = async {

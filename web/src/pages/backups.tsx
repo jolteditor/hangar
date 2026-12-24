@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import { useAbout, useBackups, useBays, useLimits, useOwnLimits, usePeople } from '../data.ts'
 import { clock, count, fullDate, fullName, moment, part, size, taken } from '../format.ts'
-import { Button, Check, Dialog, Failed, Field, Filter, Pairs, Panel, Section, Table, Tree, Use, type Column } from '../kit.tsx'
+import { Button, Check, Dialog, Failed, Field, Filter, Missing, Pairs, Panel, Section, Table, Tree, Use, type Column } from '../kit.tsx'
 import { address, go, usePlace } from '../route.tsx'
 import type { Backup, LimitsOf, Person } from '../types.ts'
 import { start } from '../work.ts'
@@ -82,7 +82,7 @@ export function Backups({ me }: { me: Person }) {
           { name: 'Deleted bays', href: '/backups?only=deleted', note: deleted },
         ]}
       />
-      <div className="center">
+      <main className="center">
         <Panel
           title={person ?? (bay && (me.is_admin ? bay : bay.split('/')[1])) ?? (only ? 'Deleted bays' : 'All backups')}
           className="fill"
@@ -114,8 +114,9 @@ export function Backups({ me }: { me: Person }) {
             </footer>
           )}
         </Panel>
-      </div>
+      </main>
       {backup && <BackupPanel key={backup.id} backup={backup} me={me} closes={address(['backups'], { ...filter, all })} />}
+      {chosen && backups && !backup && <Missing kind="backup" name="Backup" closes={address(['backups'], filter)} />}
     </>
   )
 }

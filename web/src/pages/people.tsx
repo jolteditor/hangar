@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { ask } from '../api.ts'
 import { refresh, useBays, useEntries, useLimits, usePeople, useTeams, useWays } from '../data.ts'
 import { date, fullName, moment, size, taken } from '../format.ts'
-import { Add, BayName, Button, Check, Command, Dialog, Failed, Field, Filter, Pairs, Panel, Section, Select, Table, Tree, type Column } from '../kit.tsx'
+import { Add, BayName, Button, Check, Command, Dialog, Failed, Field, Filter, Missing, Pairs, Panel, Section, Select, Table, Tree, type Column } from '../kit.tsx'
 import { address, go, Link, usePlace } from '../route.tsx'
 import type { ChangePerson, Code, LimitsOf, OwnedBay, Person, Team, Whom } from '../types.ts'
 import { Uses } from './bays.tsx'
@@ -82,7 +82,7 @@ export function People({ me }: { me: Person }) {
           { name: 'Disabled', href: '/people?only=disabled', note: count((person) => !person.is_enabled) },
         ]}
       />
-      <div className="center">
+      <main className="center">
         <Panel
           title={team ?? { 'no-team': 'No team', administrators: 'Administrators', disabled: 'Disabled' }[only ?? ''] ?? 'Everyone'}
           className="fill"
@@ -110,8 +110,9 @@ export function People({ me }: { me: Person }) {
             empty={people && 'Nobody matches the filter.'}
           />
         </Panel>
-      </div>
+      </main>
       {person && <PersonPanel key={person.name} person={person} me={me} teams={teams} provider={provider} closes={address(['people'], filter)} />}
+      {chosen && people && !person && <Missing kind="account" name={chosen} closes={address(['people'], filter)} />}
       {query.get('new') === 'person' && <AddPerson teams={teams} team={team} onClose={close} />}
       {query.get('new') === 'team' && <EditTeam onClose={close} />}
       {query.has('edit') && shown && <EditTeam team={shown} onClose={close} />}

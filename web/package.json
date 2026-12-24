@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "check": "tsc -b && vitest run src",
-    "test": "playwright test"
+    "test": "npm run build && cargo build -p hangar-server && playwright test"
   },
   "dependencies": {
     "@fontsource/ibm-plex-sans": "^5.3.1",

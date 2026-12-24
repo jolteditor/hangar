@@ -1,10 +1,13 @@
 /** What all tests of the pages use. See `crates/hangar-server/examples/sample.rs` for who and what there is on their server. */
-import { expect, test as base, type Page } from '@playwright/test'
+import { test as base, expect, type Page } from '@playwright/test'
 
 export { expect }
 export type { Page }
 
 export const PASSWORD = 'correct horse battery staple'
+
+/** Where the server is that has nothing but its administrator `admin`. */
+export const EMPTY = 'http://127.0.0.1:7172'
 
 /** Chrome says so of each request that the server refuses, which some tests are about. */
 const REFUSED = /Failed to load resource: the server responded with a status of 4\d\d/

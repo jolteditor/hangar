@@ -87,6 +87,7 @@ export function Shell({ me }: { me: Person }) {
           <kbd>{/Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘K' : 'Ctrl K'}</kbd>
         </button>
         <UserMenu me={me} />
+        <h1 className="unseen">{section?.name ?? 'Hangar'}</h1>
       </header>
       <div className="middle">
         <nav className="stripe" aria-label="Pages">
@@ -126,13 +127,13 @@ function Page({ me, name }: { me: Person; name?: string }) {
       return <Account me={me} />
     default:
       return (
-        <div className="center">
+        <main className="center">
           <Panel title="Page not found" className="fill">
             <p className="text">
               There is no page with this address. <Link href="/bays">Go to bays</Link>
             </p>
           </Panel>
-        </div>
+        </main>
       )
   }
 }

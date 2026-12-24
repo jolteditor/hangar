@@ -62,7 +62,7 @@ export function Log() {
           ...Object.entries(KINDS).map(([kind, { name }]) => ({ name, href: address(['log'], { kind }) })),
         ]}
       />
-      <div className="center">
+      <main className="center">
         <Panel
           title={entries.length ? title(entries[0]) : 'Audit log'}
           className="fill"
@@ -102,7 +102,7 @@ export function Log() {
             </footer>
           )}
         </Panel>
-      </div>
+      </main>
     </>
   )
 }
