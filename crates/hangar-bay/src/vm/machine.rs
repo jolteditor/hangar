@@ -217,10 +217,17 @@ fn write_start(path: &Path, start: &Start, agent: &Agent) -> Result<()> {
     let mut file = io::BufWriter::new(File::create(path)?);
     let start = serde_json::to_vec(start)?;
     // The last one marks the end.
-    let entries: [(&str, u32, &[u8]); 3] = [("init", 0o100755, &agent.program), ("start.json", 0o100600, &start), ("TRAILER!!!", 0, &[])];
-    for (number, (name, mode, contents)) in entries.into_iter().enumerate() {
+    let entries: [(&str, usize, [usize; 2], &[u8]); 5] = [
+        ("init", 0o100755, [0, 0], &agent.program),
+        ("start.json", 0o100600, [0, 0], &start),
+        ("dev", 0o040755, [0, 0], &[]),
+        // A program that starts without open files, as when there is no console yet, opens this in their place.
+        ("dev/null", 0o020666, [1, 3], &[]),
+        ("TRAILER!!!", 0, [0, 0], &[]),
+    ];
+    for (number, (name, mode, [major, minor], contents)) in entries.into_iter().enumerate() {
         let name = format!("{name}\0");
-        let fields = [number + 1, mode as usize, 0, 0, 1, 0, contents.len(), 0, 0, 0, 0, name.len(), 0];
+        let fields = [number + 1, mode, 0, 0, 1, 0, contents.len(), 0, 0, major, minor, name.len(), 0];
         let fields: String = fields.iter().map(|field| format!("{field:08X}")).collect();
         let head = format!("070701{fields}{name}");
         file.write_all(head.as_bytes())?;

@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{AGENT_PORT, Boot, Start};
@@ -23,10 +23,12 @@ use nix::unistd;
 use crate::boot::{SYSTEM, UNITS, become_init, bind, prepare_system};
 use crate::install;
 
-/// What the kernel starts, with nothing but this and [`START`] in its file system.
+/// What the kernel starts, with nothing but this, [`START`] and `/dev/null` in its file system.
 pub const INIT: &str = "/init";
 
 const START: &str = "/start.json";
+
+const TIME_TO_GET_CONSOLE: Duration = Duration::from_secs(5);
 
 /// The block size of the empty file system that Hangar's disks begin with.
 const BLOCK: u64 = 4096;
@@ -50,6 +52,7 @@ fn start() -> Result<Infallible> {
         fs::create_dir_all(path)?;
         mount(Some(kind), path, Some(kind), MsFlags::empty(), None::<&str>).with_context(|| format!("Couldn't mount {path}"))?;
     }
+    open_console()?;
     let start = serde_json::from_slice(&fs::read(START)?).context("Couldn't read how to start")?;
     mount_disk("vda", SYSTEM)?;
     mount_disk("vdb", "/data")?;
@@ -57,6 +60,21 @@ fn start() -> Result<Infallible> {
         Start::Boot(boot) => boot_machine(&boot),
         Start::Install => install::serve(),
     }
+}
+
+/// Has this process write to the console. The kernel may have started it before there was one.
+fn open_console() -> Result<()> {
+    let start = Instant::now();
+    let console = loop {
+        match File::options().read(true).write(true).open("/dev/console") {
+            Ok(console) => break console,
+            Err(_) if start.elapsed() < TIME_TO_GET_CONSOLE => thread::sleep(Duration::from_millis(1)),
+            Err(error) => return Err(error).context("There is no console"),
+        }
+    };
+    unistd::dup2_stdin(&console)?;
+    unistd::dup2_stdout(&console)?;
+    Ok(unistd::dup2_stderr(&console)?)
 }
 
 /// Mounts a disk. Its file system grows if the disk is larger.
