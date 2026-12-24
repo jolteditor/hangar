@@ -1,8 +1,8 @@
-use std::io::ErrorKind;
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 
 use hangar_proto::{
-    Change, EnvironmentInfo, EnvironmentStatus, Limits, Link, MAX_PAYLOAD, Message, Reply, Request, Run, Signal, Size, Terminal,
-    TerminalInfo,
+    Change, EnvironmentInfo, EnvironmentStatus, Install, Limits, Link, MAX_PAYLOAD, Message, Reply, Request, Run, Signal, Size, Terminal,
+    TerminalInfo, introduce, meet,
 };
 
 #[test]
@@ -10,6 +10,13 @@ fn every_message_is_read_as_it_was_written() {
     let size = Size { columns: 120, rows: 40 };
     let messages = [
         Message::Ready,
+        Message::Request(Request::Install(Install {
+            layers: vec![1024, 512],
+            scripts: vec![("Finishing".into(), "true".into())],
+            variables: vec!["NAME=value".into()],
+            name_server: "192.0.2.1".into(),
+        })),
+        Message::Request(Request::PowerOff),
         Message::Request(Request::Run(Run {
             environment: Some("api".into()),
             command: vec!["echo".into(), "two words".into()],
@@ -91,4 +98,54 @@ fn a_message_too_long_to_be_read_is_not_written() {
     let mut stream = vec![];
     assert!(Message::Output(vec![0; MAX_PAYLOAD + 1]).write(&mut stream).is_err());
     assert!(stream.is_empty());
+}
+
+/// What both sides of an introduction say, byte by byte: a box may have been started by another version of Hangar.
+#[test]
+fn an_introduction_stays_the_same() {
+    let talk = |sent: &[u8], has: bool| {
+        let mut kept = None;
+        let mut connection = Recorded { incoming: Cursor::new(sent.to_vec()), outgoing: vec![] };
+        let id = meet(
+            &mut connection,
+            |id| has && id == "0abc",
+            |id, program| {
+                kept = Some((id.to_owned(), program.to_vec()));
+                Ok(())
+            },
+        );
+        (id.ok(), connection.outgoing, kept)
+    };
+    assert_eq!(talk(b"0abc\nrest", true), (Some("0abc".into()), b"+".to_vec(), None));
+    let agent = b"0abc\n\x05\0\0\0\0\0\0\0agentrest";
+    assert_eq!(talk(agent, false), (Some("0abc".into()), b"?".to_vec(), Some(("0abc".into(), b"agent".to_vec()))));
+    assert_eq!(talk(b"../../x\n", false), (None, vec![], None));
+
+    let mut connection = Recorded { incoming: Cursor::new(b"?".to_vec()), outgoing: vec![] };
+    introduce(&mut connection, "0abc", b"agent").unwrap();
+    assert_eq!(connection.outgoing, &agent[..agent.len() - 4]);
+    let mut connection = Recorded { incoming: Cursor::new(b"+".to_vec()), outgoing: vec![] };
+    introduce(&mut connection, "0abc", b"agent").unwrap();
+    assert_eq!(connection.outgoing, b"0abc\n");
+}
+
+struct Recorded {
+    incoming: Cursor<Vec<u8>>,
+    outgoing: Vec<u8>,
+}
+
+impl Read for Recorded {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.incoming.read(buffer)
+    }
+}
+
+impl Write for Recorded {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.outgoing.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }

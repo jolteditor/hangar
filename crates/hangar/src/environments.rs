@@ -7,7 +7,7 @@ use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use hangar_box::{Boxes, Status, Type};
+use hangar_box::{Boxes, Size, Status, Type};
 use hangar_proto::{Change, EnvironmentInfo, EnvironmentStatus, Limits, Reply, Request, Run};
 use serde::Serialize;
 
@@ -206,16 +206,21 @@ fn change_to(boxes: &Boxes, named: Named, change_to: Change) -> Result<()> {
 
 fn offer_box(boxes: &Boxes) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        bail!("There is no box yet, which holds environments. Make one with: hangar box create {FIRST_BOX} --type container");
+        bail!("There is no box yet, which holds environments. Make one with: hangar box create {FIRST_BOX} --type vm (or container)");
     }
-    eprint!("There is no box yet, which holds environments. Make one with Ubuntu, as a container? [Y/n] ");
+    eprintln!("There is no box yet, which holds environments. One with Ubuntu can be made now, of either type:");
+    eprintln!("  vm         a virtual machine, which keeps what runs in it away from this computer");
+    eprintln!("  container  a privileged Docker container, which is lighter and prevents only accidents");
+    eprint!("Type: ");
     std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
-    if !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes") {
-        bail!("To choose for yourself, use: hangar box create --help");
-    }
-    boxes.create(FIRST_BOX, Type::Container, "ubuntu", &mut progress)
+    let box_type = match answer.trim() {
+        "vm" => Type::Vm,
+        "container" => Type::Container,
+        _ => bail!("No box was made. For all choices, see: hangar box create --help"),
+    };
+    boxes.create(FIRST_BOX, box_type, "ubuntu", Size::default(), &mut progress)
 }
 
 fn list(boxes: &Boxes, json: bool) -> Result<()> {
@@ -288,7 +293,7 @@ fn forward(boxes: &Boxes, named: Named, ports: &[(u16, u16)]) -> Result<()> {
 }
 
 /// A number of bytes, as in `512M` or `8G`, with zero for no limit.
-fn memory(text: &str) -> Result<u64, String> {
+pub fn memory(text: &str) -> Result<u64, String> {
     if text == "none" {
         return Ok(0);
     }

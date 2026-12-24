@@ -1,15 +1,18 @@
 //! The boxes on this computer: Linux systems that hold environments.
 //!
-//! A box's files are with what runs it, such as Docker. This computer keeps only its settings, a file for
-//! each box.
+//! A box's files are with what runs it: in Docker's volumes, or on the disks of a VM. Besides, there is a file with
+//! each box's settings.
 
 mod agent;
 mod container;
 mod docker;
 mod template;
+mod vm;
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Child;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,11 +20,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{EnvironmentInfo, EnvironmentStatus, Message, Reply, Request, User};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use vm::Machines;
+pub use vm::machine;
 
 /// What a box is made of.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Type {
+    /// A virtual machine.
+    Vm,
     /// A privileged Docker container.
     Container,
 }
@@ -49,6 +58,18 @@ pub struct Settings {
     pub created: u64,
     /// The person's user in it.
     pub user: User,
+    /// Of a VM.
+    #[serde(default)]
+    pub size: Size,
+}
+
+/// How much of this computer a VM may use at most.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct Size {
+    /// In bytes. Half of this computer's if none is given.
+    pub memory: Option<u64>,
+    /// All of this computer's if none is given.
+    pub processors: Option<u8>,
 }
 
 /// Told what is being done, for the person who waits.
@@ -58,14 +79,26 @@ pub type Progress<'a> = &'a mut dyn FnMut(&str);
 pub struct Connection {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
-    /// Carries the connection.
-    process: Child,
+    carrier: Carrier,
+}
+
+/// What carries a connection.
+enum Carrier {
+    Process(Child),
+    Socket(UnixStream),
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        match &mut self.carrier {
+            Carrier::Process(process) => {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+            Carrier::Socket(socket) => {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -89,6 +122,7 @@ pub struct Boxes {
     folder: PathBuf,
     /// Holds a file for each box with the environments that it last had.
     environments: PathBuf,
+    machines: Machines,
 }
 
 impl Boxes {
@@ -99,11 +133,12 @@ impl Boxes {
             .or_else(|| set("XDG_DATA_HOME").map(|folder| folder.join("hangar")))
             .or_else(|| set("HOME").map(|folder| folder.join(".local/share/hangar")))
             .context("There is no home folder: HOME is not set")?;
-        Ok(Self { folder: home.join("boxes"), environments: home.join("environments") })
+        let home = std::path::absolute(home)?;
+        Ok(Self { folder: home.join("boxes"), environments: home.join("environments"), machines: Machines::new(&home) })
     }
 
     /// Makes a box from a template, and starts it.
-    pub fn create(&self, name: &str, box_type: Type, template: &str, progress: Progress) -> Result<()> {
+    pub fn create(&self, name: &str, box_type: Type, template: &str, size: Size, progress: Progress) -> Result<()> {
         check_name(name)?;
         if self.path(name).exists() {
             bail!("There is already a box named {name}");
@@ -113,13 +148,16 @@ impl Boxes {
             box_type,
             template: template.to_owned(),
             architecture: match box_type {
+                Type::Vm => std::env::consts::ARCH.to_owned(),
                 Type::Container => container::architecture()?,
             },
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             user: person()?,
+            size,
         };
         fs::create_dir_all(&self.folder).with_context(|| format!("Couldn't make the folder {}", self.folder.display()))?;
         match box_type {
+            Type::Vm => self.machines.create(&settings, progress)?,
             Type::Container => container::create(&settings, progress)?,
         }
         fs::write(self.path(name), serde_json::to_string_pretty(&settings)? + "\n").context("Couldn't keep the box's settings")?;
@@ -129,11 +167,13 @@ impl Boxes {
     /// All boxes, by name.
     pub fn list(&self) -> Result<Vec<(Settings, Status)>> {
         let boxes = self.all()?;
-        let running = if boxes.is_empty() { None } else { container::running().ok() };
-        let status = |settings: &Settings| match &running {
-            Some(running) if running.contains(&settings.name) => Status::Running,
-            Some(_) => Status::Stopped,
-            None => Status::Unavailable,
+        let has_containers = boxes.iter().any(|settings| settings.box_type == Type::Container);
+        let running = if has_containers { container::running().ok() } else { None };
+        let status = |settings: &Settings| match (settings.box_type, &running) {
+            (Type::Vm, _) if self.machines.is_running(&settings.name) => Status::Running,
+            (Type::Container, Some(running)) if running.contains(&settings.name) => Status::Running,
+            (Type::Container, None) => Status::Unavailable,
+            _ => Status::Stopped,
         };
         Ok(boxes.into_iter().map(|settings| (settings.clone(), status(&settings))).collect())
     }
@@ -145,7 +185,7 @@ impl Boxes {
         }
         let names: Vec<_> = self.all()?.into_iter().map(|settings| settings.name).collect();
         match names.as_slice() {
-            [] => bail!("There is no box yet. Make one with: hangar box create NAME --type container"),
+            [] => bail!("There is no box yet. Make one with: hangar box create NAME --type vm (or container)"),
             [name] => Ok(name.clone()),
             _ => bail!("Say which box: {}", names.join(", ")),
         }
@@ -159,6 +199,7 @@ impl Boxes {
     pub fn stop(&self, name: &str) -> Result<()> {
         let settings = self.settings(name)?;
         match settings.box_type {
+            Type::Vm => self.machines.stop(&settings),
             Type::Container => container::stop(name),
         }
     }
@@ -167,6 +208,7 @@ impl Boxes {
     pub fn remove(&self, name: &str) -> Result<()> {
         let settings = self.settings(name)?;
         match settings.box_type {
+            Type::Vm => self.machines.remove(name)?,
             Type::Container => container::remove(name)?,
         }
         let _ = fs::remove_file(self.environments.join(format!("{name}.json")));
@@ -177,6 +219,7 @@ impl Boxes {
     pub fn connect(&self, name: &str, progress: Progress) -> Result<Connection> {
         let settings = self.settings(name)?;
         match settings.box_type {
+            Type::Vm => self.machines.connect(&settings, progress),
             Type::Container => container::connect(&settings, progress),
         }
     }
@@ -232,6 +275,11 @@ impl Boxes {
     fn path(&self, name: &str) -> PathBuf {
         self.folder.join(format!("{name}.json"))
     }
+}
+
+/// Names what the bytes are.
+fn short_hash(bytes: impl AsRef<[u8]>) -> String {
+    Sha256::digest(bytes).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A box's name is its host name too.

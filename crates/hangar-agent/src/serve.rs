@@ -17,7 +17,7 @@ use nix::sys::signal::Signal as SystemSignal;
 
 use crate::enter::Launch;
 use crate::program::{self, exit_code, read_output};
-use crate::{environment, terminal};
+use crate::{environment, machine, terminal};
 
 /// How long a program has to end by itself once the connection is gone.
 const TIME_TO_END: Duration = Duration::from_secs(5);
@@ -38,6 +38,11 @@ pub fn serve() -> Result<()> {
         None => return Ok(()),
     };
     let result = wait_for_boot().and_then(|()| match request {
+        Request::Install(_) => bail!("This is a box already"),
+        Request::PowerOff => {
+            reply(&output, Reply::Done)?;
+            machine::power_off_system()
+        }
         Request::Run(run) => serve_program(run, input, &output),
         Request::Terminal(request) => terminal::attach(request, input, &output),
         Request::Terminals { environment } => reply(&output, Reply::Terminals(terminal::list(environment.as_deref())?)),
@@ -71,7 +76,7 @@ pub fn send(output: &Mutex<File>, message: &Message) -> Result<()> {
     Ok(message.write(&mut *output.lock().unwrap())?)
 }
 
-fn reply(output: &Mutex<File>, reply: Reply) -> Result<()> {
+pub fn reply(output: &Mutex<File>, reply: Reply) -> Result<()> {
     send(output, &Message::Reply(reply))
 }
 

@@ -1,0 +1,197 @@
+//! Boxes that are virtual machines, each run by a process of its own, `hangar-krun`.
+//!
+//! A box is a folder with two disks: one for its system, and one for what is kept when that is replaced. The kernel
+//! and the agent come from Hangar at each start.
+
+mod disk;
+pub mod machine;
+mod programs;
+mod registry;
+mod template;
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use hangar_proto::{Boot, Message, Request, Start, introduce};
+use nix::sys::signal::{Signal, kill};
+
+use crate::agent::Agent;
+use crate::{Carrier, Connection, Progress, Settings};
+
+/// How long a box may take to start, and to stop by itself.
+const TIME_TO_START: Duration = Duration::from_secs(30);
+const TIME_TO_STOP: Duration = Duration::from_secs(30);
+
+pub struct Machines {
+    /// Holds a folder for each box.
+    folder: PathBuf,
+    /// Holds a folder for each template, with the same disks.
+    templates: PathBuf,
+    /// Holds what the machines run on.
+    programs: PathBuf,
+}
+
+impl Machines {
+    pub fn new(home: &Path) -> Self {
+        Self { folder: home.join("machines"), templates: home.join("templates"), programs: home.join("programs") }
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        self.folder.join(name)
+    }
+
+    pub fn create(&self, settings: &Settings, progress: Progress) -> Result<()> {
+        check_computer()?;
+        let folder = self.folder(&settings.name);
+        if folder.exists() {
+            bail!("There is already a folder {}, which may be of an earlier box. Delete it if you don't need its files", folder.display());
+        }
+        let template = self.template(&settings.template, progress)?;
+        fs::create_dir_all(&folder).with_context(|| format!("Couldn't make the folder {}", folder.display()))?;
+        for disk in machine::DISKS {
+            let copied = disk::copy(&template.join(disk), &folder.join(disk));
+            if copied.is_err() {
+                let _ = machine::delete(&folder);
+            }
+            copied.context("Couldn't copy the template")?;
+        }
+        Ok(())
+    }
+
+    pub fn is_running(&self, name: &str) -> bool {
+        machine::process(&self.folder(name)).is_some()
+    }
+
+    pub fn stop(&self, settings: &Settings) -> Result<()> {
+        let folder = self.folder(&settings.name);
+        if machine::process(&folder).is_none() {
+            return Ok(());
+        }
+        if let Some(connection) = try_connect(&folder, &Agent::find(&settings.architecture)?)
+            && connection.ask(Request::PowerOff, &mut |_| ()).is_ok()
+        {
+            let start = Instant::now();
+            while start.elapsed() < TIME_TO_STOP {
+                if machine::process(&folder).is_none() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        end(&folder)
+    }
+
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let folder = self.folder(name);
+        end(&folder)?;
+        machine::delete(&folder).context("Couldn't delete the box's files")
+    }
+
+    pub fn connect(&self, settings: &Settings, progress: Progress) -> Result<Connection> {
+        let agent = Agent::find(&settings.architecture)?;
+        let folder = self.folder(&settings.name);
+        if !folder.join(machine::DISKS[0]).exists() {
+            bail!("The box's files are gone: there is no folder {}", folder.display());
+        }
+        if machine::process(&folder).is_some() {
+            return wait_for_connection(settings, &folder, &agent);
+        }
+        // Of several commands at once, one starts it.
+        let turn = File::create(folder.join("starting"))?;
+        turn.lock()?;
+        if machine::process(&folder).is_none() {
+            progress(&format!("Starting the box {}", settings.name));
+            let boot = Boot {
+                host_name: settings.name.clone(),
+                agent_path: agent.path(),
+                user: settings.user.clone(),
+                name_server: Some(machine::GATEWAY.to_owned()),
+            };
+            self.start(&folder, &Start::Boot(boot), &agent, settings.size)?;
+        }
+        wait_for_connection(settings, &folder, &agent)
+    }
+}
+
+/// Says what is missing if this computer can't run virtual machines.
+fn check_computer() -> Result<()> {
+    if cfg!(all(target_os = "macos", not(target_arch = "aarch64"))) {
+        bail!("VMs need a Mac with Apple silicon. This one can have container boxes");
+    }
+    if cfg!(target_os = "linux") {
+        match File::options().read(true).write(true).open("/dev/kvm") {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                bail!("You may not run VMs on this computer. To be allowed to, run: sudo usermod -aG kvm $USER, and sign in again")
+            }
+            Err(error) => bail!("This computer can't run VMs, but it can have container boxes. /dev/kvm: {error}"),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_connection(settings: &Settings, folder: &Path, agent: &Agent) -> Result<Connection> {
+    let start = Instant::now();
+    loop {
+        if let Some(connection) = try_connect(folder, agent) {
+            return Ok(connection);
+        }
+        if machine::process(folder).is_none() || start.elapsed() > TIME_TO_START {
+            bail!("The box {} didn't start. {}", settings.name, machine::problem(folder));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// None if the box doesn't answer, as while it starts.
+fn try_connect(folder: &Path, agent: &Agent) -> Option<Connection> {
+    let mut socket = machine::open(folder).ok()?;
+    // macOS doesn't let it be set once the other end is gone, which is an answer too.
+    socket.set_read_timeout(Some(TIME_TO_START)).ok()?;
+    introduce(&mut socket, &agent.id, &agent.program).ok()?;
+    connection(socket)
+}
+
+/// Waits for the agent to say that it is ready.
+fn connection(socket: UnixStream) -> Option<Connection> {
+    let mut reader: Box<dyn Read + Send> = Box::new(BufReader::new(socket.try_clone().ok()?));
+    let Ok(Some(Message::Ready)) = Message::read(&mut reader) else { return None };
+    socket.set_read_timeout(None).ok()?;
+    let writer = Box::new(Writer(socket.try_clone().ok()?));
+    Some(Connection { reader, writer, carrier: Carrier::Socket(socket) })
+}
+
+/// Tells the agent when there is nothing more to come.
+struct Writer(UnixStream);
+
+impl Write for Writer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Write);
+    }
+}
+
+/// Ends a machine at once, as if its power were cut.
+fn end(folder: &Path) -> Result<()> {
+    while let Some(process) = machine::process(folder) {
+        // It may end by itself in between.
+        let _ = kill(process, Signal::SIGKILL);
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}

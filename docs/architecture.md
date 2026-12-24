@@ -3,8 +3,8 @@
 Hangar gives coding agents environments that keep out of each other's way, on this computer or one
 reached over SSH. It is a command-line tool, for people and for programs such as editors.
 
-**Built**, **decided** and **proposed** mark where each part stands. So far there are container boxes and
-their environments, on this computer.
+**Built**, **decided** and **proposed** mark where each part stands. So far there are boxes of both types and
+their environments, on this computer. VM boxes have been tried only on a Mac.
 
 ## In short
 
@@ -47,7 +47,7 @@ hangar --host devbox list           # any command, on another computer
 ```
 
 Someone with one box never has to name it. A command that needs a box or an environment starts it, and thaws
-one that is frozen. **Built:** all but `rebuild`, VMs and `--host`.
+one that is frozen. **Built:** all but `rebuild` and `--host`.
 
 ## Boxes
 
@@ -70,7 +70,7 @@ when making it. There is no default, and Hangar never takes the other type by it
 
 ### What is stored where
 
-**Built** for containers. A box has three parts, so that each can be replaced without the others:
+**Built.** A box has three parts, so that each can be replaced without the others:
 
 | Part | Holds | Replaced by |
 |---|---|---|
@@ -90,10 +90,35 @@ Nothing a person installs may end up in Hangar's part. That was v1's mistake.
 - A box starts from an OCI image, which is copied and then has no part in it. A newer one affects only
   boxes made later.
 - Hangar's own, `ubuntu` and `rocky`, are a `Dockerfile` each (`templates/`): the distribution's image plus
-  systemd and common tools. Docker builds them where they are used. VM boxes will need them published, as
-  they can't rely on Docker. Any other image with systemd works too.
+  systemd and common tools. They are built where they are used: by Docker for containers, and by a VM of
+  Hangar's for VMs. Any other image with systemd works too.
 - `ENTRYPOINT` and `CMD` are ignored, as systemd starts the box. `ENV` is kept, in
   `/etc/environment`.
+
+### VM boxes
+
+**Built.** Each VM is a process of its own, `hangar-krun`, which outlives the command that starts it. There is
+no daemon. Its files are in a folder, and whether it runs is told by a lock that it holds there.
+
+- **Start:** the kernel starts the agent, which is all that its first file system holds. The agent mounts the disks
+  and becomes the distribution's own `systemd`. So a system needs nothing of Hangar's installed.
+- **Kernel:** Hangar's own (`kernel/`), without modules, so whatever Docker and common tools need is built in.
+- **Disks:** files that seem to be 1 TB and take only the space that is used. What is deleted in the box is given
+  back. They hold ext4.
+- **Templates:** Hangar downloads the image from its registry, without Docker. A VM unpacks it and installs the
+  packages, as macOS can't write ext4. Boxes are copies of the result, which share its space where the file system can
+  do that (APFS, Btrfs, XFS).
+- **Memory:** at most half of the computer's, or `--memory`. What the box frees goes back to the computer. So does, over some
+  minutes, what it keeps of files that it no longer reads.
+- **Network:** `gvproxy`, a separate program, makes the box's connections with the computer's own. A box can't reach
+  services that listen only on the computer's `localhost`. Hangar downloads it at the first use, pinned by hash.
+- **Way in:** a socket on the computer that leads to one in the box (vsock), where systemd starts an agent for each
+  connection.
+- **Clock:** the box's stands still while the computer sleeps, so a small service follows the computer's.
+- **Reboot:** a box that is rebooted from inside stops, and starts at its next use.
+
+macOS lets only signed programs use its hypervisor. Hangar signs its copy of `hangar-krun` itself, for this
+computer only, which needs no account with Apple.
 
 ## Environments
 
@@ -147,7 +172,7 @@ them when its first environment is made (about 170 MB).
 ## The agent
 
 **Built.** `hangar-agent` is Hangar's part in the box. Nothing of it keeps running to serve connections:
-each connection starts its own (`docker exec` for a container; systemd will for a VM), serves one request
+each connection starts its own (by `docker exec` in a container, by systemd in a VM), serves one request
 and ends.
 
 - **The command brings its own agent.** It asks for the agent it was built with, by a hash of the file, and
@@ -215,14 +240,14 @@ box, the agent and the protocol stay the same; the server is another way to reac
 | `hangar-proto` | The protocol, and carrying many connections over one |
 | `hangar-box` | Boxes on this host: settings, storage, templates, and the two kinds |
 | `hangar-agent` | Runs in a box and holds its environments. Linux only |
+| `hangar-krun` | The process that runs a VM box, with libkrun |
 | `hangar` | The command, and reaching other computers over SSH |
 
-Later: `hangar-krun`, the process that runs a VM box (macOS requires such a program to be signed for it),
-and `hangar-server`.
+Later: `hangar-server`.
 
 ## libkrun
 
-**Decided:** VM boxes use upstream's libkrun, 2.0 or newer, not a fork. v1 had a fork with 49 changes. Those
+**Built:** VM boxes use upstream's libkrun, 2.0 or newer, as a crate from crates.io, not a fork. v1 had a fork with 49 changes. Those
 that a box needs are in 2.0.0: huge pages, pausing, faster device notifications, and fixes for a network that
 died under fast downloads and for one slow reader that held up all connections. The rest:
 
@@ -232,7 +257,7 @@ died under fast downloads and for one slow reader that held up all connections. 
 | Growing a VM's memory (virtio-mem) | Not needed: free memory goes back to the host |
 | Parallel disk writes, more queues, io_uring | To be measured. If it matters, upstream first |
 | PCI on arm64 Linux, more for the GPU | Not needed |
-| A longer queue for new connections, 5 now | Keep to few connections at once |
+| A longer queue for new connections, 5 now | The command tries again. 150 at once all got through |
 
 ## Order of work
 
@@ -240,7 +265,7 @@ Each step ends with something usable:
 
 1. **A box and a shell.** Built.
 2. **Environments.** Built.
-3. **VM boxes.** libkrun on a Mac, then Linux.
+3. **VM boxes.** Built, and tried on a Mac. Next: Linux, on arm64 and x86-64.
 4. **Other computers.** `--host`, and installing Hangar there.
 5. **Windows.**
 
@@ -249,12 +274,11 @@ image layers for a while, removing old versions of Docker.
 
 ## To try early
 
-- **A box under libkrun**, as upstream has it.
 - **libkrun on Windows**, new in 2.0 and still called "in development".
 
 ## What has been tried
 
-In December 2026, by hand, in containers under OrbStack:
+In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
 
 - **Boxes:** Ubuntu 26.04 and Rocky 10, side by side, each with systemd and two environments. Both
   environments ran a container named `web` on port 3000. Freezing or stopping one took its containers
@@ -272,6 +296,20 @@ In December 2026, by hand, in containers under OrbStack:
   The second environment had the image after 1.1 s. When both pulled at once, both downloaded it, and one copy
   was kept.
 - **`hangar forward`** carried 285 MB/s each way over 20 connections, and opened 300 in 0.06 s.
+- **VM boxes:** the first took 14 s to make, its template included. Later ones start in 0.5 s and stop in 0.6 s, and a
+  command takes 0.03 s. A box that does nothing took 0.5% of one processor and 100 to 200 MB of memory. After
+  work on 170,000 files, 1.7 GB were back to about 0.5 GB within 10 s. Of 1.7 GB of files that were read once, a third had
+  been given back after four minutes.
+- **VM and container** were about as fast:
+
+  | | VM | Container |
+  |---|---|---|
+  | Unpacking Linux's source, 87,000 files | 2.8 s | 3.8 s |
+  | Copying it | 2.2 s | 1.3 s |
+  | Reading all of it | 0.9 s | 0.8 s |
+  | Writing 2 GB | 2.1 s | 2.2 s |
+  | 500 small writes, each waited for | 1.4 s | 0.8 s |
+  | Output of `hangar box run` | 950 MB/s | 890 MB/s |
 - **Cost:** an environment used 0.5 MB of memory, and its Docker about 60 MB once started.
 
 v1 measured shared folders over virtiofs at 2-7 times slower than a disk for creating and deleting many

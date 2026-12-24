@@ -6,10 +6,11 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use hangar_box::{Boxes, Connection, Settings, Status, Type};
+use hangar_box::{Boxes, Connection, Settings, Size, Status, Type};
 use hangar_proto::{Reply, Request, Run, TerminalInfo};
 use serde::Serialize;
 
+use crate::environments::memory;
 use crate::session;
 
 #[derive(Subcommand)]
@@ -23,6 +24,12 @@ pub enum Command {
         /// What it is, which can't be changed later
         #[arg(long = "type", value_enum)]
         box_type: BoxType,
+        /// The most memory that a VM takes, as in `8G`. Half of this computer's if left out
+        #[arg(long, value_parser = memory)]
+        memory: Option<u64>,
+        /// How many processors a VM has. As many as this computer if left out
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+        cpus: Option<u8>,
     },
     /// List the boxes
     List {
@@ -76,7 +83,9 @@ pub enum Command {
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum BoxType {
-    /// A privileged Docker container
+    /// A virtual machine, which keeps what runs in it away from this computer
+    Vm,
+    /// A privileged Docker container, which is lighter and prevents only accidents
     Container,
 }
 
@@ -94,8 +103,13 @@ struct Listed {
 pub fn run(command: Command) -> Result<ExitCode> {
     let boxes = Boxes::open()?;
     match command {
-        Command::Create { name, from, box_type: BoxType::Container } => {
-            boxes.create(&name, Type::Container, &from, &mut progress)?;
+        Command::Create { name, from, box_type, memory, cpus } => {
+            let box_type = match box_type {
+                BoxType::Vm => Type::Vm,
+                BoxType::Container if memory.is_some() || cpus.is_some() => bail!("Only a VM has a size. A container uses what there is"),
+                BoxType::Container => Type::Container,
+            };
+            boxes.create(&name, box_type, &from, Size { memory, processors: cpus }, &mut progress)?;
         }
         Command::List { json } => list(boxes.list()?, json)?,
         Command::Start { name } => boxes.start(&name, &mut progress)?,
@@ -182,6 +196,7 @@ fn list(boxes: Vec<(Settings, Status)>, json: bool) -> Result<()> {
             Status::Unavailable => "unavailable",
         };
         let box_type = match listed.box_type {
+            Type::Vm => "vm",
             Type::Container => "container",
         };
         [listed.name.clone(), status.into(), box_type.into(), listed.template.clone()]

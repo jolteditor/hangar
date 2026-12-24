@@ -3,8 +3,8 @@
 A hangar for your coding agents: isolated environments on your own machine, or on one you reach over
 SSH.
 
-> **Status:** early. Environments work, in boxes that are containers on this computer. VMs and other computers
-> are to come.
+> **Status:** early. Environments work on this computer, in boxes that are VMs or containers. VMs have been tried
+> only on a Mac with Apple silicon. Other computers are to come.
 
 Several agents working at once get in each other's way: they fight over ports, containers and
 databases. Hangar gives each piece of work an environment with its own network and its own Docker,
@@ -17,16 +17,18 @@ See [`docs/architecture.md`](docs/architecture.md) for the design and what is st
 
 ## Trying it
 
-It needs Docker, such as OrbStack or Docker Desktop on a Mac, and a recent stable Rust toolchain. On a
-computer with an Intel or AMD processor, replace `aarch64` with `x86_64`.
+It needs a recent stable Rust toolchain, and Docker, such as OrbStack or Docker Desktop on a Mac. VMs use Docker only
+to build their kernel, which takes some minutes once. On a computer with an Intel or AMD processor, replace `aarch64`
+with `x86_64`.
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
 cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # Hangar's part inside a box
 cargo build
+kernel/build.sh                                                  # the kernel of VMs
 alias hangar="$PWD/target/debug/hangar"
 
-hangar box create work --type container   # a Linux system for environments: Ubuntu, or --from rocky
+hangar box create work --type vm          # a Linux system for environments, or --type container
 hangar create api --dir src/api           # an environment in it, for this folder in the box
 hangar shell api                          # a terminal, which outlives its window
 hangar run api -- docker run -d -p 3000:80 nginx
@@ -40,7 +42,7 @@ hangar box remove work                    # with all files in it
 
 ```sh
 cargo test                           # runs the tests that need nothing else
-cargo test -p hangar -- --ignored    # runs those with real boxes, in Docker
+cargo test -p hangar -- --ignored    # runs those with real boxes; or only container:: or vm::
 cargo fmt                            # formats the code; run before every commit
 ```
 

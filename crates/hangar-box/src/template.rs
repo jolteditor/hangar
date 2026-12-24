@@ -1,32 +1,55 @@
 //! What a box's system is made from: an OCI image that can start systemd.
 
-use anyhow::{Context as _, Result};
-use sha2::{Digest, Sha256};
-
-use crate::{Progress, docker};
-
-/// Hangar's own, by name. They are built where they are used.
+/// Hangar's own, by name, as `Dockerfile`s.
 const BUILT_IN: [(&str, &str); 2] =
     [("ubuntu", include_str!("../../../templates/ubuntu.Dockerfile")), ("rocky", include_str!("../../../templates/rocky.Dockerfile"))];
 
-/// Docker's name for the template's image, which it has afterwards.
-pub fn image(template: &str, progress: Progress) -> Result<String> {
-    let Some((name, dockerfile)) = BUILT_IN.iter().find(|(name, _)| *name == template) else {
-        if !docker::succeeds(["image", "inspect", template])? {
-            progress(&format!("Downloading {template}"));
-            docker::run(["pull", "--quiet", template])?;
-        }
-        return Ok(template.to_owned());
-    };
-    let hash: String = Sha256::digest(dockerfile).iter().take(6).map(|byte| format!("{byte:02x}")).collect();
-    let image = format!("hangar/template-{name}:{hash}");
-    if !docker::succeeds(["image", "inspect", &image])? {
-        progress(&format!("Preparing the {name} template. This takes a minute, the first time"));
-        let built = docker::run_with_input(["build", "--quiet", "--tag", &image, "-"], dockerfile.as_bytes());
-        // Of several that build it at the same time, Docker lets one name it.
-        if built.is_err() && !docker::succeeds(["image", "inspect", &image])? {
-            built.with_context(|| format!("Couldn't build the {name} template"))?;
+pub fn built_in(name: &str) -> Option<&'static str> {
+    BUILT_IN.iter().find(|(other, _)| *other == name).map(|(_, dockerfile)| *dockerfile)
+}
+
+/// The image that a `Dockerfile` of Hangar's begins with, and the scripts that it runs in it. They use nothing else.
+pub fn read(dockerfile: &str) -> (&str, Vec<String>) {
+    let mut lines = dockerfile.lines();
+    let mut image = "";
+    let mut scripts = vec![];
+    while let Some(line) = lines.next() {
+        if let Some(name) = line.strip_prefix("FROM ") {
+            image = name;
+        } else if let Some(start) = line.strip_prefix("RUN ") {
+            let mut script = start.to_owned();
+            while script.ends_with('\\') {
+                script.pop();
+                script.push_str(lines.next().unwrap_or_default());
+            }
+            scripts.push(script);
         }
     }
-    Ok(image)
+    (image, scripts)
+}
+
+/// Shell commands that end with an error if the system that they run in can't become a box.
+pub const CHECK: &str = r#"
+set -e
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+for program in /sbin/init systemd-run useradd bash curl gzip ip iptables tar; do
+    command -v $program > /dev/null || { echo "The image can't start a box: it has no $program" >&2; exit 1; }
+done
+"#;
+
+/// Shell commands that make a box's system of the one in the current folder. Its homes go to `/.hangar/data`.
+pub const FINISH: &str = r#"
+rm -f .dockerenv
+cp -a home /.hangar/data/
+rm -rf home
+mkdir home
+# So that each box gets an ID of its own.
+: > etc/machine-id
+: > etc/hosts
+"#;
+
+/// Shell commands that keep the image's variables, as in `NAME=value`.
+pub fn keep_variables(variables: &[String]) -> String {
+    let quoted = |variable: &String| format!("printf '%s\\n' '{}' >> etc/environment\n", variable.replace('\'', r"'\''"));
+    variables.iter().map(quoted).collect()
 }

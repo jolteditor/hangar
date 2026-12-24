@@ -10,6 +10,7 @@
 //!
 //! Internal to Hangar: other programs run the command.
 
+mod introduction;
 mod links;
 mod window;
 
@@ -18,6 +19,7 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub use introduction::{introduce, meet};
 pub use links::Links;
 pub use window::Window;
 
@@ -29,6 +31,33 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// The most bytes that a message carries.
 pub const MAX_PAYLOAD: usize = 1 << 20;
 
+/// The vsock port of a VM box at which its agents are reached. It must stay the same.
+pub const AGENT_PORT: u32 = 1024;
+
+/// What the agent is to do as a virtual machine's first process.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Start {
+    /// Start the box on its disks.
+    Boot(Boot),
+    /// Wait for [`Request::Install`].
+    Install,
+}
+
+/// A system to put on an empty disk, for boxes to be copied from it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Install {
+    /// The sizes of the image's layers: tar archives, one after the other on the machine's third disk.
+    pub layers: Vec<u64>,
+    /// Shell scripts, each with what it is called, to be run in the system one after the other. The folder
+    /// `/.hangar/data` is the data disk.
+    pub scripts: Vec<(String, String)>,
+    /// As in `NAME=value`, for the scripts.
+    pub variables: Vec<String>,
+    /// The address of the DNS server.
+    pub name_server: String,
+}
+
 /// How a box is to start, given to the agent that starts it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Boot {
@@ -37,6 +66,8 @@ pub struct Boot {
     /// Where the agent puts itself, for the command to find.
     pub agent_path: String,
     pub user: User,
+    /// The address of the DNS server, unless the one it is started with is right.
+    pub name_server: Option<String>,
 }
 
 /// The person's user in a box.
@@ -55,6 +86,10 @@ pub struct Size {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
+    /// Fills a VM's empty disks. Only an agent that was started for it does.
+    Install(Install),
+    /// Shuts a VM box down. The answer comes before it does.
+    PowerOff,
     /// Runs a program, which ends with the connection.
     Run(Run),
     /// Attaches to a terminal, which is started if there is none of that name.

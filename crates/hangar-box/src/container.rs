@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, bail};
 use hangar_proto::{Boot, Message};
 
 use crate::agent::Agent;
-use crate::{Connection, Progress, Settings, docker, template};
+use crate::{Carrier, Connection, Progress, Settings, docker, short_hash, template};
 
 /// On a box's container and volumes, with its name.
 const LABEL: &str = "dev.hangar.box";
@@ -25,27 +25,12 @@ const AGENT_LABEL: &str = "dev.hangar.agent";
 /// How long a box may take to start.
 const TIME_TO_START: Duration = Duration::from_secs(30);
 
-/// Copies the image that it runs in to the box's volumes. The arguments are the image's variables.
-const COPY: &str = r#"
-set -e
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-for program in /sbin/init systemd-run useradd bash curl gzip ip iptables tar; do
-    command -v $program > /dev/null || { echo "The image can't start a box: it has no $program" >&2; exit 1; }
-done
+/// Between [`template::CHECK`] and [`template::FINISH`]: copies the image that this runs in to the box's volume.
+const COPY: &str = "
 cp -a --one-file-system / /.hangar/system/
 cd /.hangar/system
 rmdir .hangar/system .hangar/data .hangar
-rm -f .dockerenv
-cp -a home /.hangar/data/
-rm -rf home
-mkdir home
-# So that each box gets an ID of its own.
-: > etc/machine-id
-: > etc/hosts
-for variable in "$@"; do
-    printf '%s\n' "$variable" >> etc/environment
-done
-"#;
+";
 
 fn container(name: &str) -> String {
     format!("hangar-box-{name}")
@@ -56,7 +41,7 @@ fn volumes(name: &str) -> [String; 2] {
 }
 
 pub fn create(settings: &Settings, progress: Progress) -> Result<()> {
-    let image = template::image(&settings.template, progress)?;
+    let image = image(&settings.template, progress)?;
     let volumes = volumes(&settings.name);
     for volume in &volumes {
         if docker::succeeds(["volume", "inspect", volume])? {
@@ -73,6 +58,27 @@ pub fn create(settings: &Settings, progress: Progress) -> Result<()> {
     result
 }
 
+/// Docker's name for the template's image, which it has afterwards.
+fn image(template: &str, progress: Progress) -> Result<String> {
+    let Some(dockerfile) = template::built_in(template) else {
+        if !docker::succeeds(["image", "inspect", template])? {
+            progress(&format!("Downloading {template}"));
+            docker::run(["pull", "--quiet", template])?;
+        }
+        return Ok(template.to_owned());
+    };
+    let image = format!("hangar/template-{template}:{}", short_hash(dockerfile));
+    if !docker::succeeds(["image", "inspect", &image])? {
+        progress(&format!("Preparing the {template} template. This takes a minute, the first time"));
+        let built = docker::run_with_input(["build", "--quiet", "--tag", &image, "-"], dockerfile.as_bytes());
+        // Of several that build it at the same time, Docker lets one name it.
+        if built.is_err() && !docker::succeeds(["image", "inspect", &image])? {
+            built.with_context(|| format!("Couldn't build the {template} template"))?;
+        }
+    }
+    Ok(image)
+}
+
 fn copy(settings: &Settings, image: &str, [system, data]: &[String; 2]) -> Result<()> {
     let label = format!("{LABEL}={}", settings.name);
     for volume in [system, data] {
@@ -82,8 +88,8 @@ fn copy(settings: &Settings, image: &str, [system, data]: &[String; 2]) -> Resul
         serde_json::from_str(&docker::run(["image", "inspect", "--format", "{{json .Config.Env}}", image])?)?;
     let (system, data) = (format!("{system}:/.hangar/system"), format!("{data}:/.hangar/data"));
     let mut arguments = vec!["run", "--rm", "--user", "0:0", "--network", "none", "--entrypoint", "/bin/sh"];
-    arguments.extend(["--volume", &system, "--volume", &data, image, "-c", COPY, "copy"]);
-    arguments.extend(variables.iter().flatten().map(String::as_str));
+    let script = [template::CHECK, COPY, template::FINISH, &template::keep_variables(&variables.unwrap_or_default())].concat();
+    arguments.extend(["--volume", &system, "--volume", &data, image, "-c", &script]);
     docker::run(arguments).context("Couldn't copy the template")?;
     Ok(())
 }
@@ -193,7 +199,7 @@ fn try_connect(name: &str, agent: &Agent) -> Result<Option<Connection>> {
     let writer = Box::new(process.stdin.take().context("No input")?);
     let mut reader: Box<dyn Read + Send> = Box::new(BufReader::new(process.stdout.take().context("No output")?));
     let answer = Message::read(&mut reader);
-    let connection = Connection { reader, writer, process };
+    let connection = Connection { reader, writer, carrier: Carrier::Process(process) };
     // Without the agent, there may be a message of Docker's instead.
     Ok(matches!(answer, Ok(Some(Message::Ready))).then_some(connection))
 }
@@ -221,7 +227,7 @@ fn make(settings: &Settings, agent: &Agent) -> Result<()> {
     }
     // It has no name, so boxes that start at the same time don't meet over one.
     let image = docker::run_with_input(["import", "-"], &archive(&agent.program)?)?;
-    let boot = Boot { host_name: settings.name.clone(), agent_path: agent.path(), user: settings.user.clone() };
+    let boot = Boot { host_name: settings.name.clone(), agent_path: agent.path(), user: settings.user.clone(), name_server: None };
     let created = docker::run([
         "create",
         "--name",

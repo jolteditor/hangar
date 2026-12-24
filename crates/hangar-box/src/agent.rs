@@ -1,10 +1,11 @@
-//! The agent that this build of Hangar puts into boxes.
+//! The parts of Hangar beside the command. One is the agent that it puts into boxes.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use sha2::{Digest, Sha256};
+
+use crate::short_hash;
 
 pub struct Agent {
     pub program: Vec<u8>,
@@ -15,15 +16,13 @@ pub struct Agent {
 impl Agent {
     /// The agent for boxes of this architecture, as Rust names it.
     pub fn find(architecture: &str) -> Result<Self> {
-        let places = places(architecture)?;
-        let Some(program) = places.iter().find_map(|path| fs::read(path).ok()) else {
-            bail!(
-                "Hangar's agent for {architecture} is missing: {}. In a build from source, make it with: \
-                 cargo build -p hangar-agent --target {architecture}-unknown-linux-musl",
-                places[0].display()
-            );
-        };
-        let id = Sha256::digest(&program).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+        let path = find(
+            &format!("hangar-agent-{architecture}"),
+            |target, profile| target.join(format!("{architecture}-unknown-linux-musl")).join(profile).join("hangar-agent"),
+            &format!("cargo build -p hangar-agent --target {architecture}-unknown-linux-musl"),
+        )?;
+        let program = fs::read(&path).with_context(|| format!("Couldn't read {}", path.display()))?;
+        let id = short_hash(&program);
         Ok(Self { program, id })
     }
 
@@ -33,13 +32,20 @@ impl Agent {
     }
 }
 
-/// Beside this program, or where Cargo builds it.
-fn places(architecture: &str) -> Result<Vec<PathBuf>> {
+/// A part of Hangar that is a file of its own: beside this program, or where it is built, which `built` says for Cargo's
+/// target folder and profile.
+pub fn find(name: &str, built: impl FnOnce(&Path, &Path) -> PathBuf, how_to_build: &str) -> Result<PathBuf> {
     let program = std::env::current_exe()?.canonicalize()?;
     let folder = program.parent().context("This program is in no folder")?;
-    let mut places = vec![folder.join(format!("hangar-agent-{architecture}"))];
-    if let (Some(target), Some(profile)) = (folder.parent(), folder.file_name()) {
-        places.push(target.join(format!("{architecture}-unknown-linux-musl")).join(profile).join("hangar-agent"));
+    let beside = folder.join(name);
+    if beside.exists() {
+        return Ok(beside);
     }
-    Ok(places)
+    if let (Some(target), Some(profile)) = (folder.parent(), folder.file_name()) {
+        let built = built(target, Path::new(profile));
+        if built.exists() {
+            return Ok(built);
+        }
+    }
+    bail!("A part of Hangar is missing: {}. In a build from source, make it with: {how_to_build}", beside.display())
 }

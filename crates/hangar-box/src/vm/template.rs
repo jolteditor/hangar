@@ -1,0 +1,127 @@
+//! Makes the disks that boxes are copied from. A machine does it itself, as macOS can't write its file system.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use hangar_proto::{Install, Request, Start};
+
+use super::registry::Image;
+use super::{Machines, connection, disk, end, machine};
+use crate::agent::Agent;
+use crate::template::{CHECK, FINISH, built_in, keep_variables, read};
+use crate::{Connection, Progress, Size, short_hash};
+
+/// The image's layers, as the machine's third disk.
+pub const LAYERS: &str = "layers";
+
+/// Part of the templates' names. To be raised when they are made in another way.
+const REVISION: u32 = 1;
+
+/// How long the machine may take to be ready.
+const TIME_TO_START: Duration = Duration::from_secs(30);
+
+impl Machines {
+    /// The folder of the template's disks, which are made if there are none.
+    pub(super) fn template(&self, name: &str, progress: Progress) -> Result<PathBuf> {
+        let architecture = std::env::consts::ARCH;
+        let (image_name, scripts, mut image, id) = match built_in(name) {
+            Some(dockerfile) => {
+                let (image, scripts) = read(dockerfile);
+                (image, scripts, None, format!("{name}-{}", short_hash(format!("{REVISION} {architecture} {dockerfile}"))))
+            }
+            None => {
+                let image = Image::find(name, architecture)?;
+                let id = format!("image-{}", short_hash(format!("{REVISION} {}", image.digest)));
+                (name, vec![], Some(image), id)
+            }
+        };
+        let folder = self.templates.join(&id);
+        if folder.exists() {
+            return Ok(folder);
+        }
+        fs::create_dir_all(&self.templates)?;
+        // Of several commands at once, one makes it.
+        let turn = File::create(self.templates.join(format!("{id}.lock")))?;
+        turn.lock()?;
+        if folder.exists() {
+            return Ok(folder);
+        }
+        progress(&format!("Preparing the {name} template. This takes a minute, the first time"));
+        let new = Work::start(self.templates.join(format!("{id}.new")))?;
+        let image = match &mut image {
+            Some(image) => image,
+            None => image.insert(Image::find(image_name, architecture)?),
+        };
+        self.make(&new.0, image, scripts, progress).with_context(|| format!("Couldn't prepare the {name} template"))?;
+        let made = new.0.join("made");
+        fs::create_dir(&made)?;
+        for disk in machine::DISKS {
+            fs::rename(new.0.join(disk), made.join(disk))?;
+        }
+        fs::rename(made, &folder).context("Couldn't keep the template")?;
+        Ok(folder)
+    }
+
+    fn make(&self, folder: &Path, image: &mut Image, scripts: Vec<String>, progress: Progress) -> Result<()> {
+        progress("Downloading the image");
+        let mut file = File::create(folder.join(LAYERS))?;
+        let layers = image.write_layers(&mut file)?;
+        // A disk has whole blocks.
+        file.set_len(layers.iter().sum::<u64>().next_multiple_of(4096))?;
+        let variables = image.variables()?;
+        for disk in machine::DISKS {
+            disk::create(&folder.join(disk))?;
+        }
+        let mut scripts: Vec<_> = scripts.into_iter().map(|script| ("Installing packages".to_owned(), script)).collect();
+        scripts.push(("Finishing".to_owned(), [CHECK, "cd /", FINISH, &keep_variables(&variables)].concat()));
+
+        self.start(folder, &Start::Install, &Agent::find(std::env::consts::ARCH)?, Size::default())?;
+        let request = Install { layers, scripts, variables, name_server: machine::GATEWAY.to_owned() };
+        wait_for_connection(folder)?.ask(Request::Install(request), progress)?;
+        let start = Instant::now();
+        while machine::process(folder).is_some() {
+            if start.elapsed() > TIME_TO_START {
+                bail!("The machine doesn't shut down");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+fn wait_for_connection(folder: &Path) -> Result<Connection> {
+    let start = Instant::now();
+    loop {
+        if let Ok(socket) = machine::open(folder)
+            && let Some(connection) = connection(socket)
+        {
+            return Ok(connection);
+        }
+        if machine::process(folder).is_none() || start.elapsed() > TIME_TO_START {
+            bail!("The machine for it didn't start. {}", machine::problem(folder));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The folder of a template that is being made, and the machine that does it. Neither is left behind.
+struct Work(PathBuf);
+
+impl Work {
+    fn start(folder: PathBuf) -> Result<Self> {
+        // An earlier command may have been interrupted.
+        drop(Self(folder.clone()));
+        fs::create_dir(&folder)?;
+        Ok(Self(folder))
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = end(&self.0);
+        let _ = machine::delete(&self.0);
+    }
+}

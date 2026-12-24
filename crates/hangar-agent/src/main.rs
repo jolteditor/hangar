@@ -1,6 +1,7 @@
 //! Hangar's part inside a box. Linux only.
 //!
-//! - `boot` is a container box's first process. It starts the box's system.
+//! - `boot` is a container box's first process, and `init` a virtual machine's. They start the box's system.
+//! - `connect` gives a connection to a VM box to the agent that it wants, and `clock` keeps such a box's time.
 //! - `serve` serves one connection of the `hangar` command, over its standard streams. Nothing of the
 //!   agent keeps running between connections, so there is nothing to update in a running box.
 //! - `hold` holds a terminal, so that it outlives connections.
@@ -16,6 +17,10 @@ mod enter;
 mod environment;
 #[cfg(target_os = "linux")]
 mod images;
+#[cfg(target_os = "linux")]
+mod install;
+#[cfg(target_os = "linux")]
+mod machine;
 #[cfg(target_os = "linux")]
 mod program;
 #[cfg(target_os = "linux")]
@@ -34,10 +39,15 @@ fn main() -> std::process::ExitCode {
 
     // Docker starts programs without one, which would let everyone write to every new file.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+    if std::process::id() == 1 && std::env::args().next().as_deref() == Some(machine::INIT) {
+        machine::run();
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let run = || -> Result<ExitCode> {
         match arguments.first().map(String::as_str) {
-            Some("boot") => match boot::boot(&argument(arguments.get(1))?)? {},
+            Some("boot") => match boot::boot_container(&argument(arguments.get(1))?)? {},
+            Some("connect") => match machine::connect()? {},
+            Some("clock") => match machine::keep_time()? {},
             Some("serve") => serve::serve().map(|()| ExitCode::SUCCESS),
             Some("hold") => terminal::hold(argument(arguments.get(1))?).map(|()| ExitCode::SUCCESS),
             Some("environment") => environment::hold(&argument(arguments.get(1))?).map(|()| ExitCode::SUCCESS),

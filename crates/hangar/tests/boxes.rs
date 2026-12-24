@@ -1,14 +1,16 @@
-//! Runs the `hangar` command with real boxes, in Docker. The agent has to be built first:
+//! Runs the `hangar` command with real boxes of both types. Hangar's other parts have to be built first:
 //!
 //! ```sh
 //! cargo build -p hangar-agent --target aarch64-unknown-linux-musl   # or x86_64
-//! cargo test -p hangar -- --ignored
+//! cargo build -p hangar-krun && kernel/build.sh
+//! cargo test -p hangar -- --ignored    # or only `container::` or `vm::`
 //! ```
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -21,24 +23,63 @@ use nix::libc;
 use nix::pty::{Winsize, openpty};
 use tempfile::TempDir;
 
+/// In Cargo's target folder.
+const KERNEL: &str = if cfg!(target_arch = "aarch64") { "kernel/aarch64/kernel" } else { "kernel/x86_64/kernel" };
+
 /// How long anything here may take, a box's start included.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// Makes a test for each type of box.
+macro_rules! for_both_types {
+    ($($test:ident)*) => {
+        mod container {
+            $(#[test] #[ignore = "needs Docker"] fn $test() { super::$test("container"); })*
+        }
+        mod vm {
+            $(#[test] #[ignore = "needs a kernel, and to be allowed virtual machines"] fn $test() { super::$test("vm"); })*
+        }
+    };
+}
+
+for_both_types! {
+    a_box_is_a_whole_system
+    files_stay_when_a_box_stops_and_go_when_it_is_removed
+    programs_run_as_if_they_were_here
+    a_program_ends_with_its_command
+    a_terminal_outlives_its_connections
+    an_update_ends_nothing
+    an_image_that_cannot_start_is_refused
+    environments_keep_apart
+    environments_have_limits_terminals_and_reachable_ports
+    environments_have_dockers_that_store_images_once
+}
+
 /// A box that is removed at the end of the test.
 struct TestBox {
+    box_type: &'static str,
     name: String,
     home: TempDir,
     program: PathBuf,
 }
 
 impl TestBox {
-    fn create(template: &str) -> Self {
+    fn create(box_type: &'static str, template: &str) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-        let made = Self { name, home: TempDir::new().unwrap(), program: env!("CARGO_BIN_EXE_hangar").into() };
-        let output = made.hangar(&["create", &made.name, "--type", "container", "--from", template]).output().unwrap();
+        let made = Self { box_type, name, home: home(), program: env!("CARGO_BIN_EXE_hangar").into() };
+        let mut arguments = vec!["create", &made.name, "--type", box_type, "--from", template];
+        if box_type == "vm" {
+            // Many run at once.
+            arguments.extend(["--memory", "2G", "--cpus", "4"]);
+        }
+        let output = made.hangar(&arguments).output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
         made
+    }
+
+    /// Whether anything is left of its files.
+    fn has_files(&self) -> bool {
+        has_files(self.box_type, &self.home, &self.name)
     }
 
     /// `hangar box` with these arguments.
@@ -121,8 +162,35 @@ impl TestBox {
                 fs::write(folder.join(format!("hangar-agent-{architecture}")), agent).unwrap();
             }
         }
+        // What only VMs need.
+        for (built, name) in
+            [("debug/hangar-krun", "hangar-krun".to_owned()), (KERNEL, format!("hangar-kernel-{}", std::env::consts::ARCH))]
+        {
+            symlink(self.program.ancestors().nth(2).unwrap().join(built), folder.join(name)).unwrap();
+        }
         self.program = program;
     }
+}
+
+/// A new place for boxes, which shares what takes long to make with all others.
+fn home() -> TempDir {
+    // Longer than the paths of sockets may be.
+    let home = tempfile::Builder::new().prefix(&"long-".repeat(20)).tempdir().unwrap();
+    for name in ["templates", "programs"] {
+        let shared = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(&shared).unwrap();
+        symlink(shared, home.path().join(name)).unwrap();
+    }
+    home
+}
+
+fn has_files(box_type: &str, home: &TempDir, name: &str) -> bool {
+    if box_type == "vm" {
+        return home.path().join("machines").join(name).exists();
+    }
+    let filter = format!("label=dev.hangar.box={name}");
+    let volumes = Command::new("docker").args(["volume", "ls", "--quiet", "--filter", &filter]).output().unwrap();
+    !volumes.stdout.is_empty()
 }
 
 impl Drop for TestBox {
@@ -214,21 +282,9 @@ fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
-fn volumes(name: &str) -> String {
-    text(
-        &Command::new("docker")
-            .args(["volume", "ls", "--quiet", "--filter", &format!("label=dev.hangar.box={name}")])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-}
-
-#[test]
-#[ignore = "needs Docker"]
-fn a_box_is_a_whole_system() {
+fn a_box_is_a_whole_system(box_type: &'static str) {
     for template in ["ubuntu", "rocky"] {
-        let made = TestBox::create(template);
+        let made = TestBox::create(box_type, template);
         assert_eq!(made.read("systemctl is-system-running"), "running", "{template}");
         assert_eq!(made.read("systemctl --user is-system-running"), "running", "{template}");
         assert_eq!(made.read("hostname"), made.name);
@@ -240,10 +296,8 @@ fn a_box_is_a_whole_system() {
     }
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn files_stay_when_a_box_stops_and_go_when_it_is_removed() {
-    let made = TestBox::create("ubuntu");
+fn files_stay_when_a_box_stops_and_go_when_it_is_removed(box_type: &'static str) {
+    let made = TestBox::create(box_type, "ubuntu");
     made.read("echo mine > ~/file; sudo sh -c 'echo tool > /usr/local/bin/tool'; sudo sh -c 'echo set > /etc/setting'");
     let id = made.read("cat /etc/machine-id");
     assert_eq!(made.status(), "running");
@@ -256,16 +310,14 @@ fn files_stay_when_a_box_stops_and_go_when_it_is_removed() {
 
     let refused = made.hangar(&["remove", &made.name]).output().unwrap();
     assert!(!refused.status.success());
-    assert_eq!(volumes(&made.name).lines().count(), 2);
+    assert!(made.has_files());
     made.succeed(&["remove", &made.name, "--yes"]);
-    assert_eq!(volumes(&made.name), "");
+    assert!(!made.has_files());
     assert_eq!(made.succeed(&["list", "--json"]).trim(), "[]");
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn programs_run_as_if_they_were_here() {
-    let made = TestBox::create("ubuntu");
+fn programs_run_as_if_they_were_here(box_type: &'static str) {
+    let made = TestBox::create(box_type, "ubuntu");
     let output = made.run("echo out; echo error >&2; exit 3");
     assert_eq!((text(&output.stdout).as_str(), text(&output.stderr).as_str(), output.status.code()), ("out\n", "error\n", Some(3)));
     assert_eq!(made.run("kill -9 $$").status.code(), Some(137));
@@ -295,10 +347,8 @@ fn programs_run_as_if_they_were_here() {
     assert!(output.stdout[4..] == sent, "the bytes differ");
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn a_program_ends_with_its_command() {
-    let made = TestBox::create("ubuntu");
+fn a_program_ends_with_its_command(box_type: &'static str) {
+    let made = TestBox::create(box_type, "ubuntu");
     let is_running = |program: &str| made.run(&format!("pgrep -f '^{program}$'")).status.success();
 
     let mut interrupted = made.hangar(&["run", &made.name, "--", "sleep", "1001"]).stdin(Stdio::piped()).spawn().unwrap();
@@ -322,10 +372,8 @@ fn a_program_ends_with_its_command() {
     assert!(start.elapsed() < Duration::from_secs(10));
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn a_terminal_outlives_its_connections() {
-    let made = TestBox::create("ubuntu");
+fn a_terminal_outlives_its_connections(box_type: &'static str) {
+    let made = TestBox::create(box_type, "ubuntu");
     let mut first = made.shell("work");
     first.expect("$ ");
     first.enter("export KEPT=yes; stty size; seq 100; echo end-$((40+2))");
@@ -366,10 +414,8 @@ fn strip(screen: &str) -> String {
     screen.replace("\x1b[m", "")
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn an_update_ends_nothing() {
-    let mut made = TestBox::create("ubuntu");
+fn an_update_ends_nothing(box_type: &'static str) {
+    let mut made = TestBox::create(box_type, "ubuntu");
     let mut before = made.shell("work");
     before.expect("$ ");
     before.enter("export KEPT=yes; echo ready-$((1+1))");
@@ -396,25 +442,21 @@ fn an_update_ends_nothing() {
     assert_eq!(made.read("cat ~/file; ls /run/hangar | grep -c agent-"), "mine\n1");
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn an_image_that_cannot_start_is_refused() {
-    let home = TempDir::new().unwrap();
+fn an_image_that_cannot_start_is_refused(box_type: &'static str) {
+    let home = home();
     let hangar = |arguments: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_hangar")).env("HANGAR_HOME", home.path()).arg("box").args(arguments).output().unwrap()
     };
     let name = format!("test-{}-refused", std::process::id());
-    let output = hangar(&["create", &name, "--type", "container", "--from", "ubuntu:26.04"]);
+    let output = hangar(&["create", &name, "--type", box_type, "--from", "ubuntu:26.04"]);
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("it has no "), "{}", text(&output.stderr));
     assert_eq!(text(&hangar(&["list", "--json"]).stdout).trim(), "[]");
-    assert_eq!(volumes(&name), "");
+    assert!(!has_files(box_type, &home, &name));
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn environments_keep_apart() {
-    let made = TestBox::create("ubuntu");
+fn environments_keep_apart(box_type: &'static str) {
+    let made = TestBox::create(box_type, "ubuntu");
     made.change(&["create", "one", "--dir", "src/one"]);
     made.change(&["create", "number-two"]);
     assert_eq!(made.list(), ["number-two running", "one running"]);
@@ -473,10 +515,8 @@ fn environments_keep_apart() {
     assert_eq!(made.read("ls -d ~/src/one; grep -c one /etc/hosts || true"), format!("{home}/src/one\n0"));
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn environments_have_limits_terminals_and_reachable_ports() {
-    let made = TestBox::create("rocky");
+fn environments_have_limits_terminals_and_reachable_ports(box_type: &'static str) {
+    let made = TestBox::create(box_type, "rocky");
     made.change(&["create", "api"]);
     let hog = "head -c 200M /dev/zero | tail | wc -c";
     assert_eq!(made.read_in("api", hog), "209715200");
@@ -555,10 +595,8 @@ s.ThreadingTCPServer(('127.0.0.1', 4000), Echo).serve_forever()";
     server.wait().unwrap();
 }
 
-#[test]
-#[ignore = "needs Docker"]
-fn environments_have_dockers_that_store_images_once() {
-    let made = TestBox::create("ubuntu");
+fn environments_have_dockers_that_store_images_once(box_type: &'static str) {
+    let made = TestBox::create(box_type, "ubuntu");
     for name in ["one", "two"] {
         made.change(&["create", name]);
     }
