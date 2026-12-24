@@ -58,7 +58,10 @@ fn start() -> Result<Infallible> {
     mount_disk("vdb", "/data")?;
     match start {
         Start::Boot(boot) => boot_machine(&boot),
-        Start::Install => install::serve(),
+        Start::Install => {
+            install::serve(install::wait()?, install::LAYERS_DISK)?;
+            power_off()
+        }
     }
 }
 
@@ -107,16 +110,17 @@ fn boot_machine(boot: &Boot) -> Result<Infallible> {
     bind(".", "/", MsFlags::MS_MOVE)?;
     unistd::chroot(".")?;
     unistd::chdir("/")?;
-    add_services(boot)?;
+    add_services(&format!("vsock::{AGENT_PORT}"), &boot.agent_path)?;
+    add_own_services(boot)?;
     become_init(boot, &[])
 }
 
-fn add_services(boot: &Boot) -> Result<()> {
-    let units = Path::new(UNITS);
-    let agent = &boot.agent_path;
+/// Has the system start an agent for each connection to this address, which is one of systemd's.
+pub fn add_services(listen: &str, agent: &str) -> Result<()> {
     let socket = format!(
         "[Unit]\nDescription=Connections of the hangar command\n\
-         [Socket]\nListenStream=vsock::{AGENT_PORT}\nAccept=yes\nMaxConnections=4096\nTriggerLimitIntervalSec=0\nPollLimitIntervalSec=0\n"
+         [Socket]\nListenStream={listen}\nSocketMode=0600\nAccept=yes\nMaxConnections=4096\nTriggerLimitIntervalSec=0\n\
+         PollLimitIntervalSec=0\n"
     );
     // One that fails is told of by the command.
     let service = format!(
@@ -124,24 +128,30 @@ fn add_services(boot: &Boot) -> Result<()> {
          [Service]\nExecStart=-{agent} connect\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\n\
          LogLevelMax=notice\nTasksMax=infinity\nLimitNOFILE=infinity\n"
     );
+    add_unit("hangar-connect.socket", &socket, Some("sockets.target.wants"))?;
+    add_unit("hangar-connect@.service", &service, None)
+}
+
+/// What only a machine needs.
+fn add_own_services(boot: &Boot) -> Result<()> {
+    let agent = &boot.agent_path;
     let clock = format!("[Unit]\nDescription=Hangar's clock\n[Service]\nExecStart={agent} clock\nRestart=on-failure\n");
-    let mut all = vec![
-        ("hangar-connect.socket", socket, Some("sockets.target.wants")),
-        ("hangar-connect@.service", service, None),
-        ("hangar-clock.service", clock, Some("multi-user.target.wants")),
-    ];
+    add_unit("hangar-clock.service", &clock, Some("multi-user.target.wants"))?;
     if let Some(limit) = boot.disk {
         let space =
             format!("[Unit]\nDescription=Hangar's limit for disks\n[Service]\nExecStart={agent} space {limit}\nRestart=on-failure\n");
-        all.push(("hangar-space.service", space, Some("sysinit.target.wants")));
+        add_unit("hangar-space.service", &space, Some("sysinit.target.wants"))?;
     }
-    for (name, text, wanted_by) in all {
-        fs::create_dir_all(units)?;
-        fs::write(units.join(name), text)?;
-        if let Some(target) = wanted_by {
-            fs::create_dir_all(units.join(target))?;
-            symlink(units.join(name), units.join(target).join(name))?;
-        }
+    Ok(())
+}
+
+fn add_unit(name: &str, text: &str, wanted_by: Option<&str>) -> Result<()> {
+    let units = Path::new(UNITS);
+    fs::create_dir_all(units)?;
+    fs::write(units.join(name), text)?;
+    if let Some(target) = wanted_by {
+        fs::create_dir_all(units.join(target))?;
+        symlink(units.join(name), units.join(target).join(name))?;
     }
     Ok(())
 }

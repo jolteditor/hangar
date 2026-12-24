@@ -66,7 +66,7 @@ impl Bays {
         let mut has_told = false;
         loop {
             let bays = self.all()?;
-            if !follows_docker && bays.iter().any(|settings| settings.bay_type == Type::Container) {
+            if !follows_docker && self.has_docker && bays.iter().any(|settings| settings.bay_type == Type::Container) {
                 follows_docker = true;
                 containers = container::running().ok();
                 let sender = sender.clone();

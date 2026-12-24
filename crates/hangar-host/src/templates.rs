@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
-use hangar_bay::Bays;
+use hangar_bay::{Bays, Type};
 use hangar_link::host::{CONNECTIONS, HOST, HostTask};
 use hangar_link::{Server, carry};
 use tokio::net::UnixStream;
@@ -22,6 +22,9 @@ use crate::probe;
 
 #[derive(Args)]
 pub struct Options {
+    /// Prepare them for containers, and not for VMs
+    #[arg(long)]
+    container: bool,
     /// The folder for the templates
     #[arg(long)]
     folder: PathBuf,
@@ -39,16 +42,19 @@ pub struct Options {
 #[derive(Clone)]
 struct Host {
     bays: Bays,
+    bay_type: Type,
     server: Server,
     /// Has templates be prepared one after the other, as the pod has memory for one.
     turn: Arc<Mutex<()>>,
 }
 
-pub fn run(Options { folder, server, token, certificate }: Options) -> Result<()> {
-    probe::devices()?;
+pub fn run(Options { container, folder, server, token, certificate }: Options) -> Result<()> {
+    let bay_type = if container { Type::Container } else { Type::Vm };
+    probe::can_run(bay_type)?;
     let token = fs::read_to_string(&token).context("Couldn't read the token")?.trim().to_owned();
     let host = Host {
-        bays: Bays::open_in(&folder, &folder)?,
+        bays: Bays::open_in_pod(&folder)?,
+        bay_type,
         server: Server::new(&server, Some(token))?.trusting(certificate),
         turn: Arc::default(),
     };
@@ -74,7 +80,7 @@ impl Host {
                     let prepared = spawn_blocking(move || {
                         check_template(&template)?;
                         let _turn = host.turn.lock().unwrap();
-                        host.bays.prepare_template(&template, &mut |text| answer.progress(text))
+                        host.bays.prepare_template(host.bay_type, &template, &mut |text| answer.progress(text))
                     });
                     prepared.await.unwrap_or_else(|error| Err(error.into()))
                 }
@@ -89,8 +95,8 @@ impl Host {
         let socket = self.server.open(&format!("{CONNECTIONS}{connection}")).await?;
         let (stream, mut to) = std::os::unix::net::UnixStream::pair()?;
         stream.set_nonblocking(true)?;
-        let bays = self.bays.clone();
-        let sending = spawn_blocking(move || bays.send_template(&template, &mut to));
+        let (bays, bay_type) = (self.bays.clone(), self.bay_type);
+        let sending = spawn_blocking(move || bays.send_template(bay_type, &template, &mut to));
         carry(socket, UnixStream::from_std(stream)?).await?;
         if let Err(error) = sending.await? {
             bail!("The template wasn't sent in full: {error:#}");

@@ -27,7 +27,7 @@ use hangar_types::api::Code;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::interval;
 
-use bays::Bays;
+use bays::{Bays, InCluster};
 use cluster::Cluster;
 use db::Db;
 use hosts::Hosts;
@@ -111,13 +111,14 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
     let cluster = match &options.kubernetes {
         Some(settings) => {
             let cluster = Cluster::open(settings).await?;
-            let id = hosts.cluster(&cluster.prepare_templates().await?).await.map_err(failed)?;
-            Some((id, cluster))
+            let id = hosts.cluster().await.map_err(failed)?;
+            let tokens = cluster.prepare_templates().await?;
+            Some(InCluster::new(id, cluster, tokens))
         }
         None => None,
     };
     let for_bays = match &cluster {
-        Some((_, cluster)) => Some(Ready::listen(options.listen_bays, Some(cluster.certificate())).await?),
+        Some(InCluster { cluster, .. }) => Some(Ready::listen(options.listen_bays, Some(cluster.certificate())).await?),
         None => None,
     };
     let app = Arc::new(App { people, hosts, bays: Bays::new(db, cluster), has_proxy: options.proxy });

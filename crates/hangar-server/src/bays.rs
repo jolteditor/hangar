@@ -21,7 +21,7 @@ use crate::hub::{Peer, Peers, join};
 use crate::people::Caller;
 use crate::secrets;
 
-/// What a VM gets if nobody says, unless its host has less. It takes only as much memory as it uses.
+/// What a bay gets if nobody says, unless its host has less. It takes only as much memory as it uses.
 const USUAL_SIZE: Size = Size { memory: 4 << 30, processors: 4, disk: Some(100 << 30) };
 const LEAST_MEMORY: u64 = 512 << 20;
 const LEAST_DISK: u64 = 5 << 30;
@@ -61,16 +61,35 @@ pub struct Bays {
     awaited: Mutex<HashMap<String, (Dialler, oneshot::Sender<WebSocket>)>>,
     /// Tells of people some of whose bays have changed.
     changed: broadcast::Sender<i64>,
-    /// The cluster that the server runs in, if bays are to be there, and its ID as a host.
-    cluster: Option<(i64, Cluster)>,
+    /// The cluster that the server runs in, if bays are to be there.
+    cluster: Option<InCluster>,
+    /// The hosts there that prepare templates, each for one kind of bays.
+    pub templates: Peers<BayType>,
     /// Has those who start and end the pod of a bay take turns.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// The cluster that the server runs in.
+pub struct InCluster {
+    /// Its ID as a host.
+    id: i64,
+    pub cluster: Cluster,
+    /// The hashes of the tokens of the hosts there that prepare templates.
+    templates: Vec<(BayType, Vec<u8>)>,
+}
+
+impl InCluster {
+    pub fn new(id: i64, cluster: Cluster, tokens: Vec<(BayType, String)>) -> Self {
+        let templates = tokens.into_iter().map(|(bay_type, token)| (bay_type, secrets::hash(&token))).collect();
+        Self { id, cluster, templates }
+    }
 }
 
 /// A host that was asked to dial for a connection.
 #[derive(Eq, PartialEq)]
 pub enum Dialler {
-    Host(i64),
+    /// The one that prepares templates for such bays.
+    Templates(BayType),
     Bay(String),
 }
 
@@ -86,6 +105,7 @@ pub struct Row {
     memory: i64,
     processors: i16,
     disk: Option<i64>,
+    is_container: bool,
     /// Whether it is in the cluster, and if so, has no pod.
     is_cluster: bool,
     is_parked: bool,
@@ -94,7 +114,11 @@ pub struct Row {
 impl Row {
     fn wanted(&self) -> Wanted<'_> {
         let size = Size { memory: self.memory as u64, processors: self.processors as u8, disk: self.disk.map(|disk| disk as u64) };
-        Wanted { id: &self.id, name: &self.name, owner: &self.owner_name, size }
+        Wanted { id: &self.id, name: &self.name, owner: &self.owner_name, bay_type: self.bay_type(), size }
+    }
+
+    fn bay_type(&self) -> BayType {
+        if self.is_container { BayType::Container } else { BayType::Vm }
     }
 
     fn is_running(&self) -> bool {
@@ -104,7 +128,7 @@ impl Row {
 }
 
 const SELECT: &str = "select bays.id, host, hosts.name as host_name, owner, people.name as owner_name, bays.name, report,
-        memory, processors, disk, is_cluster, is_parked
+        memory, processors, disk, is_container, is_cluster, is_parked
     from bays join people on people.id = owner join hosts on hosts.id = host where state = 'made'";
 
 /// A bay that is being made. Its name is taken.
@@ -119,7 +143,7 @@ pub struct Creation {
 }
 
 impl Bays {
-    pub fn new(db: Db, cluster: Option<(i64, Cluster)>) -> Self {
+    pub fn new(db: Db, cluster: Option<InCluster>) -> Self {
         Self {
             db,
             hosts: Peers::default(),
@@ -128,6 +152,7 @@ impl Bays {
             awaited: Mutex::default(),
             changed: broadcast::channel(256).0,
             cluster,
+            templates: Peers::default(),
             turns: Mutex::default(),
         }
     }
@@ -149,7 +174,13 @@ impl Bays {
     }
 
     fn cluster_of(&self, host: i64) -> Option<&Cluster> {
-        self.cluster.as_ref().filter(|(id, _)| *id == host).map(|(_, cluster)| cluster)
+        self.cluster.as_ref().filter(|cluster| cluster.id == host).map(|cluster| &cluster.cluster)
+    }
+
+    /// For which bays the host with this token prepares templates, if it is one that does.
+    pub fn templates_for(&self, token: &str) -> Option<BayType> {
+        let hash = secrets::hash(token);
+        self.cluster.as_ref()?.templates.iter().find(|(_, known)| *known == hash).map(|(bay_type, _)| *bay_type)
     }
 
     /// The bay whose host has this token, and its owner.
@@ -354,7 +385,7 @@ impl Bays {
     /// Ends the pods of bays that have been stopped for a while, as someone may shut a bay down from inside. Also deletes what couldn't be
     /// deleted before.
     pub async fn look_after_cluster(&self) {
-        let Some((id, cluster)) = &self.cluster else { return };
+        let Some(InCluster { id, cluster, .. }) = &self.cluster else { return };
         let mut stopped: HashMap<String, Instant> = HashMap::new();
         loop {
             if let Err(error) = self.clear_host(*id).await {
@@ -405,8 +436,12 @@ impl Bays {
     /// Checks that the bay can be made, and takes its name.
     pub async fn begin(&self, caller: &Caller, new: NewBay) -> Result<Creation> {
         check_name(&new.name)?;
-        if new.bay_type != BayType::Vm {
-            refuse!(BAD_REQUEST, "This server has only bays that are VMs, as with a container, one could take over the host");
+        let types = self.cluster.as_ref().map_or(&[BayType::Vm][..], |cluster| &cluster.cluster.settings.types);
+        if !types.contains(&new.bay_type) {
+            match new.bay_type {
+                BayType::Container => refuse!(BAD_REQUEST, "This server has no bays that are containers. Use --type vm"),
+                BayType::Vm => refuse!(BAD_REQUEST, "This server has no bays that are VMs. Use --type container"),
+            }
         }
         let (id, token) = (secrets::id()?, secrets::token("bay")?);
         let mut tx = self.db.begin().await?;
@@ -417,12 +452,13 @@ impl Bays {
             sqlx::query_as("select host, sum(memory)::bigint from bays group by host").fetch_all(&mut *tx).await?;
         let promised: HashMap<_, _> = promised.into_iter().collect();
         // Which node a bay is on is for the cluster to say.
-        let Some(host) = self.cluster.as_ref().map(|(id, _)| *id).or_else(|| self.roomiest(&promised)) else {
+        let Some(host) = self.cluster.as_ref().map(|cluster| cluster.id).or_else(|| self.roomiest(&promised)) else {
             refuse!(SERVICE_UNAVAILABLE, "No host is connected that could have the bay");
         };
         let size = size(self.usual(host, new.size), self.most(host).context("The host was connected")?)?;
         let added = sqlx::query(
-            "insert into bays (id, owner, host, name, state, token, memory, processors, disk) values ($1, $2, $3, $4, 'creating', $5, $6, $7, $8)
+            "insert into bays (id, owner, host, name, state, token, memory, processors, disk, is_container)
+             values ($1, $2, $3, $4, 'creating', $5, $6, $7, $8, $9)
              on conflict do nothing",
         )
         .bind(&id)
@@ -433,6 +469,7 @@ impl Bays {
         .bind(size.memory as i64)
         .bind(i16::from(size.processors))
         .bind(size.disk.map(|disk| disk as i64))
+        .bind(new.bay_type == BayType::Container)
         .execute(&mut *tx)
         .await?;
         if added.rows_affected() == 0 {
@@ -482,13 +519,13 @@ impl Bays {
         let Creation { id, token, host, size, user, new, .. } = creation;
         let mut files = None;
         let bay = if let Some(cluster) = self.cluster_of(*host) {
-            let wanted = Wanted { id, name: &new.name, owner: user, size: *size };
+            let wanted = Wanted { id, name: &new.name, owner: user, bay_type: new.bay_type, size: *size };
             cluster.add(&wanted, token).await?;
             // The pod starts in the meantime.
-            let templates = self.prepare_template(*host, &new.template, progress).await?;
+            let templates = self.prepare_template(new.bay_type, &new.template, progress).await?;
             let bay = self.wait_for_pod(cluster, &wanted, progress).await?;
             if let Some(templates) = templates {
-                files = Some(self.send_template(&templates, *host, &new.template, id)?);
+                files = Some(self.send_template(&templates, new.bay_type, &new.template, id)?);
             }
             bay
         } else {
@@ -505,9 +542,14 @@ impl Bays {
     }
 
     /// Has the cluster's host for templates prepare one. None if there is no such host at the moment, so that the bay's has to do it.
-    async fn prepare_template(&self, cluster: i64, template: &str, progress: &mut (impl FnMut(String) + Send)) -> Result<Option<Peer>> {
+    async fn prepare_template(
+        &self,
+        bay_type: BayType,
+        template: &str,
+        progress: &mut (impl FnMut(String) + Send),
+    ) -> Result<Option<Peer>> {
         // It may have been started with the server just now.
-        let Ok(host) = timeout(TIME_TO_CONNECT, self.hosts.wait(&cluster)).await else {
+        let Ok(host) = timeout(TIME_TO_CONNECT, self.templates.wait(&bay_type)).await else {
             log::warn!("The pod that prepares templates isn't connected, so a bay prepares its own");
             return Ok(None);
         };
@@ -516,8 +558,8 @@ impl Bays {
     }
 
     /// Has it send the template to a bay, which gets it by the connection with this ID.
-    fn send_template(&self, host: &Peer, cluster: i64, template: &str, bay: &str) -> Result<String> {
-        let (from, sender) = self.expect(Dialler::Host(cluster))?;
+    fn send_template(&self, host: &Peer, bay_type: BayType, template: &str, bay: &str) -> Result<String> {
+        let (from, sender) = self.expect(Dialler::Templates(bay_type))?;
         let (to, receiver) = self.expect(Dialler::Bay(bay.to_owned()))?;
         let sent = host.ask(&HostTask::Send { template: template.to_owned(), connection: from })?;
         tokio::spawn(async move {
@@ -591,8 +633,8 @@ impl Bays {
         if let Some(template) = template.clone().or_else(|| Some(self.bay(row)?.template)) {
             if self.cluster_of(row.host).is_none() {
                 self.machine(row)?.ask(&HostTask::Prepare { template })?.done(&mut progress).await?;
-            } else if let Some(host) = self.prepare_template(row.host, &template, &mut progress).await? {
-                files = Some(self.send_template(&host, row.host, &template, &row.id)?);
+            } else if let Some(host) = self.prepare_template(row.bay_type(), &template, &mut progress).await? {
+                files = Some(self.send_template(&host, row.bay_type(), &template, &row.id)?);
             }
         }
         bay.ask(&BayTask::Rebuild { template, files })?.done(progress).await
@@ -672,7 +714,7 @@ impl Bays {
     }
 }
 
-/// What a VM gets where it can have at most that.
+/// What a bay gets where it can have at most that.
 fn size(wanted: NewSize, most: Size) -> Result<Size> {
     let most = Size { processors: most.processors.min(64), ..most };
     let memory = wanted.memory.unwrap_or(USUAL_SIZE.memory.min(most.memory / 2));
@@ -681,10 +723,10 @@ fn size(wanted: NewSize, most: Size) -> Result<Size> {
         refuse!(BAD_REQUEST, "A bay can have only {} MB of memory there", most.memory >> 20);
     }
     if memory < LEAST_MEMORY {
-        refuse!(BAD_REQUEST, "A VM needs at least {} MB of memory", LEAST_MEMORY >> 20);
+        refuse!(BAD_REQUEST, "A bay needs at least {} MB of memory", LEAST_MEMORY >> 20);
     }
     if processors == 0 || processors > most.processors {
-        refuse!(BAD_REQUEST, "A VM can have 1 to {} processors there", most.processors);
+        refuse!(BAD_REQUEST, "A bay can have 1 to {} processors there", most.processors);
     }
     let disk = wanted.disk.or(USUAL_SIZE.disk.min(most.disk.map(|most| most / 2)));
     if let Some((wanted, most)) = disk.zip(most.disk).filter(|(wanted, most)| wanted > most) {

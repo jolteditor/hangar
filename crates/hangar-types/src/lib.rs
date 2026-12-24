@@ -27,12 +27,12 @@ pub struct Bay {
 }
 
 /// What a bay is made of.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BayType {
     /// A virtual machine.
     Vm,
-    /// A privileged Docker container.
+    /// A container: on a computer, a privileged one of Docker's, and in a cluster, a pod with a user namespace of its own.
     Container,
 }
 
@@ -45,7 +45,7 @@ pub enum BayStatus {
     Unavailable,
 }
 
-/// What a VM has from its next start on. One that runs may still have another.
+/// What a VM, or any bay in a cluster, has from its next start on. One that runs may still have another.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Size {
     /// In bytes.

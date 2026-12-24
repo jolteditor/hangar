@@ -15,6 +15,7 @@ use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, sethostname};
 
 use super::{OWN, Settings, complete, kept, running};
+use crate::contain;
 use crate::program::notify_ready;
 
 /// All addresses of environments. Each has four, of which two are used.
@@ -110,7 +111,7 @@ fn set_up(settings: &Settings) -> Result<()> {
     fs::create_dir(&groups)?;
     let groups = groups.to_str().context("A folder's name isn't text")?;
     mount_at(Some("/sys/fs/cgroup"), groups, None, MsFlags::MS_BIND, None)?;
-    mount_at(Some("sysfs"), "/sys", Some("sysfs"), MsFlags::empty(), None)?;
+    contain::mount_sys("/sys")?;
     mount_at(Some(groups), "/sys/fs/cgroup", None, MsFlags::MS_MOVE, None)?;
 
     let limits = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;

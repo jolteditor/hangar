@@ -35,6 +35,11 @@ service:
 
 # What bays get.
 bays:
+  # What people can have: `vm`, `container` or both. A VM needs /dev/kvm on nodes. A container needs none, but the namespace has to allow
+  # privileged pods, as the container's `root` has all rights within a user namespace of its own. See docs/server.md
+  types: [vm]
+  # The runtime class for containers, whose nodes have Kubernetes 1.33 and containerd 2.1 with `cgroup_writable = true` for it
+  containerClass: ""
   # The volume of a bay, unless its owner wants another. It can grow if its storage class allows that
   disk: 50Gi
   storageClass: ""

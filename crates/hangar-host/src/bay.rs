@@ -65,7 +65,10 @@ struct Pod {
     /// The only certificate that the server may have, as PEM
     #[arg(long)]
     certificate: Option<String>,
-    /// What the VM is to have, in bytes
+    /// Run the bay as a container, and not as a VM
+    #[arg(long)]
+    container: bool,
+    /// What the bay is to have, in bytes
     #[arg(long, required = false)]
     memory: u64,
     #[arg(long, required = false)]
@@ -76,8 +79,16 @@ struct Pod {
 }
 
 impl Pod {
-    /// The VM's disks get a bit less than the volume has, which needs some of it itself, and has two systems while the bay is rebuilt.
+    fn bay_type(&self) -> Type {
+        if self.container { Type::Container } else { Type::Vm }
+    }
+
+    /// A VM's disks get a bit less than the volume has, which needs some of it itself, and has two systems while the bay is rebuilt. The
+    /// files of a container are on the volume itself.
     fn size(&self, folder: &Path) -> Result<Size> {
+        if self.container {
+            return Ok(Size { memory: Some(self.memory), processors: Some(self.processors), disk: None });
+        }
         let volume = place::disk(folder)?.min(self.disk);
         let disk = (volume - volume / 20).saturating_sub(1 << 30);
         Ok(Size { memory: Some(self.memory), processors: Some(self.processors), disk: Some(disk) })
@@ -96,7 +107,8 @@ struct Host {
     bays: Bays,
     server: Server,
     told: Told,
-    /// What a pod's VM is to have.
+    bay_type: Type,
+    /// What a pod's bay is to have.
     size: Option<Size>,
     /// The environments as they were last heard of.
     environments: Arc<Mutex<Vec<Environment>>>,
@@ -109,21 +121,22 @@ struct Host {
 pub fn run(Options { folder, common, through, pod }: Options) -> Result<()> {
     let settings = match &pod {
         Some(pod) => {
-            probe::devices()?;
+            probe::can_run(pod.bay_type())?;
             let token = fs::read_to_string(&pod.token).context("Couldn't read the bay's token")?.trim().to_owned();
             Settings { address: pod.server.clone(), token }
         }
         None => serde_json::from_slice(&fs::read(folder.join(SETTINGS)).context("Couldn't read the bay's settings")?)?,
     };
-    let (certificate, size) = match pod {
-        Some(pod) => (pod.certificate.clone(), Some(pod.size(&folder)?)),
-        None => (None, None),
+    let (certificate, size, bay_type, bays) = match pod {
+        Some(pod) => (pod.certificate.clone(), Some(pod.size(&folder)?), pod.bay_type(), Bays::open_in_pod(&folder)?),
+        None => (None, None, Type::Vm, Bays::open_in(&folder, &common)?),
     };
     let lock = fs::File::create(folder.join(LOCK))?;
     let _lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error).context("The bay has a host already")?;
     let (sender, messages) = unbounded_channel();
     let host = Host {
-        bays: Bays::open_in(&folder, &common)?,
+        bays,
+        bay_type,
         server: Server::new(&settings.address, Some(settings.token))?.through(through).trusting(certificate),
         told: Told(sender),
         size,
@@ -257,7 +270,8 @@ impl Host {
                 let told = Size { memory: Some(size.memory), processors: Some(size.processors), disk: size.disk };
                 let size = self.size.unwrap_or(told);
                 let user = Some(User { name: user, id: USER });
-                self.bays.create(New { name: &name, bay_type: Type::Vm, template: &template, size, folders: &[], user, files }, progress)
+                self.bays
+                    .create(New { name: &name, bay_type: self.bay_type, template: &template, size, folders: &[], user, files }, progress)
             }
             BayTask::Rebuild { template, .. } => self.bays.rebuild(&self.name()?, template.as_deref(), files, progress),
             BayTask::Resize(size) => {

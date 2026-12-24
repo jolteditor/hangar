@@ -508,7 +508,7 @@ mod people {
         let server = Server::start();
         let admin = server.admin();
         assert!(admin.fail(&["bay", "create", "work", "--type", "vm"]).contains("No host is connected"));
-        assert!(admin.fail(&["bay", "create", "work", "--type", "container"]).contains("only bays that are VMs"));
+        assert!(admin.fail(&["bay", "create", "work", "--type", "container"]).contains("no bays that are containers"));
         let output = admin.succeed(&["admin", "host", "add", "box"]);
         let code = output.split(&server.address()).nth(1).unwrap().split_whitespace().next().unwrap();
         let folder = tempfile::tempdir().unwrap();
@@ -796,24 +796,35 @@ mod cluster {
     }
 
     impl Cluster {
-        fn install(values: &str) -> Self {
-            let namespace = format!("hangar-test-{}", std::process::id());
+        /// With this kind of bays. None if there is no cluster to test with.
+        fn install(bay_type: &str) -> Option<Self> {
+            let Ok(values) = std::env::var("HANGAR_TEST_CLUSTER") else {
+                eprintln!("Nothing is tested without HANGAR_TEST_CLUSTER");
+                return None;
+            };
+            let namespace = format!("hangar-test-{bay_type}-{}", std::process::id());
             let cluster = Self { namespace, forward: None };
             let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/chart");
             cluster.kubectl(&["create", "namespace", &cluster.namespace]);
-            cluster.kubectl(&["label", "namespace", &cluster.namespace, "pod-security.kubernetes.io/enforce=restricted"]);
+            let standard = if bay_type == "vm" { "restricted" } else { "privileged" };
+            let label = format!("pod-security.kubernetes.io/enforce={standard}");
+            cluster.kubectl(&["label", "namespace", &cluster.namespace, &label]);
             let mut command = Command::new("helm");
-            command.args(["install", "test", "--namespace", &cluster.namespace, "--values", values, "--wait"]);
-            command.args(["--set", "address=http://localhost,database.own.enabled=true"]).arg(chart);
+            command.args(["install", "test", "--namespace", &cluster.namespace, "--values", &values, "--wait"]);
+            command.args(["--set", &format!("address=http://localhost,database.own.enabled=true,bays.types={{{bay_type}}}")]).arg(chart);
             let output = command.output().unwrap();
             assert!(output.status.success(), "{}", text(&output.stderr));
-            cluster
+            Some(cluster)
         }
 
         fn kubectl(&self, arguments: &[&str]) -> String {
             let output = Command::new("kubectl").args(["--namespace", &self.namespace]).args(arguments).output().unwrap();
             assert!(output.status.success(), "{arguments:?}: {}", text(&output.stderr));
             text(&output.stdout)
+        }
+
+        fn address_of(&self, namespace: &str, service: &str) -> String {
+            self.kubectl(&["--namespace", namespace, "get", "service", service, "--output", "jsonpath={.spec.clusterIP}"])
         }
 
         /// The address that leads to the server from now on.
@@ -860,11 +871,7 @@ mod cluster {
     #[test]
     #[ignore = "needs a Kubernetes cluster with /dev/kvm"]
     fn a_bay_is_a_pod_of_its_own() {
-        let Ok(values) = std::env::var("HANGAR_TEST_CLUSTER") else {
-            eprintln!("Nothing is tested without HANGAR_TEST_CLUSTER");
-            return;
-        };
-        let mut cluster = Cluster::install(&values);
+        let Some(mut cluster) = Cluster::install("vm") else { return };
         let admin = Person { home: tempfile::tempdir().unwrap(), address: cluster.forward() };
         admin.redeem(&code(&cluster.kubectl(&["logs", "deployment/test"])), PASSWORD);
         let run = |person: &Person, script: &str| person.succeed(&["bay", "run", "work", "--", "sh", "-c", script]);
@@ -874,10 +881,7 @@ mod cluster {
         assert_eq!(cluster.of_bays("pods").lines().count(), 1);
 
         // It reaches neither the cluster nor what people use of the server.
-        let service = |namespace: &str, name: &str| {
-            cluster.kubectl(&["--namespace", namespace, "get", "service", name, "--output", "jsonpath={.spec.clusterIP}"])
-        };
-        for address in [service("default", "kubernetes") + ":443", service(&cluster.namespace, "test") + ":80"] {
+        for address in [cluster.address_of("default", "kubernetes") + ":443", cluster.address_of(&cluster.namespace, "test") + ":80"] {
             let said = run(&admin, &format!("curl --silent --max-time 3 {address} || echo unreachable"));
             assert_eq!(said, "unreachable\n", "{address}");
         }
@@ -919,6 +923,52 @@ mod cluster {
         fs::write(&file, policy).unwrap();
         cluster.kubectl(&["create", "--filename", file.to_str().unwrap()]);
         assert_eq!(run(&admin, "cat file"), "mine\n");
+
+        admin.succeed(&["bay", "remove", "work", "--yes"]);
+        for kind in ["statefulsets", "pods", "persistentvolumeclaims", "secrets"] {
+            wait_until("nothing is left of the bay", || cluster.of_bays(kind).is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Kubernetes cluster with a runtime class for containers"]
+    fn a_container_bay_is_a_pod_without_rights_outside() {
+        let Some(mut cluster) = Cluster::install("container") else { return };
+        let admin = Person { home: tempfile::tempdir().unwrap(), address: cluster.forward() };
+        admin.redeem(&code(&cluster.kubectl(&["logs", "deployment/test"])), PASSWORD);
+        let run = |script: &str| admin.succeed(&["bay", "run", "work", "--", "sh", "-c", script]);
+
+        let said = admin.fail(&["bay", "create", "work", "--type", "vm"]);
+        assert!(said.contains("Use --type container"), "{said}");
+        admin.succeed(&["bay", "create", "work", "--type", "container", "--memory", "1G", "--cpus", "1"]);
+
+        // It is a whole system, whose `root` is a user without rights on the node.
+        assert_eq!(run("cat /proc/1/comm; systemctl is-system-running --wait"), "systemd\nrunning\n");
+        assert_ne!(run("cat /proc/self/uid_map").split_whitespace().nth(1), Some("0"));
+        assert!(run("cat /sys/fs/cgroup/cgroup.controllers").contains("memory"));
+        for address in [cluster.address_of("default", "kubernetes") + ":443", cluster.address_of(&cluster.namespace, "test") + ":80"] {
+            assert_eq!(run(&format!("curl --silent --max-time 3 {address} || echo unreachable")), "unreachable\n", "{address}");
+        }
+
+        // What takes too much memory is ended, and nothing else.
+        run("echo mine > file; sudo systemd-run --quiet --unit counting sleep 1000");
+        let greedy = "sh -c 'all=$(head -c 3G /dev/zero | tr \"\\0\" a)'";
+        assert_eq!(run(&format!("{greedy} 2> /dev/null; echo $?; systemctl is-active counting")), "137\nactive\n");
+
+        // Environments have their own Docker.
+        admin.succeed(&["create", "one"]);
+        assert_eq!(admin.succeed(&["run", "one", "--", "docker", "run", "--rm", "busybox:1.37", "echo", "works"]), "works\n");
+
+        admin.succeed(&["bay", "resize", "work", "--memory", "2G"]);
+        admin.succeed(&["bay", "stop", "work"]);
+        wait_until("the pod has ended", || cluster.of_bays("pods").is_empty());
+        assert_eq!(run("cat file"), "mine\n");
+        assert_eq!(admin.succeed(&["run", "one", "--", "docker", "images", "--quiet"]).lines().count(), 1);
+
+        let output = admin.command(&["bay", "rebuild", "work", "--yes"]).output().unwrap();
+        let said = text(&output.stderr);
+        assert!(output.status.success() && said.contains("Copying the template") && !said.contains("Preparing"), "{said}");
+        assert_eq!(run("cat file"), "mine\n");
 
         admin.succeed(&["bay", "remove", "work", "--yes"]);
         for kind in ["statefulsets", "pods", "persistentvolumeclaims", "secrets"] {

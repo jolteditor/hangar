@@ -15,7 +15,7 @@ use hangar_proto::{Boot, Message, SHARED, Shared};
 use nix::unistd::getuid;
 
 use crate::agent::Agent;
-use crate::{Carrier, Connection, Progress, Settings, docker, short_hash, template};
+use crate::{Carrier, Connection, Files, Progress, Runner, Settings, docker, short_hash, template};
 
 /// On a bay's container and volumes, with [`Settings::unique_name`].
 const LABEL: &str = "dev.hangar.bay";
@@ -61,21 +61,67 @@ fn data(settings: &Settings) -> String {
     format!("{}-data", container(settings))
 }
 
-pub fn create(settings: &Settings, progress: Progress) -> Result<()> {
-    copy(settings, Some(&data(settings)), progress).inspect_err(|_| drop(remove(settings)))
-}
+/// Runs them.
+pub struct Docker;
 
-/// Makes the system that the settings name, beside another that the bay may have.
-pub fn make_system(settings: &Settings, progress: Progress) -> Result<()> {
-    copy(settings, None, progress).inspect_err(|_| drop(remove_system(settings)))
-}
-
-/// Also removes the container if it is made for this system.
-pub fn remove_system(settings: &Settings) -> Result<()> {
-    if let Some(state) = state(settings)?.filter(|state| state.system == settings.system) {
-        remove_container(settings, &state)?;
+impl Runner for Docker {
+    fn create(&self, settings: &Settings, _: Files, progress: Progress) -> Result<()> {
+        copy(settings, Some(&data(settings)), progress).inspect_err(|_| drop(self.remove(settings)))
     }
-    docker::run(["volume", "rm", "--force", &system(settings)]).map(drop)
+
+    fn make_system(&self, settings: &Settings, _: Files, progress: Progress) -> Result<()> {
+        copy(settings, None, progress).inspect_err(|_| drop(self.remove_system(settings)))
+    }
+
+    /// Also removes the container if it is made for this system.
+    fn remove_system(&self, settings: &Settings) -> Result<()> {
+        if let Some(state) = state(settings)?.filter(|state| state.system == settings.system) {
+            remove_container(settings, &state)?;
+        }
+        docker::run(["volume", "rm", "--force", &system(settings)]).map(drop)
+    }
+
+    fn boot(&self, settings: &Settings) -> Result<Connection> {
+        let agent = Agent::find(&settings.architecture)?;
+        start(settings, &agent, state(settings)?)?;
+        match wait_for_connection(settings, &agent)? {
+            Some(connection) => Ok(connection),
+            None => bail!(no_start(settings)?),
+        }
+    }
+
+    fn connect(&self, settings: &Settings) -> Result<Option<Connection>> {
+        let agent = Agent::find(&settings.architecture)?;
+        if let Some(connection) = try_connect(settings, &agent)? {
+            return Ok(Some(connection));
+        }
+        match state(settings)? {
+            Some(state) if state.is_running && state.agent != agent.id => give_agent(settings, &agent)?,
+            Some(state) if state.is_running => {}
+            _ => return Ok(None),
+        }
+        wait_for_connection(settings, &agent)
+    }
+
+    fn stop(&self, settings: &Settings) -> Result<()> {
+        if state(settings)?.is_some_and(|state| state.is_running) {
+            docker::run(["stop", &container(settings)])?;
+        }
+        Ok(())
+    }
+
+    fn remove(&self, settings: &Settings) -> Result<()> {
+        if let Some(state) = state(settings)? {
+            remove_container(settings, &state)?;
+        }
+        // Of a rebuilding that was interrupted, there may be another system.
+        let filter = format!("label={LABEL}={}", settings.unique_name());
+        let volumes = docker::run(["volume", "ls", "--quiet", "--filter", &filter])?;
+        if !volumes.is_empty() {
+            docker::run(["volume", "rm", "--force"].into_iter().chain(volumes.lines()))?;
+        }
+        Ok(())
+    }
 }
 
 /// Docker's name for the template's image, which it has afterwards.
@@ -125,26 +171,6 @@ pub fn running() -> Result<Vec<String>> {
     let format = format!("{{{{.Label {LABEL:?}}}}}");
     let names = docker::run(["ps", "--filter", &format!("label={LABEL}"), "--format", &format])?;
     Ok(names.lines().map(str::to_owned).collect())
-}
-
-pub fn stop(settings: &Settings) -> Result<()> {
-    if state(settings)?.is_some_and(|state| state.is_running) {
-        docker::run(["stop", &container(settings)])?;
-    }
-    Ok(())
-}
-
-pub fn remove(settings: &Settings) -> Result<()> {
-    if let Some(state) = state(settings)? {
-        remove_container(settings, &state)?;
-    }
-    // Of a rebuilding that was interrupted, there may be another system.
-    let filter = format!("label={LABEL}={}", settings.unique_name());
-    let volumes = docker::run(["volume", "ls", "--quiet", "--filter", &filter])?;
-    if !volumes.is_empty() {
-        docker::run(["volume", "rm", "--force"].into_iter().chain(volumes.lines()))?;
-    }
-    Ok(())
 }
 
 /// The container and its image, which no other has.
@@ -203,29 +229,6 @@ pub fn watch(tell: impl Fn(Option<Vec<String>>)) {
         tell(running().ok());
         thread::sleep(TIME_TO_ASK_AGAIN);
     }
-}
-
-pub fn boot(settings: &Settings) -> Result<Connection> {
-    let agent = Agent::find(&settings.architecture)?;
-    start(settings, &agent, state(settings)?)?;
-    match wait_for_connection(settings, &agent)? {
-        Some(connection) => Ok(connection),
-        None => bail!(no_start(settings)?),
-    }
-}
-
-/// None if the bay doesn't run.
-pub fn connect(settings: &Settings) -> Result<Option<Connection>> {
-    let agent = Agent::find(&settings.architecture)?;
-    if let Some(connection) = try_connect(settings, &agent)? {
-        return Ok(Some(connection));
-    }
-    match state(settings)? {
-        Some(state) if state.is_running && state.agent != agent.id => give_agent(settings, &agent)?,
-        Some(state) if state.is_running => {}
-        _ => return Ok(None),
-    }
-    wait_for_connection(settings, &agent)
 }
 
 /// None if the bay ends before it answers.
@@ -304,15 +307,7 @@ fn make(settings: &Settings, agent: &Agent, shared: Vec<Shared>, named: &str) ->
     // It has no name, so bays that start at the same time don't meet over one.
     let image = docker::run_with_input(["import", "-"], &archive(&agent.program)?)?;
     let mounts: Vec<_> = shared.iter().enumerate().map(|(number, shared)| mount(number, shared)).collect();
-    let boot = Boot {
-        disk: None,
-        host_name: settings.name.clone(),
-        agent_path: agent.path(),
-        user: settings.user.clone(),
-        name_server: None,
-        shared,
-        owner: getuid().as_raw(),
-    };
+    let boot = Boot { shared, owner: getuid().as_raw(), ..Boot::new(&settings.name, agent.path(), settings.user.clone()) };
     let options = [
         "create",
         "--name",

@@ -138,7 +138,7 @@ pub enum Command {
 pub enum BayType {
     /// A virtual machine, which keeps what runs in it away from this computer
     Vm,
-    /// A privileged Docker container, which is lighter and prevents only accidents
+    /// A container, which is lighter. On this computer, it is a privileged one of Docker's, and prevents only accidents
     Container,
 }
 
@@ -147,7 +147,7 @@ pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
         Command::Create { name, from, bay_type, memory, cpus, disk, share, share_read_only } => {
             let bay_type = match bay_type {
                 BayType::Vm => Type::Vm,
-                BayType::Container if memory.is_some() || cpus.is_some() || disk.is_some() => {
+                BayType::Container if location.here().is_ok() && (memory.is_some() || cpus.is_some() || disk.is_some()) => {
                     bail!("Only a VM has a size. A container uses what there is")
                 }
                 BayType::Container => Type::Container,

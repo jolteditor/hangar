@@ -60,7 +60,7 @@ pub struct Machine {
     pub disk: Option<u64>,
 }
 
-/// How much memory the process of a bay needs whose VM has this size: that of the VM, and what the programs need that run it.
+/// How much memory the process of a VM needs that has this size: its own, and what the programs need that run it.
 pub fn most_memory(size: Size) -> u64 {
     size.memory + size.memory / 4 + (1 << 30)
 }

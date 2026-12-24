@@ -36,14 +36,12 @@ impl Hosts {
         Ok(rows.into_iter().map(host).collect())
     }
 
-    /// The ID of the Kubernetes cluster that the server runs in, as a host. The token is that of the host there that prepares templates.
-    pub async fn cluster(&self, token: &str) -> Result<i64> {
+    /// The ID of the Kubernetes cluster that the server runs in, as a host. It has no token, as the server itself does what such a host does.
+    pub async fn cluster(&self) -> Result<i64> {
         let mut tx = self.db.begin().await?;
         sqlx::query("insert into hosts (name, is_cluster) values ('kubernetes', true) on conflict do nothing").execute(&mut *tx).await?;
-        let found: Option<(i64,)> = sqlx::query_as("update hosts set token = $1 where is_cluster returning id")
-            .bind(secrets::hash(token))
-            .fetch_optional(&mut *tx)
-            .await?;
+        let found: Option<(i64,)> =
+            sqlx::query_as("update hosts set token = null where is_cluster returning id").fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         let Some((id,)) = found else { refuse!(CONFLICT, "There is a machine named kubernetes. Remove it first") };
         Ok(id)

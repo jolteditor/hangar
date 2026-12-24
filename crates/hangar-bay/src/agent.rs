@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::short_hash;
 
 pub struct Agent {
+    pub file: PathBuf,
     pub program: Vec<u8>,
     /// Names what the program does: two builds with the same ID are the same.
     pub id: String,
@@ -24,7 +25,7 @@ impl Agent {
         )?;
         let program = fs::read(&path).with_context(|| format!("Couldn't read {}", path.display()))?;
         let id = short_hash(&program);
-        Ok(Self { program, id })
+        Ok(Self { file: path, program, id })
     }
 
     /// Where it is in a running bay. Several builds may be side by side.

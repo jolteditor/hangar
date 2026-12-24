@@ -2,9 +2,15 @@ The first administrator chooses a password with the command that the server's lo
 
     kubectl --namespace {{ .Release.Namespace }} logs deployment/{{ .Release.Name }}
 
+{{ if has "container" .Values.bays.types -}}
+Bays that are containers need a namespace that allows privileged pods:
+
+    kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
+{{- else -}}
 All pods in this namespace follow the strictest standard. To have the cluster insist on it:
 
     kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=restricted
+{{- end }}
 {{- if not .Values.networkPolicy.enabled }}
 
 Bays aren't kept from the cluster's network, as networkPolicy.enabled is false.

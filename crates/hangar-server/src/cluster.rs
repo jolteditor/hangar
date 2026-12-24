@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD as BASE64;
 use hangar_link::host::most_memory;
-use hangar_types::Size;
+use hangar_types::{BayType, Size};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -28,13 +28,13 @@ const REVISION: &str = "hangar.dev/revision";
 /// On all that belongs to a bay, with its ID.
 const BAY: &str = "hangar.dev/bay";
 
+/// What a pod needs besides the memory of a container.
+const FOR_HOST: u64 = 512 << 20;
+
 /// Where Hangar is in its image.
 const PROGRAM: &str = "/opt/hangar/hangar-host";
 
-/// All that belongs to the host that prepares templates.
-const TEMPLATES: &str = "hangar-templates";
-
-/// What it may use, as the VM in which it prepares them has 2 GB.
+/// What a host may use that prepares templates. The VM in which one does so has 2 GB.
 const FOR_TEMPLATES: Size = Size { memory: 2 << 30, processors: 4, disk: None };
 
 /// Has the server's own certificate and its key.
@@ -55,8 +55,13 @@ pub struct Settings {
     image: String,
     #[serde(default)]
     image_pull_policy: Option<String>,
+    /// The kinds of bays that people can have.
+    pub types: Vec<BayType>,
     /// The resource by which nodes hand out `/dev/kvm`.
     device: String,
+    /// The runtime class of containers, in which a pod can make control groups.
+    #[serde(default)]
+    container_class: Option<String>,
     #[serde(default)]
     storage_class: Option<String>,
     /// How large the volume of a bay is if nobody says.
@@ -88,7 +93,18 @@ pub struct Wanted<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub owner: &'a str,
+    pub bay_type: BayType,
     pub size: Size,
+}
+
+/// What a pod is made for.
+struct Purpose<'a> {
+    /// The volume and the secret have this name.
+    name: &'a str,
+    /// What its host is to do.
+    command: &'a str,
+    bay_type: BayType,
+    size: Size,
 }
 
 /// How a bay's pod is.
@@ -145,29 +161,42 @@ impl Cluster {
         Certificate::Own(self.identity.clone())
     }
 
-    /// Has there be a pod whose host prepares templates. The answer is its token.
-    pub async fn prepare_templates(&self) -> Result<String> {
-        let labels = json!({ "app.kubernetes.io/name": TEMPLATES, "app.kubernetes.io/managed-by": "hangar" });
-        let token = match self.client.get(Kind::Secret, TEMPLATES).await? {
+    /// Has there be a pod for each kind of bay whose host prepares templates. The answer is their tokens.
+    pub async fn prepare_templates(&self) -> Result<Vec<(BayType, String)>> {
+        let mut tokens = vec![];
+        for bay_type in [BayType::Vm, BayType::Container] {
+            if self.settings.types.contains(&bay_type) {
+                tokens.push((bay_type, self.prepare_templates_for(bay_type).await?));
+            } else {
+                self.remove_all(templates(bay_type)).await?;
+            }
+        }
+        Ok(tokens)
+    }
+
+    async fn prepare_templates_for(&self, bay_type: BayType) -> Result<String> {
+        let name = templates(bay_type);
+        let labels = json!({ "app.kubernetes.io/name": name, "app.kubernetes.io/managed-by": "hangar" });
+        let token = match self.client.get(Kind::Secret, name).await? {
             Some(secret) => String::from_utf8(BASE64.decode(secret["data"]["token"].as_str().unwrap_or_default())?)?,
             None => {
                 let token = secrets::token("host")?;
-                self.keep(TEMPLATES, &labels, &token, self.settings.templates_disk).await?;
+                self.keep(name, &labels, &token, self.settings.templates_disk).await?;
                 token
             }
         };
         let requests = json!({ "memory": "256Mi", "cpu": "50m" });
-        let spec = self.pod(TEMPLATES, "templates", vec![], FOR_TEMPLATES, requests);
+        let spec = self.pod(&Purpose { name, command: "templates", bay_type, size: FOR_TEMPLATES }, vec![], requests);
         let set = json!({
             "metadata": { "labels": labels },
             "spec": {
                 "replicas": 1,
                 "serviceName": "",
-                "selector": { "matchLabels": { "app.kubernetes.io/name": TEMPLATES } },
+                "selector": { "matchLabels": { "app.kubernetes.io/name": name } },
                 "template": { "metadata": { "labels": labels }, "spec": spec },
             },
         });
-        self.client.apply(Kind::Set, TEMPLATES, set).await?;
+        self.client.apply(Kind::Set, name, set).await?;
         Ok(token)
     }
 
@@ -234,8 +263,12 @@ impl Cluster {
 
     /// Deletes all that belongs to the bay.
     pub async fn remove(&self, id: &str) -> Result<()> {
+        self.remove_all(&name(id)).await
+    }
+
+    async fn remove_all(&self, name: &str) -> Result<()> {
         for kind in [Kind::Set, Kind::Volume, Kind::Secret] {
-            self.client.delete(kind, &name(id)).await?;
+            self.client.delete(kind, name).await?;
         }
         Ok(())
     }
@@ -259,7 +292,7 @@ impl Cluster {
         let settings = &self.settings;
         let requested = |all: f64, part: f64| (all * part.clamp(0.0, 1.0)) as u64;
         let requests = json!({
-            "memory": requested(most_memory(bay.size) as f64, settings.requested_memory).to_string(),
+            "memory": requested(memory(bay.bay_type, bay.size) as f64, settings.requested_memory).to_string(),
             "cpu": format!("{}m", requested(f64::from(bay.size.processors) * 1000.0, settings.requested_processors).max(1)),
         });
         let arguments = vec![
@@ -268,14 +301,16 @@ impl Cluster {
             format!("--processors={}", bay.size.processors),
             format!("--disk={}", self.disk(bay)),
         ];
-        let spec = self.pod(&name(bay.id), "bay", arguments, bay.size, requests);
+        let purpose = Purpose { name: &name(bay.id), command: "bay", bay_type: bay.bay_type, size: bay.size };
+        let spec = self.pod(&purpose, arguments, requests);
         let mut labels = labels(bay.id);
         labels[REVISION] = hash(&spec).into();
         json!({ "metadata": { "labels": labels }, "spec": spec })
     }
 
-    /// The specification of a pod in which a host runs, with the volume and secret of this name.
-    fn pod(&self, name: &str, command: &str, arguments: Vec<String>, size: Size, requests: Value) -> Value {
+    /// The specification of a pod in which a host runs.
+    fn pod(&self, purpose: &Purpose<'_>, arguments: Vec<String>, requests: Value) -> Value {
+        let Purpose { name, command, bay_type, size } = *purpose;
         let settings = &self.settings;
         let container = |name: &str, command: Value| {
             let mut container = json!({
@@ -304,12 +339,28 @@ impl Cluster {
             format!("--certificate={}", self.identity.certificate),
         ];
         line.extend(arguments);
+        if bay_type == BayType::Container {
+            line.push("--container".to_owned());
+        }
         let mut host = container(command, json!(line));
-        host["resources"] = json!({
-            "requests": requests,
-            // A VM uses no more processors than it has, so they need no limit.
-            "limits": { "memory": most_memory(size).to_string(), settings.device.as_str(): "1" },
-        });
+        // The host sees to it that the bay uses no more processors than it has.
+        host["resources"] = json!({ "requests": requests, "limits": { "memory": memory(bay_type, size).to_string() } });
+        match bay_type {
+            BayType::Vm => host["resources"]["limits"][&settings.device] = "1".into(),
+            // All of this is only within the pod's user namespace. The host checks that there is one.
+            BayType::Container => {
+                host["securityContext"] = json!({
+                    "runAsUser": 0,
+                    "runAsGroup": 0,
+                    "runAsNonRoot": false,
+                    "readOnlyRootFilesystem": true,
+                    "capabilities": { "add": ["ALL"] },
+                    "procMount": "Unmasked",
+                    "seccompProfile": { "type": "Unconfined" },
+                    "appArmorProfile": { "type": "Unconfined" },
+                });
+            }
+        }
         host["volumeMounts"] = json!([
             { "name": "data", "mountPath": "/data" },
             { "name": "token", "mountPath": "/token", "readOnly": true },
@@ -335,6 +386,15 @@ impl Cluster {
                 { "name": "temporary", "emptyDir": {} },
             ],
         });
+        if bay_type == BayType::Container {
+            spec["hostUsers"] = false.into();
+            // The volume's files belong to all of the bay's users.
+            let security = spec["securityContext"].as_object_mut().unwrap();
+            security.retain(|key, _| !key.starts_with("fsGroup") && key != "supplementalGroups");
+            if let Some(class) = &settings.container_class {
+                spec["runtimeClassName"] = class.as_str().into();
+            }
+        }
         if settings.check_network {
             spec["initContainers"] = json!([container("network", json!([PROGRAM, "probe-pod"]))]);
         }
@@ -342,6 +402,22 @@ impl Cluster {
             spec[key] = value.clone();
         }
         spec
+    }
+}
+
+/// All that belongs to the host that prepares templates.
+fn templates(bay_type: BayType) -> &'static str {
+    match bay_type {
+        BayType::Vm => "hangar-templates",
+        BayType::Container => "hangar-templates-container",
+    }
+}
+
+/// How much memory a pod needs at most for a bay of this size.
+fn memory(bay_type: BayType, size: Size) -> u64 {
+    match bay_type {
+        BayType::Vm => most_memory(size),
+        BayType::Container => size.memory + FOR_HOST,
     }
 }
 

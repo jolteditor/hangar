@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ffi::CString;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +37,12 @@ pub fn enter(launch: &Launch) -> Result<Infallible> {
     let name = fs::read_to_string(USER_FILE).context("The bay has no user")?;
     let user = User::from_name(&name)?.with_context(|| format!("The bay has no user {name}"))?;
     // What holds a terminal is never ended when memory runs out. Its programs may be.
-    fs::write("/proc/self/oom_score_adj", "0")?;
+    let score = |score: &str| fs::write("/proc/self/oom_score_adj", score);
+    match score("0") {
+        // In a pod, the bay's own system can't go below what Kubernetes gave to all in it, so programs go above that.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => score("1000"),
+        result => result,
+    }?;
     unistd::initgroups(&CString::new(name)?, user.gid)?;
     unistd::setgid(user.gid)?;
     unistd::setuid(user.uid)?;

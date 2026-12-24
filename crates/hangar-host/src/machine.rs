@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use hangar_bay::Bays;
+use hangar_bay::{Bays, Type};
 use hangar_link::Server;
 use hangar_link::host::{FromHost, HOST, HostTask, Join, Joined, Machine};
 use hangar_types::Size;
@@ -287,7 +287,7 @@ pub fn check_template(name: &str) -> Result<()> {
 /// Gets a template ready, and tells how it goes as an [`Event`] on each line.
 pub fn prepare(common: &Path, template: &str) -> Result<()> {
     let tell = |event| println!("{}", serde_json::to_string(&event).unwrap_or_default());
-    let result = Bays::open_in(common, common)?.prepare_template(template, &mut |text| tell(Event::Progress(text.to_owned())));
+    let result = Bays::open_in(common, common)?.prepare_template(Type::Vm, template, &mut |text| tell(Event::Progress(text.to_owned())));
     tell(match result {
         Ok(()) => Event::Done,
         Err(error) => Event::Failed(format!("{error:#}")),

@@ -1,4 +1,4 @@
-{{- if .Values.kvm.plugin.enabled }}
+{{- if and .Values.kvm.plugin.enabled (has "vm" .Values.bays.types) }}
 {{- $parts := splitList "/" .Values.kvm.resource }}
 {{- $labels := dict "app.kubernetes.io/name" "hangar-kvm" "app.kubernetes.io/instance" .Release.Name }}
 {{- $device := dict "name" (last $parts) "groups" (list (dict "count" .Values.kvm.plugin.perNode "paths" (list (dict "path" "/dev/kvm")))) }}

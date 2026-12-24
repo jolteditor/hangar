@@ -1,13 +1,17 @@
 //! The bays on this computer: Linux systems that hold environments.
 //!
-//! A bay's files are with what runs it: in Docker's volumes, or on the disks of a VM. Besides, there is a file with
+//! A bay's files are with what runs it, a [`Runner`]: in Docker's volumes, on the disks of a VM, or in a pod's volume. Besides, there is a file with
 //! each bay's settings.
 
 mod agent;
 mod container;
 mod docker;
+mod pod;
+mod process;
+mod registry;
 mod shared;
 mod template;
+mod templates;
 mod vm;
 mod watch;
 
@@ -19,7 +23,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -30,10 +34,11 @@ use sha2::{Digest, Sha256};
 
 pub use agent::program;
 pub use hangar_types::{BayStatus as Status, BayType as Type};
+pub use process::introduce_to;
 use vm::Machines;
+pub use vm::download_programs;
 pub use vm::machine;
 pub use vm::machine::computer;
-pub use vm::{download_programs, introduce_to};
 pub use watch::{Follow, Found};
 
 /// What is kept of a bay on this computer.
@@ -54,7 +59,7 @@ pub struct Settings {
     pub created: u64,
     /// The person's user in it.
     pub user: User,
-    /// Of a VM.
+    /// Of a VM, or a container in a pod.
     #[serde(default)]
     pub size: Size,
     /// Folders of this computer that it has too, by their paths in it.
@@ -69,12 +74,11 @@ impl Settings {
 
     /// What programs are told of the bay.
     fn told(&self, status: Status) -> Result<Bay> {
-        let size = match self.bay_type {
-            Type::Vm => {
-                let (memory, processors) = self.size.resolve()?;
-                Some(hangar_types::Size { memory, processors, disk: self.size.disk })
-            }
-            Type::Container => None,
+        let size = if self.bay_type == Type::Vm || self.size.memory.is_some() {
+            let (memory, processors) = self.size.resolve()?;
+            Some(hangar_types::Size { memory, processors, disk: self.size.disk })
+        } else {
+            None
         };
         Ok(Bay {
             name: self.name.clone(),
@@ -136,11 +140,11 @@ pub struct New<'a> {
     pub folders: &'a [(PathBuf, bool)],
     /// The person's user in it. One like the user here if none is given.
     pub user: Option<User>,
-    /// For a VM, its template, which is prepared here if none is given.
+    /// The template of a bay that Hangar runs itself, which is prepared here if none is given.
     pub files: Files<'a>,
 }
 
-/// A template for VMs as [`Bays::send_template`] writes it elsewhere.
+/// A template as [`Bays::send_template`] writes it elsewhere.
 pub type Files<'a> = Option<&'a mut dyn Read>;
 
 /// With half of it, a VM starts, but Docker in it has too little.
@@ -194,6 +198,42 @@ impl Connection {
     }
 }
 
+/// Runs the bays of one kind, and keeps their files.
+trait Runner: Send + Sync {
+    /// Makes a bay's files. The template may be given as [`New::files`].
+    fn create(&self, settings: &Settings, files: Files, progress: Progress) -> Result<()>;
+    /// Makes the system that the settings name, beside another that the bay may have.
+    fn make_system(&self, settings: &Settings, files: Files, progress: Progress) -> Result<()>;
+    fn remove_system(&self, settings: &Settings) -> Result<()>;
+    /// Starts a bay that doesn't run.
+    fn boot(&self, settings: &Settings) -> Result<Connection>;
+    /// None if the bay doesn't run. One that is shutting down doesn't answer any more, and is waited for.
+    fn connect(&self, settings: &Settings) -> Result<Option<Connection>>;
+    fn stop(&self, settings: &Settings) -> Result<()>;
+    fn remove(&self, settings: &Settings) -> Result<()>;
+
+    // The rest is only for bays that Hangar runs itself.
+
+    /// The ID of the process that runs the bay.
+    fn process(&self, _: &Settings) -> Option<i32> {
+        None
+    }
+
+    /// Opens a connection to the bay, on which nothing has been said.
+    fn open(&self, _: &Settings) -> Result<UnixStream> {
+        bail!("A container of Docker's can't be reached from elsewhere")
+    }
+
+    fn prepare_template(&self, _: &str, _: Progress) -> Result<()> {
+        bail!("Docker has its own images")
+    }
+
+    /// Writes a template, for [`New::files`]. It is made ready first if it isn't.
+    fn send_template(&self, _: &str, _: &mut dyn Write) -> Result<()> {
+        bail!("Docker has its own images")
+    }
+}
+
 #[derive(Clone)]
 pub struct Bays {
     /// Holds all that Hangar keeps.
@@ -202,7 +242,10 @@ pub struct Bays {
     folder: PathBuf,
     /// Holds a file for each bay with the environments that it last had.
     environments: PathBuf,
-    machines: Machines,
+    machines: Arc<Machines>,
+    containers: Arc<dyn Runner>,
+    /// Whether Docker runs the containers, which is asked for all at once.
+    has_docker: bool,
 }
 
 impl Bays {
@@ -227,7 +270,33 @@ impl Bays {
             .mode(0o700)
             .create(&home)
             .with_context(|| format!("Couldn't make the folder {}", home.display()))?;
-        Ok(Self { folder: home.join("bays"), environments: home.join("environments"), machines: Machines::new(&home, &common), home })
+        Ok(Self {
+            folder: home.join("bays"),
+            environments: home.join("environments"),
+            machines: Arc::new(Machines::new(&home, &common)),
+            containers: Arc::new(container::Docker),
+            has_docker: true,
+            home,
+        })
+    }
+
+    /// The same in a pod, where Hangar runs containers itself.
+    pub fn open_in_pod(folder: &Path) -> Result<Self> {
+        let bays = Self::open_in(folder, folder)?;
+        Ok(Self { containers: Arc::new(pod::Containers::new(folder, folder)), has_docker: false, ..bays })
+    }
+
+    fn runner(&self, bay_type: Type) -> &dyn Runner {
+        match bay_type {
+            Type::Vm => &*self.machines,
+            Type::Container => &*self.containers,
+        }
+    }
+
+    /// The containers that run, if there may be some and Docker can be asked.
+    fn containers(&self, bays: &[Settings]) -> Option<Vec<String>> {
+        let has_containers = self.has_docker && bays.iter().any(|settings| settings.bay_type == Type::Container);
+        if has_containers { container::running().ok() } else { None }
     }
 
     /// The folder that holds all that Hangar keeps.
@@ -240,14 +309,14 @@ impl Bays {
         self.machines.prepare_programs()
     }
 
-    /// Gets ready a template for VMs.
-    pub fn prepare_template(&self, template: &str, progress: Progress) -> Result<()> {
-        self.machines.template(template, progress).map(drop)
+    /// Gets ready a template for bays that Hangar runs itself.
+    pub fn prepare_template(&self, bay_type: Type, template: &str, progress: Progress) -> Result<()> {
+        self.runner(bay_type).prepare_template(template, progress)
     }
 
-    /// Writes a template for VMs, for [`New::files`] of bays elsewhere. It is made ready first if it isn't.
-    pub fn send_template(&self, template: &str, to: &mut dyn Write) -> Result<()> {
-        self.machines.send_template(template, to)
+    /// Writes such a template, for [`New::files`] of bays elsewhere. It is made ready first if it isn't.
+    pub fn send_template(&self, bay_type: Type, template: &str, to: &mut dyn Write) -> Result<()> {
+        self.runner(bay_type).send_template(template, to)
     }
 
     /// Makes a bay from a template, and starts it.
@@ -271,18 +340,15 @@ impl Bays {
             bay_type,
             template: template.to_owned(),
             architecture: match bay_type {
-                Type::Vm => std::env::consts::ARCH.to_owned(),
-                Type::Container => container::architecture()?,
+                Type::Container if self.has_docker => container::architecture()?,
+                _ => std::env::consts::ARCH.to_owned(),
             },
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             user: user.map_or_else(person, Ok)?,
             size,
             shared,
         };
-        match bay_type {
-            Type::Vm => self.machines.create(&settings, files, progress)?,
-            Type::Container => container::create(&settings, progress)?,
-        }
+        self.runner(bay_type).create(&settings, files, progress)?;
         self.keep(&settings)?;
         self.start_whole(&settings, progress)
     }
@@ -297,10 +363,7 @@ impl Bays {
         };
         // What runs in the bay goes on for as long as this takes.
         let new = renew(&self.settings(name)?);
-        match new.bay_type {
-            Type::Vm => self.machines.make_system(&new, files, progress)?,
-            Type::Container => container::make_system(&new, progress)?,
-        }
+        self.runner(new.bay_type).make_system(&new, files, progress)?;
         let result = self.replace_system(name, renew, progress);
         if result.is_err() {
             let _ = self.remove_system(&new);
@@ -324,10 +387,7 @@ impl Bays {
     }
 
     fn remove_system(&self, settings: &Settings) -> Result<()> {
-        match settings.bay_type {
-            Type::Vm => self.machines.remove_system(settings),
-            Type::Container => container::remove_system(settings),
-        }
+        self.runner(settings.bay_type).remove_system(settings)
     }
 
     /// Waits until no other command makes, starts, changes or removes the bay, and then has others wait until this is dropped.
@@ -342,7 +402,7 @@ impl Bays {
         self.settings(name)?;
         let _turn = self.turn(name)?;
         let mut settings = self.settings(name)?;
-        if settings.bay_type == Type::Container {
+        if settings.bay_type == Type::Container && self.has_docker {
             bail!("Only a VM has a size. A container uses what there is");
         }
         size.check()?;
@@ -375,8 +435,7 @@ impl Bays {
         let mut settings = self.settings(name)?;
         change(&mut settings.shared)?;
         self.keep(&settings)?;
-        let containers = if settings.bay_type == Type::Container { container::running().ok() } else { None };
-        Ok(self.status(&settings, containers.as_deref()))
+        Ok(self.status(&settings, self.containers(std::slice::from_ref(&settings)).as_deref()))
     }
 
     fn keep(&self, settings: &Settings) -> Result<()> {
@@ -389,17 +448,16 @@ impl Bays {
     /// All bays, by name.
     pub fn list(&self) -> Result<Vec<Bay>> {
         let bays = self.all()?;
-        let has_containers = bays.iter().any(|settings| settings.bay_type == Type::Container);
-        let containers = if has_containers { container::running().ok() } else { None };
+        let containers = self.containers(&bays);
         bays.iter().map(|settings| settings.told(self.status(settings, containers.as_deref()))).collect()
     }
 
     /// Told with [`container::running`], if Docker can be asked.
     fn status(&self, settings: &Settings, containers: Option<&[String]>) -> Status {
         let is_running = match (settings.bay_type, containers) {
-            (Type::Vm, _) => self.machines.is_running(&settings.name),
             (Type::Container, Some(running)) => running.contains(&settings.unique_name()),
-            (Type::Container, None) => return Status::Unavailable,
+            (Type::Container, None) if self.has_docker => return Status::Unavailable,
+            _ => self.runner(settings.bay_type).process(settings).is_some(),
         };
         if is_running { Status::Running } else { Status::Stopped }
     }
@@ -434,10 +492,7 @@ impl Bays {
     }
 
     fn stop_now(&self, settings: &Settings) -> Result<()> {
-        match settings.bay_type {
-            Type::Vm => self.machines.stop(settings),
-            Type::Container => container::stop(settings),
-        }
+        self.runner(settings.bay_type).stop(settings)
     }
 
     /// Removes the bay and all files in it.
@@ -445,10 +500,7 @@ impl Bays {
         self.settings(name)?;
         let _turn = self.turn(name)?;
         let settings = self.settings(name)?;
-        match settings.bay_type {
-            Type::Vm => self.machines.remove(name)?,
-            Type::Container => container::remove(&settings)?,
-        }
+        self.runner(settings.bay_type).remove(&settings)?;
         let _ = fs::remove_file(self.environments.join(format!("{name}.json")));
         fs::remove_file(self.path(name)).context("Couldn't remove the bay's settings")?;
         let _ = fs::remove_file(self.folder.join(format!("{name}.lock")));
@@ -466,27 +518,23 @@ impl Bays {
         self.start_now(&self.settings(name)?, progress)
     }
 
-    /// A connection to a VM bay for a command that is elsewhere, which introduces itself with [`introduce_to`]. The bay is started if it
-    /// is stopped. `known` is the process of the bay that answered last, which isn't waited for again. When that one is shutting
+    /// A connection to a bay for a command that is elsewhere, which introduces itself with [`introduce_to`]. The bay is started if it is
+    /// stopped. `known` is the process of the bay that answered last, which isn't waited for again. When that one is shutting
     /// down, the introduction fails.
     pub fn open_connection(&self, name: &str, known: &Mutex<Option<i32>>, progress: Progress) -> Result<UnixStream> {
-        if self.settings(name)?.bay_type != Type::Vm {
-            bail!("Only a VM can be reached from elsewhere");
-        }
-        let process = self.machines.process(name);
+        let settings = self.settings(name)?;
+        let runner = self.runner(settings.bay_type);
+        let process = runner.process(&settings);
         if process.is_none() || *known.lock().unwrap() != process {
             drop(self.connect(name, progress)?);
-            *known.lock().unwrap() = self.machines.process(name);
+            *known.lock().unwrap() = runner.process(&settings);
         }
-        self.machines.open(name)
+        runner.open(&settings)
     }
 
     /// None if the bay doesn't run.
     fn connect_running(&self, settings: &Settings) -> Result<Option<Connection>> {
-        match settings.bay_type {
-            Type::Vm => self.machines.connect(settings),
-            Type::Container => container::connect(settings),
-        }
+        self.runner(settings.bay_type).connect(settings)
     }
 
     /// Starts the bay unless it runs, and connects to it. It has to be this command's turn.
@@ -495,10 +543,7 @@ impl Bays {
             return Ok(connection);
         }
         progress(&format!("Starting the bay {}", settings.name));
-        match settings.bay_type {
-            Type::Vm => self.machines.boot(settings),
-            Type::Container => container::boot(settings),
-        }
+        self.runner(settings.bay_type).boot(settings)
     }
 
     /// The bay's environments. A bay that is stopped isn't started for it: they are those that it last had.

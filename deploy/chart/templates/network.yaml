@@ -10,7 +10,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [hangar-bay, hangar-templates]
+        values: [hangar-bay, hangar-templates, hangar-templates-container]
   policyTypes: [Ingress, Egress]
   egress:
     - to:

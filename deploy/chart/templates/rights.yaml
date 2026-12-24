@@ -22,7 +22,7 @@ rules:
     verbs: [get, delete]
   - apiGroups: [""]
     resources: [secrets]
-    resourceNames: [hangar-server-identity, hangar-templates]
+    resourceNames: [hangar-server-identity, hangar-templates, hangar-templates-container]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

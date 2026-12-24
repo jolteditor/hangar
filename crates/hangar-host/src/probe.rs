@@ -4,10 +4,12 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use hangar_bay::Type;
 
 /// Where clouds tell a machine about itself, and give it keys.
 const METADATA: &str = "169.254.169.254:80";
@@ -32,8 +34,28 @@ pub fn machine(address: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-/// Says what to change if this pod can't run VMs.
-pub fn devices() -> Result<()> {
+/// Checks that this pod can run bays of a kind. If not, it says what to change.
+pub fn can_run(bay_type: Type) -> Result<()> {
+    match bay_type {
+        Type::Vm => devices(),
+        Type::Container => containers(),
+    }
+}
+
+/// Whoever is `root` in a container is so in the pod, so that may not be the node's.
+fn containers() -> Result<()> {
+    let users = fs::read_to_string("/proc/self/uid_map")?;
+    if users.split_whitespace().nth(1) == Some("0") {
+        bail!("The pod has no user namespace of its own, so a container isn't safe in it. Its node doesn't support hostUsers: false");
+    }
+    let group = Path::new("/sys/fs/cgroup/host");
+    if let Err(error) = fs::create_dir_all(group) {
+        bail!("The pod can't make control groups: {error}. The runtime class for containers needs cgroup_writable = true in containerd");
+    }
+    Ok(())
+}
+
+fn devices() -> Result<()> {
     let device = "/dev/kvm";
     let Err(error) = File::options().read(true).write(true).open(device) else { return Ok(()) };
     match fs::metadata(device) {

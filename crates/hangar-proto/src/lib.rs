@@ -76,7 +76,37 @@ pub struct Boot {
     /// The most bytes that a VM's disks may take together. As much as there is if none is given.
     #[serde(default)]
     pub disk: Option<u64>,
+    /// Where a container listens for connections, unless Docker leads them into it.
+    #[serde(default)]
+    pub listen: Option<String>,
 }
+
+impl Boot {
+    /// With nothing that not every bay has.
+    pub fn new(host_name: &str, agent_path: String, user: User) -> Self {
+        let host_name = host_name.to_owned();
+        Self { host_name, agent_path, user, name_server: None, shared: vec![], owner: 0, disk: None, listen: None }
+    }
+}
+
+/// A container that the agent makes itself, in a pod, where there is no Docker. It is started in the bay's folder.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Contain {
+    /// The folders with the bay's system and with its data.
+    pub system: String,
+    pub data: String,
+    /// The most memory that all in it may use together, in bytes, and how many processors.
+    pub memory: Option<u64>,
+    pub processors: Option<u8>,
+    /// What to do in it. To install a system, the agent has the connection as its input, and the image's layers in the file `layers`.
+    pub start: Start,
+}
+
+/// Locked by a bay's process, in the bay's folder, for as long as it runs.
+pub const LOCK: &str = "lock";
+
+/// The socket that leads to a bay's agent, in the bay's folder.
+pub const AGENT: &str = "agent.sock";
 
 /// Where a container finds the folders that are shared with it.
 pub const SHARED: &str = "/shared";

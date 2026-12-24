@@ -355,7 +355,12 @@ async fn remove_any_bay(State(app): Shared, _: Admin, Path((owner, name)): Path<
 }
 
 async fn host_connection(State(app): Shared, headers: HeaderMap, socket: WebSocketUpgrade) -> Result<Response> {
-    let id = app.hosts.find(token(&headers)?).await?;
+    let token = token(&headers)?;
+    if let Some(bay_type) = app.bays.templates_for(token) {
+        let serve = async move |socket| app.bays.templates.serve(bay_type, socket, |_| (), async |_| Ok(())).await;
+        return Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(serve));
+    }
+    let id = app.hosts.find(token).await?;
     Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |socket| {
         let is_new = |_: &_| {
             let app = app.clone();
@@ -397,9 +402,9 @@ async fn host_connected(
     socket: WebSocketUpgrade,
 ) -> Result<Response> {
     let token = token(&headers)?;
-    let dialler = match app.bays.by_token(token).await {
-        Ok((id, _)) => Dialler::Bay(id),
-        Err(_) => Dialler::Host(app.hosts.find(token).await?),
+    let dialler = match app.bays.templates_for(token) {
+        Some(bay_type) => Dialler::Templates(bay_type),
+        None => Dialler::Bay(app.bays.by_token(token).await?.0),
     };
     let waiting = app.bays.awaited(&connection, &dialler)?;
     Ok(socket.max_message_size(MAX_MESSAGE).on_upgrade(async move |socket| drop(waiting.send(socket))))

@@ -16,7 +16,7 @@ use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::unistd::{self, pivot_root};
 
 use crate::enter::PATH;
-use crate::shared;
+use crate::{machine, shared};
 
 pub const SYSTEM: &str = "/system";
 const OLD_ROOT: &str = "/run/hangar/container";
@@ -45,6 +45,13 @@ pub fn boot_container(boot: &Boot) -> Result<Infallible> {
     unistd::chdir("/")?;
     umount2(OLD_ROOT, MntFlags::MNT_DETACH)?;
     fs::remove_dir(OLD_ROOT)?;
+    if let Some(listen) = &boot.listen {
+        machine::add_services(listen, &boot.agent_path)?;
+        // Only the computer's own `root` may mount these.
+        for unit in ["sys-kernel-config.mount", "sys-kernel-debug.mount", "sys-kernel-tracing.mount", "sys-fs-fuse-connections.mount"] {
+            leave_out(unit)?;
+        }
+    }
     become_init(boot, &[("container", "docker")])
 }
 
@@ -58,7 +65,7 @@ pub fn become_init(boot: &Boot, variables: &[(&str, &str)]) -> Result<Infallible
     // The kernel is not the system's own, which so has no modules for it. And a container sees the computer's own screen, where
     // it isn't to offer a sign-in.
     for unit in ["systemd-modules-load.service", "getty@.service", "autovt@.service"] {
-        symlink("/dev/null", Path::new(UNITS).join(unit))?;
+        leave_out(unit)?;
     }
     // When memory runs out, the kernel ends a program. By default, systemd then ends all that was started with it.
     let scopes = Path::new(UNITS).join("hangar-run-.scope.d");
@@ -67,6 +74,11 @@ pub fn become_init(boot: &Boot, variables: &[(&str, &str)]) -> Result<Infallible
     fs::write(scopes.join("hangar.conf"), "[Scope]\nOOMPolicy=continue\nTimeoutStopSec=5\n")?;
     let error = Command::new("/sbin/init").env_clear().envs(variables.iter().copied()).env("PATH", PATH).exec();
     Err(error).context("Couldn't start /sbin/init")
+}
+
+/// Has systemd not start a unit.
+fn leave_out(unit: &str) -> Result<()> {
+    Ok(symlink("/dev/null", Path::new(UNITS).join(unit))?)
 }
 
 /// Lets control groups limit memory and processors. Only a group without processes can hand that on, and

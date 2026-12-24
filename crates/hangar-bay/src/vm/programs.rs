@@ -9,7 +9,9 @@ use std::process::Command;
 use anyhow::{Context as _, Result, bail};
 use sha2::{Digest, Sha256};
 
-use super::{Machines, registry};
+use super::Machines;
+use crate::registry;
+use crate::templates::Templates;
 use crate::{agent, short_hash};
 
 const GVPROXY_VERSION: &str = "0.9.1";
@@ -89,7 +91,8 @@ impl Machines {
 
 /// Downloads what isn't built with Hangar into this folder, for who puts it beside this program.
 pub fn download(folder: &Path) -> Result<()> {
-    Machines { folder: PathBuf::new(), templates: PathBuf::new(), programs: folder.to_owned() }.gvproxy().map(drop)
+    let templates = Templates { folder: PathBuf::new() };
+    Machines { folder: PathBuf::new(), templates, programs: folder.to_owned() }.gvproxy().map(drop)
 }
 
 struct Hashing<'a> {

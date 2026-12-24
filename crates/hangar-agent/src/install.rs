@@ -1,7 +1,6 @@
-//! Puts a system on a VM's empty disks, which bays are then copied from.
+//! Puts a system on a VM's empty disks or into a container's empty folders, which bays are then copied from.
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind, Read};
 use std::os::fd::{AsFd, AsRawFd};
@@ -19,11 +18,11 @@ use nix::{libc, unistd};
 
 use crate::boot::{self, SYSTEM};
 use crate::enter::PATH;
-use crate::machine;
 use crate::serve::{reply, send};
 
-/// The layers.
-const LAYERS: &str = "/dev/vdc";
+/// The layers, for a machine and for a container.
+pub const LAYERS_DISK: &str = "/dev/vdc";
+pub const LAYERS_FILE: &str = "/layers";
 
 /// The command that started the machine connects at once, unless it was interrupted.
 const TIME_TO_CONNECT: u16 = 60_000;
@@ -31,35 +30,39 @@ const TIME_TO_CONNECT: u16 = 60_000;
 /// How much of what a failed script wrote is shown.
 const LINES: usize = 15;
 
-/// Does it for the one connection that this machine is for, and shuts down.
-pub fn serve() -> Result<Infallible> {
+/// Waits for the one connection that this machine is for.
+pub fn wait() -> Result<File> {
     let listener = socket(AddressFamily::Vsock, SockType::Stream, SockFlag::empty(), None)?;
     bind(listener.as_raw_fd(), &VsockAddr::new(libc::VMADDR_CID_ANY, AGENT_PORT))?;
     listen(&listener, Backlog::new(1)?)?;
     if poll(&mut [PollFd::new(listener.as_fd(), PollFlags::POLLIN)], TIME_TO_CONNECT)? == 0 {
         bail!("Nobody wants the machine");
     }
-    let mut input = File::from(accept(&listener)?);
+    Ok(File::from(accept(&listener)?))
+}
+
+/// Does what is asked for on the connection, once.
+pub fn serve(mut input: File, layers: &str) -> Result<()> {
     let output = Mutex::new(input.try_clone()?);
     send(&output, &Message::Ready)?;
     let Some(Message::Request(Request::Install(request))) = Message::read(&mut input)? else { bail!("Expected what to install") };
-    let answer = match install(&request, &mut |text| reply(&output, Reply::Progress(text.to_owned()))) {
+    let answer = match install(&request, layers, &mut |text| reply(&output, Reply::Progress(text.to_owned()))) {
         Ok(()) => Reply::Done,
         Err(error) => Reply::Failed(format!("{error:#}")),
     };
     reply(&output, answer)?;
     // The command ends the connection once it has the answer.
     let _ = input.read(&mut [0]);
-    machine::power_off()
+    Ok(())
 }
 
-fn install(request: &Install, progress: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+fn install(request: &Install, layers: &str, progress: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
     progress("Unpacking the image")?;
     // What `mke2fs` makes.
     for disk in [SYSTEM, "/data"] {
         let _ = fs::remove_dir(Path::new(disk).join("lost+found"));
     }
-    let mut layers = BufReader::with_capacity(1 << 20, File::open(LAYERS)?);
+    let mut layers = BufReader::with_capacity(1 << 20, File::open(layers)?);
     for size in &request.layers {
         let mut layer = (&mut layers).take(*size);
         unpack(&mut layer, Path::new(SYSTEM)).context("Couldn't unpack the image")?;
