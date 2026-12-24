@@ -2,3 +2,5 @@ AGENTS.md
 /target
 .idea/
 .DS_Store
+/deploy/.env
+/deploy/certificate/

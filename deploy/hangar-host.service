@@ -1,0 +1,17 @@
+# Runs a server's bays on this machine. See docs/server.md.
+
+[Unit]
+Description=Hangar host
+Documentation=https://github.com/jolteditor/hangar
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+# As root: it gives each bay a user and a unit of its own, which stay when this is started again.
+ExecStart=/opt/hangar/hangar-host run
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

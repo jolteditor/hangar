@@ -1,0 +1,51 @@
+# A Hangar server with its database. Before the first start, copy `example.env` to `.env` and fill it in, and put the server's
+# certificate into the folder `certificate`. Then:
+#
+#     docker compose up --detach --build
+#     docker compose logs server          # says how the first administrator signs in
+#
+# If a proxy has the certificate instead, set HANGAR_PROXY to `true`, leave out HANGAR_CERTIFICATE and HANGAR_KEY, and publish the port
+# only to the proxy, as in `127.0.0.1:7070:7070`. The proxy has to pass on WebSockets.
+
+name: hangar
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      HANGAR_ADDRESS: ${HANGAR_ADDRESS:?Set it in .env}
+      HANGAR_DATABASE: postgres://hangar:${DATABASE_PASSWORD:?Set it in .env}@database/hangar
+      # The certificate, followed by those that vouch for it. A new one is used within an hour.
+      HANGAR_CERTIFICATE: /certificate/certificate.pem
+      HANGAR_KEY: /certificate/key.pem
+    volumes:
+      - ./certificate:/certificate:ro
+    ports:
+      - ${HANGAR_PORT:-443}:7070
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    # So that the key can belong to anyone.
+    cap_add: [DAC_READ_SEARCH]
+
+  database:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hangar
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?Set it in .env}
+    volumes:
+      - database:/var/lib/postgresql
+    healthcheck:
+      test: pg_isready --host 127.0.0.1 --username hangar
+      interval: 2s
+      retries: 30
+
+volumes:
+  database:
