@@ -249,9 +249,9 @@ asked for, as in `ssh`, since all that runs in the environment could use the key
 sizes, signals and the exit code. The command may send only so much input that the program hasn't taken,
 so a program that doesn't read never holds up an interrupt.
 
-**Decided:** Hangar knows only the bays of the computer that it runs on. Those of another are used by running
-it there, so connecting, signing in and installing it there are left to `ssh` and to editors, which need them
-for more than bays:
+**Decided:** Hangar knows the bays of the computer that it runs on, and later those of [servers](server.md) that the
+person signed in to. Those of any other computer are used by running it there, so connecting, signing in and installing it
+there are left to `ssh` and to editors, which need them for more than bays:
 
 ```sh
 ssh devbox hangar list --json
@@ -285,10 +285,11 @@ editor, which can run a helper of its own in the environment.
 
 The protocol between the command and the agent stays internal, so it can change freely.
 
-## For companies
+## A shared server
 
-Later: a server that gives people VM bays on shared hosts, with sign-in, quotas and an audit log. The
-bay, the agent and the protocol stay the same; the server is another way to reach them.
+Later: a server that people sign in to, for companies, teams and home labs. It gives them bays on its machines or in
+Kubernetes, where each bay is a pod. The bay, the agent and the protocol stay the same; the server is another way to reach
+them. [`server.md`](server.md) has the plan.
 
 ## Crates
 
@@ -300,7 +301,7 @@ bay, the agent and the protocol stay the same; the server is another way to reac
 | `hangar-krun` | The process that runs a VM bay, with libkrun |
 | `hangar` | The command |
 
-Later: `hangar-server`.
+Later: `hangar-server`, and `hangar-host` for its machines.
 
 ## libkrun
 
@@ -328,7 +329,8 @@ Each step ends with something usable:
 6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
 7. **Resource use.** Built. `hangar stats`: what each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Built. `hangar bay share`: some of the computer's folders in a bay.
-9. **Windows.**
+9. **A shared server.** See [`server.md`](server.md), which has steps of its own.
+10. **Windows.**
 
 Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
 image layers for a while, removing old versions of Docker.
