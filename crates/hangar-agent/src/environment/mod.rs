@@ -55,6 +55,9 @@ const SETTINGS: &str = "settings.json";
 /// How long programs have to end by themselves when an environment stops.
 const TIME_TO_END: Duration = Duration::from_secs(5);
 
+/// How long the kernel may take to freeze an environment. It waits for programs that are in the middle of something.
+const TIME_TO_FREEZE: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
     name: String,
@@ -175,8 +178,9 @@ pub fn start(name: &str) -> Result<()> {
         format!("--socket-property=ListenStream={}", running.join("docker.sock").display()),
         format!("--socket-property=SocketUser={}", user.name),
         "--socket-property=SocketMode=0600".to_owned(),
-        // Not the environment's slice, as systemd freezes none that has a socket in it.
         "--socket-property=Slice=hangar.slice".to_owned(),
+        // Otherwise systemd wants to have it before the services that it is after.
+        "--socket-property=DefaultDependencies=no".to_owned(),
         format!("--socket-property=BindsTo={holder}"),
         format!("--socket-property=After={holder}"),
     ];
@@ -198,6 +202,8 @@ pub fn start(name: &str) -> Result<()> {
 
 /// What is frozen can't end by itself, and would hold up the bay when that stops. So there is a unit that
 /// thaws it when stopped, which the bay does before it stops the environment.
+///
+/// systemd isn't asked to do either: it thaws nothing that it is about to stop, and stops nothing that is frozen.
 fn freeze(name: &str) -> Result<()> {
     match status(name) {
         EnvironmentStatus::Stopped => bail!("The environment {name} is stopped"),
@@ -208,14 +214,32 @@ fn freeze(name: &str) -> Result<()> {
     command.args(["--quiet", "--collect", "--service-type=oneshot", "--remain-after-exit", "--slice=hangar.slice"]);
     command.args(["--unit", &thawer(name), "--description", &format!("Frozen Hangar environment {name}")]);
     command.arg(format!("--property=After={} {}.service", holder(name), docker(name)));
-    command.arg(format!("--property=ExecStop=systemctl thaw {}", slice(name)));
+    command.arg(format!("--property=ExecStop=/bin/sh -c 'echo 0 > {}'", freezer(name).display()));
     complete(command.args(["--", "true"]))?;
-    systemctl(&["freeze", &slice(name)])
+    fs::write(freezer(name), "1")?;
+    let start = Instant::now();
+    while status(name) != EnvironmentStatus::Frozen {
+        if start.elapsed() > TIME_TO_FREEZE {
+            thaw(name)?;
+            bail!("The environment {name} has a program that can't be frozen now");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
 }
 
 fn thaw(name: &str) -> Result<()> {
     let _ = systemctl(&["stop", &thawer(name)]);
-    if status(name) == EnvironmentStatus::Frozen { systemctl(&["thaw", &slice(name)]) } else { Ok(()) }
+    match fs::write(freezer(name), "0") {
+        // It is stopped.
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+/// Freezes all that is in the environment, or thaws it.
+fn freezer(name: &str) -> PathBuf {
+    group_of_slice(name).join("cgroup.freeze")
 }
 
 fn thawer(name: &str) -> String {
