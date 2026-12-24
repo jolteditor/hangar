@@ -211,7 +211,7 @@ impl Bays {
             Type::Container => container::create(&settings, progress)?,
         }
         self.keep(&settings)?;
-        self.start_now(&settings, progress).map(drop)
+        self.start_whole(&settings, progress)
     }
 
     /// Gives the bay a new system, made from the template that it has or another, and starts it. Its data stays. So does its
@@ -242,7 +242,7 @@ impl Bays {
         let new = renew(&old);
         self.stop_now(&old)?;
         self.keep(&new)?;
-        if let Err(error) = self.start_now(&new, progress) {
+        if let Err(error) = self.start_whole(&new, progress) {
             let _ = self.stop_now(&new);
             self.keep(&old)?;
             return Err(error.context("The bay keeps the system that it had, as the new one doesn't start"));
@@ -317,8 +317,15 @@ impl Bays {
     }
 
     pub fn start(&self, name: &str, progress: Progress) -> Result<()> {
-        // It is started once its agent answers.
-        self.connect(name, progress).map(drop)
+        self.settings(name)?;
+        let _turn = self.turn(name)?;
+        self.start_whole(&self.settings(name)?, progress)
+    }
+
+    /// Starts the bay unless it runs, and waits until its system has started. The agent is ready to connect to before that,
+    /// and answers once it is so.
+    fn start_whole(&self, settings: &Settings, progress: Progress) -> Result<()> {
+        self.start_now(settings, progress)?.ask(Request::Environments, &mut |_| ()).map(drop)
     }
 
     pub fn stop(&self, name: &str) -> Result<()> {

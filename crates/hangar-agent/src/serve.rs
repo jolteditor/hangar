@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{Links, Message, Reply, Request, Run, Signal};
@@ -22,7 +22,10 @@ use crate::{environment, machine, terminal};
 /// How long a program has to end by itself once the connection is gone.
 const TIME_TO_END: Duration = Duration::from_secs(5);
 
-/// How long the bay's system may take to start.
+/// How long it may take until systemd runs, on a computer that is busy.
+const TIME_FOR_SYSTEMD: Duration = Duration::from_secs(120);
+
+/// How long the bay's services may take to start then, in seconds. The bay can be used without those that take longer.
 const TIME_TO_BOOT: &str = "30";
 
 type Output = Arc<Mutex<File>>;
@@ -89,7 +92,11 @@ fn wait_for_boot() -> Result<()> {
     if booted.exists() {
         return Ok(());
     }
+    let start = Instant::now();
     while !Path::new("/run/systemd/private").exists() {
+        if start.elapsed() > TIME_FOR_SYSTEMD {
+            bail!("The bay's system doesn't start: systemd doesn't run");
+        }
         thread::sleep(Duration::from_millis(20));
     }
     // It fails if some service did, which the person may want to look into, in the bay.
