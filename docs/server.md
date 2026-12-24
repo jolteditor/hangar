@@ -27,18 +27,27 @@ command, and editors do too. It is for companies, and as much for a small team o
 ## Using it
 
 ```sh
-hangar login https://hangar.example.com    # the server is called "example" from then on
-hangar bay create example/work --type vm
-hangar create api --bay example/work
+hangar login https://hangar.example.com --name server1    # and any number of others
+hangar use server1                         # what commands are about from now on
+hangar bay create work --type vm
+hangar create api
 hangar shell api                           # as with a bay on this computer
-hangar list                                # those here and those there
+hangar use local                           # this computer again
+hangar list --server server1               # for one command
+hangar servers                             # those signed in to, and which is in use
+hangar logout server1
 ```
 
-Names without a server mean this computer, so nothing changes for people without one. `--json` gains a field for the server.
-An editor that runs `hangar` needs nothing new.
+**Decided:** the command knows this computer, as `local`, and any number of servers that the person signed in to. `hangar use` chooses
+between them. Other computers are still for `ssh`.
 
-**Decided:** the command knows the bays of its own computer, and of servers that the person signed in to. Other computers are
-still for `ssh`.
+- **What counts:** `--server`, then `HANGAR_SERVER`, then what `hangar use` chose, then `local`. So nothing changes for people without
+  a server. The variable is for a terminal that is to stay with one server whatever others do.
+- **Each command is about one of them.** `hangar list` shows the bays of the one in use, and names have to differ only within it.
+- **`hangar login`** also switches to the new server, and says so.
+- **Before deleting,** the question names the server, as someone may have forgotten which is in use.
+- **Editors and scripts** say `--server` each time, `local` included. Otherwise what they work with would change when the person types
+  `hangar use` somewhere. `hangar servers --json` tells them which there are.
 
 Until there is a web interface, administrators use the command as well: `hangar admin user add ana`, for example.
 
