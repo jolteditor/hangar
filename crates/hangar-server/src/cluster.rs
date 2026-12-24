@@ -86,8 +86,10 @@ pub enum State {
     Running,
     /// It is on its way, and waits for this.
     Waiting(String),
-    /// It won't run by itself, or only if something changes.
+    /// It can't start, but Kubernetes goes on trying.
     Failing(String),
+    /// What is in it ended with an error.
+    Failed(String),
     /// It is of an earlier version, or has another size.
     Outdated,
 }
@@ -309,7 +311,7 @@ fn state_of(pod: &Value) -> State {
             let is_failed = ended["exitCode"].as_i64().is_some_and(|code| code != 0);
             if is_failed && container["state"]["running"].is_null() {
                 let message = ended["message"].as_str().or(ended["reason"].as_str()).unwrap_or("It gives no reason").trim();
-                return State::Failing(format!("The bay's pod failed. {message}"));
+                return State::Failed(format!("The bay's pod failed. {message}"));
             }
         }
         let waiting = &container["state"]["waiting"];

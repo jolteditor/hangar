@@ -278,7 +278,15 @@ impl Bays {
         }
         self.set_parked(&row, false).await?;
         cluster.wake(&row.wanted()).await?;
-        self.wait_for_pod(cluster, &row.wanted(), progress).await
+        let result = self.wait_for_pod(cluster, &row.wanted(), progress).await;
+        if let Err(error) = &result {
+            log::warn!("The bay {} of {} didn't start: {}", row.name, row.owner_name, error.text());
+            // Without this, the next one to use it would wait for what Kubernetes has put off by then. A bay that runs isn't ended.
+            if cluster.state(&row.wanted()).await? != State::Running {
+                self.park(cluster, &row).await?;
+            }
+        }
+        result
     }
 
     fn turn(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -296,7 +304,7 @@ impl Bays {
     /// Waits until the bay's pod is as it is wanted, and the host in it is connected.
     async fn wait_for_pod(&self, cluster: &Cluster, bay: &Wanted<'_>, progress: &mut (impl FnMut(String) + Send)) -> Result<Peer> {
         let start = Instant::now();
-        let (mut told, mut failing) = (String::new(), None);
+        let (mut told, mut failing, mut running) = (String::new(), None, None);
         loop {
             let state = cluster.state(bay).await?;
             if state != State::Running {
@@ -308,7 +316,11 @@ impl Bays {
                     if let Ok(host) = timeout(TIME_TO_LOOK, self.connected.wait(&bay.id.to_owned())).await {
                         return Ok(host);
                     }
+                    if running.get_or_insert_with(Instant::now).elapsed() > TIME_TO_DIAL {
+                        refuse!(GATEWAY_TIMEOUT, "The bay's pod runs, but doesn't connect to the server. The pod's log may say why");
+                    }
                 }
+                State::Failed(text) => refuse!(BAD_GATEWAY, "{text}"),
                 State::Outdated => cluster.renew(bay.id).await?,
                 State::Waiting(text) => {
                     if start.elapsed() > TIME_TO_TELL && text != told {

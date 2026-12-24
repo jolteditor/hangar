@@ -4,7 +4,11 @@
 //! ```sh
 //! cargo build && cargo test -p hangar-server -- --ignored    # or only `people::` or `bays::`
 //! cargo test -p hangar-server --config 'target."cfg(unix)".runner="sudo"' -- --ignored confined::    # Linux only
+//! HANGAR_TEST_CLUSTER=values.yaml cargo test -p hangar-server -- --ignored cluster::
 //! ```
+//!
+//! The last one installs the Helm chart with these values in the cluster that `kubectl` is set up for. They name the images at least.
+//! Without them, that test does nothing.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -775,5 +779,138 @@ mod confined {
         assert_eq!(shell(&format!("ls {folder}/data/bays")), "");
         // The pattern doesn't match itself.
         shell(&format!("! pgrep --full '[h]angar-(host bay|krun).*{folder}'"));
+    }
+}
+
+mod cluster {
+    use super::*;
+
+    /// The chart in a namespace of its own. It is deleted with the test.
+    struct Cluster {
+        namespace: String,
+        /// Has a port here lead to the server.
+        forward: Option<Child>,
+    }
+
+    impl Cluster {
+        fn install(values: &str) -> Self {
+            let namespace = format!("hangar-test-{}", std::process::id());
+            let cluster = Self { namespace, forward: None };
+            let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/chart");
+            cluster.kubectl(&["create", "namespace", &cluster.namespace]);
+            cluster.kubectl(&["label", "namespace", &cluster.namespace, "pod-security.kubernetes.io/enforce=restricted"]);
+            let mut command = Command::new("helm");
+            command.args(["install", "test", "--namespace", &cluster.namespace, "--values", values, "--wait"]);
+            command.args(["--set", "address=http://localhost,database.own.enabled=true"]).arg(chart);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", text(&output.stderr));
+            cluster
+        }
+
+        fn kubectl(&self, arguments: &[&str]) -> String {
+            let output = Command::new("kubectl").args(["--namespace", &self.namespace]).args(arguments).output().unwrap();
+            assert!(output.status.success(), "{arguments:?}: {}", text(&output.stderr));
+            text(&output.stdout)
+        }
+
+        /// The address that leads to the server from now on.
+        fn forward(&mut self) -> String {
+            self.end_forward();
+            let mut command = Command::new("kubectl");
+            command.args(["--namespace", &self.namespace, "port-forward", "deployment/test", ":7070"]);
+            let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            let mut line = String::new();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            output.read_line(&mut line).unwrap();
+            // It says each connection there.
+            thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+            self.forward = Some(child);
+            let port = line.split("127.0.0.1:").nth(1).unwrap().split_whitespace().next().unwrap();
+            format!("http://127.0.0.1:{port}")
+        }
+
+        fn end_forward(&mut self) {
+            if let Some(mut child) = self.forward.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        /// What there is of bays, of this kind.
+        fn of_bays(&self, kind: &str) -> String {
+            self.kubectl(&["get", kind, "--selector", "app.kubernetes.io/name=hangar-bay", "--output", "name"])
+        }
+    }
+
+    impl Drop for Cluster {
+        fn drop(&mut self) {
+            self.end_forward();
+            if thread::panicking() {
+                let output = Command::new("kubectl").args(["--namespace", &self.namespace, "logs", "deployment/test"]).output();
+                eprintln!("The server's log:\n{}", output.map(|output| text(&output.stdout)).unwrap_or_default());
+            }
+            let _ = Command::new("helm").args(["uninstall", "test", "--namespace", &self.namespace]).output();
+            let _ = Command::new("kubectl").args(["delete", "namespace", &self.namespace, "--wait=false"]).output();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Kubernetes cluster with /dev/kvm"]
+    fn a_bay_is_a_pod_of_its_own() {
+        let Ok(values) = std::env::var("HANGAR_TEST_CLUSTER") else {
+            eprintln!("Nothing is tested without HANGAR_TEST_CLUSTER");
+            return;
+        };
+        let mut cluster = Cluster::install(&values);
+        let admin = Person { home: tempfile::tempdir().unwrap(), address: cluster.forward() };
+        admin.redeem(&code(&cluster.kubectl(&["logs", "deployment/test"])), PASSWORD);
+        let run = |person: &Person, script: &str| person.succeed(&["bay", "run", "work", "--", "sh", "-c", script]);
+
+        admin.succeed(&["bay", "create", "work", "--type", "vm", "--memory", "1G", "--cpus", "1"]);
+        run(&admin, "echo mine > file; sudo systemd-run --quiet --unit counting sleep 1000");
+        assert_eq!(cluster.of_bays("pods").lines().count(), 1);
+
+        // It reaches neither the cluster nor what people use of the server.
+        let service = |namespace: &str, name: &str| {
+            cluster.kubectl(&["--namespace", namespace, "get", "service", name, "--output", "jsonpath={.spec.clusterIP}"])
+        };
+        for address in [service("default", "kubernetes") + ":443", service(&cluster.namespace, "test") + ":80"] {
+            let said = run(&admin, &format!("curl --silent --max-time 3 {address} || echo unreachable"));
+            assert_eq!(said, "unreachable\n", "{address}");
+        }
+
+        // The server may start again.
+        cluster.kubectl(&["rollout", "restart", "deployment/test"]);
+        cluster.kubectl(&["rollout", "status", "deployment/test"]);
+        let admin = Person { home: tempfile::tempdir().unwrap(), address: cluster.forward() };
+        assert!(admin.sign_in("admin", PASSWORD).status.success());
+        assert_eq!(run(&admin, "systemctl is-active counting"), "active\n");
+
+        // A bay that is stopped has no pod, and one again when it is used.
+        admin.succeed(&["bay", "resize", "work", "--cpus", "2"]);
+        admin.succeed(&["bay", "stop", "work"]);
+        wait_until("the pod has ended", || cluster.of_bays("pods").is_empty());
+        assert_eq!(admin.json(&["bay", "list", "--json"])[0]["status"], "stopped");
+        assert_eq!(run(&admin, "cat file; nproc"), "mine\n2\n");
+
+        // As when its node is emptied.
+        cluster.kubectl(&["delete", "pod", "--selector", "app.kubernetes.io/name=hangar-bay"]);
+        assert_eq!(run(&admin, "cat file"), "mine\n");
+
+        // It doesn't start where nothing keeps it from the cluster, and does as soon as something does.
+        let policy = cluster.kubectl(&["get", "networkpolicy", "test-bays", "--output", "json"]);
+        admin.succeed(&["bay", "stop", "work"]);
+        cluster.kubectl(&["delete", "networkpolicy", "test-bays"]);
+        let said = admin.fail(&["bay", "start", "work"]);
+        assert!(said.contains("Bays aren't kept from the cluster's network"), "{said}");
+        let file = admin.home.path().join("policy.json");
+        fs::write(&file, policy).unwrap();
+        cluster.kubectl(&["create", "--filename", file.to_str().unwrap()]);
+        assert_eq!(run(&admin, "cat file"), "mine\n");
+
+        admin.succeed(&["bay", "remove", "work", "--yes"]);
+        for kind in ["statefulsets", "pods", "persistentvolumeclaims", "secrets"] {
+            wait_until("nothing is left of the bay", || cluster.of_bays(kind).is_empty());
+        }
     }
 }
