@@ -52,6 +52,7 @@ for_both_types! {
     environments_keep_apart
     environments_have_limits_terminals_and_reachable_ports
     environments_have_dockers_that_store_images_once
+    changes_are_told_as_they_happen
 }
 
 /// A bay that is removed at the end of the test.
@@ -132,11 +133,7 @@ impl TestBay {
     /// The environments as `NAME STATUS`.
     fn list(&self) -> Vec<String> {
         let output = self.environments(&["list", "--json"]).output().unwrap();
-        let list: serde_json::Value = serde_json::from_str(&text(&output.stdout)).unwrap();
-        let name = |environment: &serde_json::Value| {
-            format!("{} {}", environment["name"].as_str().unwrap(), environment["status"].as_str().unwrap())
-        };
-        list.as_array().unwrap().iter().map(name).collect()
+        names_and_statuses(&text(&output.stdout))
     }
 
     fn status(&self) -> String {
@@ -268,6 +265,55 @@ impl Window {
     fn exit_code(mut self) -> Option<i32> {
         self.child.wait().unwrap().code()
     }
+}
+
+/// A command that goes on telling of changes.
+struct Watch {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Watch {
+    fn start(mut command: Command) -> Self {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let (sender, lines) = channel();
+        thread::spawn(move || output.lines().map_while(Result::ok).try_for_each(|line| sender.send(line)));
+        Self { child, lines }
+    }
+
+    fn next(&self) -> String {
+        self.lines.recv_timeout(PATIENCE).expect("nothing more is told")
+    }
+
+    /// Waits until it tells of these, as `NAME STATUS`.
+    fn expect(&self, wanted: &[&str]) {
+        let start = Instant::now();
+        let mut told = vec![];
+        while start.elapsed() < PATIENCE {
+            if let Ok(line) = self.lines.recv_timeout(Duration::from_millis(100)) {
+                told.push(names_and_statuses(&line));
+                if told.last().unwrap() == wanted {
+                    return;
+                }
+            }
+        }
+        panic!("{wanted:?} wasn't told, but {told:?}");
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The bays or environments in a list for programs, as `NAME STATUS`.
+fn names_and_statuses(list: &str) -> Vec<String> {
+    let list: serde_json::Value = serde_json::from_str(list).unwrap();
+    let name = |listed: &serde_json::Value| format!("{} {}", listed["name"].as_str().unwrap(), listed["status"].as_str().unwrap());
+    list.as_array().unwrap().iter().map(name).collect()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -643,9 +689,10 @@ fn environments_have_dockers_that_store_images_once(bay_type: &'static str) {
     assert_eq!(made.read_in("two", &format!("docker run --rm {image} expr 6 \\* 7")), "42");
 
     // Containers go on when the store is started anew, and come back with their environment.
-    made.read("sudo systemctl kill -s KILL hangar-images; sleep 1; systemctl is-active hangar-images");
+    made.read("sudo systemctl kill -s KILL hangar-images");
     assert!(answers("two"));
-    assert_eq!(made.read_in("two", "docker run --rm made cat /made"), "made");
+    // The store is back at once, but a containerd that asked it just before waits a second or more to ask again.
+    wait_until("the store's return", || text(&made.run_in("two", "docker run --rm made cat /made").stdout).trim() == "made");
     made.change(&["stop", "two"]);
     made.change(&["start", "two"]);
     wait_until("the container's return", || text(&made.run_in("two", "docker ps -q | wc -l").stdout).trim() == "1");
@@ -668,4 +715,51 @@ fn mistakes_are_explained() {
     assert!(error(&["start", "../none"], home.path()).contains("A bay's name"));
     assert!(error(&["create", "Capital", "--type", "container"], home.path()).contains("A bay's name"));
     assert!(error(&["create", "work", "--type", "container"], home.path()).contains("Docker isn't installed"));
+}
+
+fn changes_are_told_as_they_happen(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    made.change(&["create", "one"]);
+    let bays = Watch::start(made.hangar(&["list", "--json", "--watch"]));
+    let environments = Watch::start(made.environments(&["list", "--json", "--watch"]));
+    // The first line has everything, as without `--watch`.
+    assert_eq!(bays.next().trim(), made.succeed(&["list", "--json"]).trim());
+    assert_eq!(environments.next().trim(), text(&made.environments(&["list", "--json"]).output().unwrap().stdout).trim());
+
+    made.change(&["freeze", "one"]);
+    environments.expect(&["one frozen"]);
+    made.change(&["thaw", "one"]);
+    environments.expect(&["one running"]);
+    made.change(&["limit", "one", "--cpus", "2"]);
+    assert!(environments.next().contains(r#""processors":2.0"#));
+    made.change(&["create", "two"]);
+    environments.expect(&["one running", "two running"]);
+    // Whatever ends it.
+    made.read("sudo systemctl kill --signal KILL hangar-env-one.service");
+    environments.expect(&["one stopped", "two running"]);
+    made.change(&["remove", "two", "--yes"]);
+    environments.expect(&["one stopped"]);
+    made.change(&["start", "one"]);
+    environments.expect(&["one running"]);
+
+    let (runs, is_stopped) = (format!("{} running", made.name), format!("{} stopped", made.name));
+    made.succeed(&["stop", &made.name]);
+    bays.expect(&[&is_stopped]);
+    environments.expect(&["one stopped"]);
+    // Looking at a bay doesn't start it.
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(made.status(), "stopped");
+    made.change(&["start", "one"]);
+    bays.expect(&[&runs]);
+    environments.expect(&["one running"]);
+
+    // It ends once nobody reads it, even if nothing changes.
+    let mut unread = made.environments(&["list", "--json", "--watch"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(unread.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    wait_until("the end of what nobody reads", || unread.try_wait().unwrap().is_some());
+
+    made.succeed(&["remove", &made.name, "--yes"]);
+    bays.expect(&[]);
+    environments.expect(&[]);
 }

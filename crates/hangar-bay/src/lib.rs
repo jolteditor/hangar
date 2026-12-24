@@ -8,6 +8,7 @@ mod container;
 mod docker;
 mod template;
 mod vm;
+mod watch;
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -24,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 use vm::Machines;
 pub use vm::machine;
+pub use watch::Found;
 
 /// What a bay is made of.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,6 +119,7 @@ impl Connection {
     }
 }
 
+#[derive(Clone)]
 pub struct Bays {
     /// Holds a file for each bay.
     folder: PathBuf,
@@ -160,7 +163,10 @@ impl Bays {
             Type::Vm => self.machines.create(&settings, progress)?,
             Type::Container => container::create(&settings, progress)?,
         }
-        fs::write(self.path(name), serde_json::to_string_pretty(&settings)? + "\n").context("Couldn't keep the bay's settings")?;
+        // Another command may read them just now, and has to find all or nothing.
+        let new = self.folder.join(format!("{name}.new"));
+        fs::write(&new, serde_json::to_string_pretty(&settings)? + "\n").context("Couldn't keep the bay's settings")?;
+        fs::rename(new, self.path(name))?;
         self.start(name, progress)
     }
 
@@ -168,14 +174,18 @@ impl Bays {
     pub fn list(&self) -> Result<Vec<(Settings, Status)>> {
         let bays = self.all()?;
         let has_containers = bays.iter().any(|settings| settings.bay_type == Type::Container);
-        let running = if has_containers { container::running().ok() } else { None };
-        let status = |settings: &Settings| match (settings.bay_type, &running) {
-            (Type::Vm, _) if self.machines.is_running(&settings.name) => Status::Running,
-            (Type::Container, Some(running)) if running.contains(&settings.name) => Status::Running,
-            (Type::Container, None) => Status::Unavailable,
-            _ => Status::Stopped,
+        let containers = if has_containers { container::running().ok() } else { None };
+        Ok(bays.into_iter().map(|settings| (settings.clone(), self.status(&settings, containers.as_deref()))).collect())
+    }
+
+    /// Told with the names of the container bays that run, if Docker can be asked.
+    fn status(&self, settings: &Settings, containers: Option<&[String]>) -> Status {
+        let is_running = match (settings.bay_type, containers) {
+            (Type::Vm, _) => self.machines.is_running(&settings.name),
+            (Type::Container, Some(running)) => running.contains(&settings.name),
+            (Type::Container, None) => return Status::Unavailable,
         };
-        Ok(bays.into_iter().map(|settings| (settings.clone(), status(&settings))).collect())
+        if is_running { Status::Running } else { Status::Stopped }
     }
 
     /// The bay with this name, or the only one if none is given.
@@ -226,18 +236,26 @@ impl Bays {
 
     /// The bay's environments. A bay that is stopped isn't started for it: they are those that it last had.
     pub fn environments(&self, name: &str, status: Status) -> Result<Vec<EnvironmentInfo>> {
-        let file = self.environments.join(format!("{name}.json"));
         if status == Status::Running {
             let Reply::Environments(environments) = self.connect(name, &mut |_| ())?.ask(Request::Environments, &mut |_| ())? else {
                 bail!("Unexpected answer from the bay {name}");
             };
-            fs::create_dir_all(&self.environments)?;
-            let new = file.with_extension(format!("{}.new", std::process::id()));
-            fs::write(&new, serde_json::to_vec(&environments)?)?;
-            fs::rename(new, file)?;
+            self.remember(name, &environments)?;
             return Ok(environments);
         }
-        let mut environments: Vec<EnvironmentInfo> = match fs::read(file) {
+        self.remembered(name)
+    }
+
+    fn remember(&self, name: &str, environments: &[EnvironmentInfo]) -> Result<()> {
+        fs::create_dir_all(&self.environments)?;
+        let new = self.environments.join(format!("{name}.{}.new", std::process::id()));
+        fs::write(&new, serde_json::to_vec(environments)?)?;
+        Ok(fs::rename(new, self.environments.join(format!("{name}.json")))?)
+    }
+
+    /// The environments that the bay last had, as they are while it is stopped.
+    fn remembered(&self, name: &str) -> Result<Vec<EnvironmentInfo>> {
+        let mut environments: Vec<EnvironmentInfo> = match fs::read(self.environments.join(format!("{name}.json"))) {
             Err(error) if error.kind() == ErrorKind::NotFound => vec![],
             text => serde_json::from_slice(&text?)?,
         };
@@ -256,7 +274,11 @@ impl Bays {
         for file in files {
             let path = file?.path();
             if let Some(name) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".json")) {
-                bays.push(self.settings(name)?);
+                match self.settings(name) {
+                    // It was removed just now.
+                    Err(_) if !path.exists() => {}
+                    settings => bays.push(settings?),
+                }
             }
         }
         bays.sort_by(|a, b| a.name.cmp(&b.name));

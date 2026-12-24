@@ -12,7 +12,7 @@ anyhow.workspace = true
 clap.workspace = true
 hangar-bay.workspace = true
 hangar-proto.workspace = true
-nix = { workspace = true, features = ["term"] }
+nix = { workspace = true, features = ["poll", "term"] }
 serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true

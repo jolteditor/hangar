@@ -28,6 +28,7 @@ use crate::{Carrier, Connection, Progress, Settings};
 const TIME_TO_START: Duration = Duration::from_secs(30);
 const TIME_TO_STOP: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 pub struct Machines {
     /// Holds a folder for each bay.
     folder: PathBuf,
@@ -93,6 +94,11 @@ impl Machines {
         machine::delete(&folder).context("Couldn't delete the bay's files")
     }
 
+    /// None if the bay doesn't run.
+    pub fn connect_running(&self, settings: &Settings) -> Result<Option<Connection>> {
+        wait_for_connection(settings, &self.folder(&settings.name), &Agent::find(&settings.architecture)?)
+    }
+
     pub fn connect(&self, settings: &Settings, progress: Progress) -> Result<Connection> {
         let agent = Agent::find(&settings.architecture)?;
         let folder = self.folder(&settings.name);
@@ -100,9 +106,7 @@ impl Machines {
             bail!("The bay's files are gone: there is no folder {}", folder.display());
         }
         // One that is shutting down doesn't answer any more, and is started again once it has ended.
-        if machine::process(&folder).is_some()
-            && let Some(connection) = wait_for_connection(settings, &folder, &agent)?
-        {
+        if let Some(connection) = wait_for_connection(settings, &folder, &agent)? {
             return Ok(connection);
         }
         // Of several commands at once, one starts it.
@@ -139,7 +143,7 @@ fn check_computer() -> Result<()> {
     Ok(())
 }
 
-/// None if the machine ends before it answers.
+/// None if the machine doesn't run, or ends before it answers.
 fn wait_for_connection(settings: &Settings, folder: &Path, agent: &Agent) -> Result<Option<Connection>> {
     let start = Instant::now();
     while machine::process(folder).is_some() {

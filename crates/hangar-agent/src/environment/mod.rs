@@ -13,6 +13,7 @@
 mod docker;
 mod hold;
 mod tools;
+mod watch;
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -34,12 +35,17 @@ use serde::{Deserialize, Serialize};
 
 pub use docker::serve as serve_docker;
 pub use hold::hold;
+pub use watch::watch;
 
 use crate::boot::USER_FILE;
 use crate::images;
 use crate::program::Group;
 
 const KEPT: &str = "/var/lib/hangar/environments";
+
+/// Where the bay's data is mounted, until it shuts down.
+const DATA: &str = "/var/lib/hangar";
+
 const RUNNING: &str = "/run/hangar/environments";
 const OWN: &str = "/run/hangar/environment";
 
@@ -359,12 +365,23 @@ fn settings(name: &str) -> Result<Settings> {
 }
 
 fn all() -> Result<Vec<Settings>> {
-    let folders = match fs::read_dir(KEPT) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(vec![]),
-        folders => folders?,
-    };
-    let names = folders.map(|folder| Ok(folder?.file_name().to_string_lossy().into_owned())).collect::<Result<Vec<_>>>()?;
-    names.iter().filter(|name| !name.starts_with('.')).map(|name| settings(name)).collect()
+    let mut found = vec![];
+    match fs::read_dir(KEPT) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        folders => {
+            for folder in folders? {
+                let name = folder?.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    found.push(settings(&name)?);
+                }
+            }
+        }
+    }
+    // Otherwise it would seem that there are none, and the computer would remember that.
+    if !fs::read_to_string("/proc/self/mountinfo")?.contains(&format!(" {DATA} ")) {
+        bail!("The bay is shutting down");
+    }
+    Ok(found)
 }
 
 fn check_name(name: &str) -> Result<()> {

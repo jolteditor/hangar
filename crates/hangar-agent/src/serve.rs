@@ -52,6 +52,9 @@ pub fn serve() -> Result<()> {
         }
         Request::Forward { environment } => forward(environment, input, &output),
         Request::Environments => reply(&output, Reply::Environments(environment::list()?)),
+        Request::WatchEnvironments => {
+            environment::watch(input.into_inner(), |environments| reply(&output, Reply::Environments(environments)))
+        }
         Request::CreateEnvironment { name, folder } => {
             environment::create(&name, &folder, &mut |text| reply(&output, Reply::Progress(text.to_owned())))?;
             reply(&output, Reply::Done)

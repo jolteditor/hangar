@@ -1,13 +1,16 @@
 //! The commands for bays: `hangar bay`.
 
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
+use std::ops::ControlFlow;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use hangar_bay::{Bays, Connection, Settings, Size, Status, Type};
+use hangar_bay::{Bays, Connection, Found, Settings, Size, Status, Type};
 use hangar_proto::{Reply, Request, Run, TerminalInfo};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde::Serialize;
 
 use crate::environments::memory;
@@ -36,6 +39,9 @@ pub enum Command {
         /// Write JSON, for programs
         #[arg(long)]
         json: bool,
+        /// Go on, and write the whole list again on a line of its own after each change
+        #[arg(long, requires = "json")]
+        watch: bool,
     },
     /// Start a bay. Other commands do so too, when they need it
     Start { name: String },
@@ -111,7 +117,10 @@ pub fn run(command: Command) -> Result<ExitCode> {
             };
             bays.create(&name, bay_type, &from, Size { memory, processors: cpus }, &mut progress)?;
         }
-        Command::List { json } => list(bays.list()?, json)?,
+        Command::List { watch: true, .. } => {
+            watch(&bays, false, |found| found.into_iter().map(|bay| listed(bay.settings, bay.status)).collect::<Vec<_>>())?;
+        }
+        Command::List { json, .. } => list(bays.list()?, json)?,
         Command::Start { name } => bays.start(&name, &mut progress)?,
         Command::Stop { name } => bays.stop(&name)?,
         Command::Remove { name, yes } => {
@@ -180,11 +189,34 @@ pub fn confirm(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn listed(Settings { name, bay_type, template, created, .. }: Settings, status: Status) -> Listed {
+    Listed { name, bay_type, template, status, created }
+}
+
+/// Writes what `list` makes of the bays, and again each time that it is something else, until nobody reads it.
+pub fn watch<T: Serialize>(bays: &Bays, with_environments: bool, list: impl Fn(Vec<Found>) -> T) -> Result<()> {
+    let mut output = std::io::stdout().lock();
+    let mut last = String::new();
+    bays.watch(with_environments, |found| {
+        let line = serde_json::to_string(&list(found))? + "\n";
+        if line != last {
+            match output.write_all(line.as_bytes()).and_then(|()| output.flush()) {
+                Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(ControlFlow::Break(())),
+                written => written?,
+            }
+            last = line;
+        }
+        // Otherwise that would show only at the next change, which may never come. macOS says it only to those who wait for
+        // something, which here never happens.
+        let mut wait = [PollFd::new(output.as_fd(), PollFlags::POLLPRI)];
+        poll(&mut wait, PollTimeout::ZERO)?;
+        let is_closed = wait[0].revents().is_some_and(|events| events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP));
+        Ok(if is_closed { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+    })
+}
+
 fn list(bays: Vec<(Settings, Status)>, json: bool) -> Result<()> {
-    let bays: Vec<_> = bays
-        .into_iter()
-        .map(|(Settings { name, bay_type, template, created, .. }, status)| Listed { name, bay_type, template, status, created })
-        .collect();
+    let bays: Vec<_> = bays.into_iter().map(|(settings, status)| listed(settings, status)).collect();
     if json {
         println!("{}", serde_json::to_string(&bays)?);
         return Ok(());

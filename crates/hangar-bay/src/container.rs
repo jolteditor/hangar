@@ -4,7 +4,7 @@
 //! `hangar-bay-NAME-system`. The volume `hangar-bay-NAME-data` has what is kept when that is replaced. So the
 //! container can be made again at any start, which is how a bay gets a newer agent.
 
-use std::io::{BufReader, Read};
+use std::io::{BufRead as _, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::thread;
@@ -24,6 +24,9 @@ const AGENT_LABEL: &str = "dev.hangar.agent";
 
 /// How long a bay may take to start.
 const TIME_TO_START: Duration = Duration::from_secs(30);
+
+/// How long Docker isn't asked again once it didn't answer.
+const TIME_TO_ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// Between [`template::CHECK`] and [`template::FINISH`]: copies the image that this runs in to the bay's volume.
 const COPY: &str = "
@@ -145,35 +148,74 @@ fn state(name: &str) -> Result<Option<State>> {
     Ok(Some(State { is_running: is_running == "true", agent: agent.to_owned(), image: image.to_owned() }))
 }
 
+/// Tells which bays run, and again each time that one starts or ends. None is told while Docker can't be asked.
+pub fn watch(tell: impl Fn(Option<Vec<String>>)) {
+    let label = format!("label={LABEL}");
+    // Those of the last seconds too, for what happens until Docker listens.
+    let arguments = ["events", "--since", "5s", "--filter", "type=container", "--filter", &label];
+    let arguments = arguments.into_iter().chain(["--filter", "event=start", "--filter", "event=die", "--format", "{{.Action}}"]);
+    loop {
+        if let Ok(mut events) = docker::follow(arguments.clone()) {
+            tell(running().ok());
+            for _ in events.stdout.take().into_iter().flat_map(|lines| BufReader::new(lines).lines()) {
+                tell(running().ok());
+            }
+            drop(events.stdin.take());
+            let _ = events.wait();
+        }
+        tell(running().ok());
+        thread::sleep(TIME_TO_ASK_AGAIN);
+    }
+}
+
 pub fn connect(settings: &Settings, progress: Progress) -> Result<Connection> {
-    let agent = Agent::find(&settings.architecture)?;
     // Nearly always the bay runs and has the agent.
-    if let Some(connection) = try_connect(&settings.name, &agent)? {
+    if let Some(connection) = connect_running(settings)? {
         return Ok(connection);
     }
-    match state(&settings.name)? {
-        Some(state) if state.is_running => {
-            if state.agent != agent.id {
-                give_agent(&settings.name, &agent)?;
-            }
-        }
-        state => {
-            progress(&format!("Starting the bay {}", settings.name));
-            start(settings, &agent, state)?;
-        }
+    let agent = Agent::find(&settings.architecture)?;
+    progress(&format!("Starting the bay {}", settings.name));
+    start(settings, &agent, state(&settings.name)?)?;
+    match wait_for_connection(settings, &agent)? {
+        Some(connection) => Ok(connection),
+        None => bail!(no_start(settings)?),
     }
+}
+
+/// None if the bay doesn't run.
+pub fn connect_running(settings: &Settings) -> Result<Option<Connection>> {
+    let agent = Agent::find(&settings.architecture)?;
+    if let Some(connection) = try_connect(&settings.name, &agent)? {
+        return Ok(Some(connection));
+    }
+    match state(&settings.name)? {
+        Some(state) if state.is_running && state.agent != agent.id => give_agent(&settings.name, &agent)?,
+        Some(state) if state.is_running => {}
+        _ => return Ok(None),
+    }
+    wait_for_connection(settings, &agent)
+}
+
+/// None if the bay ends before it answers.
+fn wait_for_connection(settings: &Settings, agent: &Agent) -> Result<Option<Connection>> {
     let start = Instant::now();
     loop {
-        if let Some(connection) = try_connect(&settings.name, &agent)? {
-            return Ok(connection);
+        if let Some(connection) = try_connect(&settings.name, agent)? {
+            return Ok(Some(connection));
         }
-        let is_running = state(&settings.name)?.is_some_and(|state| state.is_running);
-        if !is_running || start.elapsed() > TIME_TO_START {
-            let log = docker::command(["logs", "--tail", "20", &container(&settings.name)]).output()?;
-            bail!("The bay {} didn't start. {}", settings.name, String::from_utf8_lossy(&log.stderr).trim());
+        if !state(&settings.name)?.is_some_and(|state| state.is_running) {
+            return Ok(None);
+        }
+        if start.elapsed() > TIME_TO_START {
+            bail!(no_start(settings)?);
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn no_start(settings: &Settings) -> Result<String> {
+    let log = docker::command(["logs", "--tail", "20", &container(&settings.name)]).output()?;
+    Ok(format!("The bay {} didn't start. {}", settings.name, String::from_utf8_lossy(&log.stderr).trim()))
 }
 
 /// The architecture of Docker's computer, as Rust names it.

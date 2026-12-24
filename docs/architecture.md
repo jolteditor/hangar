@@ -190,8 +190,10 @@ and ends.
 - **Programs start through a login shell**, as many tools add themselves to the `PATH` in its startup files.
   What those print is kept out of the program's output.
 
-**Proposed:** the bay uses the client's SSH keys while a client is connected, through SSH agent forwarding.
-Keys aren't copied into the bay.
+**Proposed, for later:** `hangar run -A` and `hangar shell -A` let programs use the SSH agent that `SSH_AUTH_SOCK` of the command
+leads to, while it is connected. That may be the computer's own, or one that `ssh -A` brought there: which one, and
+whether, is for the person or the editor to say. Hangar keeps no keys, and copies none into the bay. It is off unless
+asked for, as in `ssh`, since all that runs in the environment could use the keys.
 
 ## Reaching it
 
@@ -217,12 +219,16 @@ Each has a limit on what may be on its way, so one that isn't read doesn't hold 
 **Decided:** Hangar has no editor and no UI, and its plan doesn't depend on any editor. In Jolt, a plugin
 is to offer environments as places to work in. That is Jolt's work.
 
-**Proposed.** Such a program runs the `hangar` command, and needs three things of it. The first and last are
-built.
+**Decided:** Hangar provides the place, its terminals and a way to run programs, and doesn't know what they are for.
+Whether a coding agent works or waits for an answer, cloning repositories, and showing a desktop are for the
+editor, which can run a helper of its own in the environment.
+
+**Built.** Such a program runs the `hangar` command, and needs three things of it:
 
 - `hangar list --json`, and `--json` on every command that reports something. Its format is stable.
-- `hangar list --json --watch`, which keeps running and writes a line for each change, so that nobody has
-  to ask again and again. Slow commands report their progress the same way.
+- `hangar list --json --watch`, which keeps running and writes the whole list again, on a line of its own, after
+  each change, so that nobody has to ask again and again. `hangar bay list` can do so too. Neither starts a bay, and
+  both end once nobody reads them.
 - `hangar run ENV -- PROGRAM`, which passes standard input, output and the exit code through untouched
   and adds nothing of its own. An editor can start its own remote helper this way, and do files, git and
   language servers through it.
@@ -267,12 +273,14 @@ Each step ends with something usable:
 1. **A bay and a shell.** Built.
 2. **Environments.** Built.
 3. **VM bays.** Built. Still to be tried on x86-64.
-4. **Following changes.** `hangar list --watch`.
-5. **Rebuilding a bay.** A new system with the same data.
-6. **Shared folders.** Some of the computer's folders in a bay.
-7. **Windows.**
+4. **Following changes.** Built. `hangar list --watch`.
+5. **Changing a VM's size.**
+6. **Rebuilding a bay.** A new system with the same data.
+7. **Resource use.** What each bay and environment takes of processors, memory and disk.
+8. **Shared folders.** Some of the computer's folders in a bay.
+9. **Windows.**
 
-Left out for now: builds to install, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
+Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
 image layers for a while, removing old versions of Docker.
 
 ## To try early

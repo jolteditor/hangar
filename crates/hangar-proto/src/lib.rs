@@ -108,6 +108,8 @@ pub enum Request {
         environment: String,
     },
     Environments,
+    /// Answers with the environments, and again each time that something about them changes, until the connection ends.
+    WatchEnvironments,
     CreateEnvironment {
         name: String,
         folder: String,

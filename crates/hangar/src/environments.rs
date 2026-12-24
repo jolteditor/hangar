@@ -11,7 +11,7 @@ use hangar_bay::{Bays, Size, Status, Type};
 use hangar_proto::{Change, EnvironmentInfo, EnvironmentStatus, Limits, Reply, Request, Run};
 use serde::Serialize;
 
-use crate::bays::{confirm, connect, folder, list_terminals, print_table, progress};
+use crate::bays::{confirm, connect, folder, list_terminals, print_table, progress, watch};
 use crate::session;
 
 /// The bay that someone without one is offered.
@@ -33,6 +33,9 @@ pub enum Command {
         /// Write JSON, for programs
         #[arg(long)]
         json: bool,
+        /// Go on, and write the whole list again on a line of its own after each change
+        #[arg(long, requires = "json")]
+        watch: bool,
     },
     /// Start an environment. Other commands do so too, when they need it
     Start(Named),
@@ -150,7 +153,10 @@ pub fn run(command: Command) -> Result<ExitCode> {
             let folder = dir.map(folder).unwrap_or_default();
             change(&bays, &place, Request::CreateEnvironment { name, folder })?;
         }
-        Command::List { json } => list(&bays, json)?,
+        Command::List { watch: true, .. } => {
+            watch(&bays, true, |found| found.into_iter().flat_map(|bay| listed(bay.settings.name, bay.environments)).collect::<Vec<_>>())?;
+        }
+        Command::List { json, .. } => list(&bays, json)?,
         Command::Start(named) => change_to(&bays, named, Change::Start)?,
         Command::Stop(named) => change_to(&bays, named, Change::Stop)?,
         Command::Freeze(named) => change_to(&bays, named, Change::Freeze)?,
@@ -223,6 +229,17 @@ fn offer_bay(bays: &Bays) -> Result<()> {
     bays.create(FIRST_BAY, bay_type, "ubuntu", Size::default(), &mut progress)
 }
 
+fn listed(bay_name: String, environments: Vec<EnvironmentInfo>) -> impl Iterator<Item = Listed> {
+    environments.into_iter().map(move |EnvironmentInfo { name, folder, status, created, limits }| Listed {
+        bay_name: bay_name.clone(),
+        name,
+        folder,
+        status,
+        created,
+        limits,
+    })
+}
+
 fn list(bays: &Bays, json: bool) -> Result<()> {
     let found = thread::scope(|scope| {
         let bays_and_threads: Vec<_> = bays
@@ -236,14 +253,7 @@ fn list(bays: &Bays, json: bool) -> Result<()> {
         let mut found = vec![];
         for (bay_name, thread) in bays_and_threads {
             let environments = thread.join().map_err(|_| anyhow::anyhow!("Couldn't ask the bay {bay_name}"))??;
-            found.extend(environments.into_iter().map(|EnvironmentInfo { name, folder, status, created, limits }| Listed {
-                bay_name: bay_name.clone(),
-                name,
-                folder,
-                status,
-                created,
-                limits,
-            }));
+            found.extend(listed(bay_name, environments));
         }
         anyhow::Ok(found)
     })?;

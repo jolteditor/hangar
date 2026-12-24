@@ -1,7 +1,7 @@
 //! Runs the `docker` command, so that a person's own setup of it applies: contexts, sign-ins, proxies.
 
 use std::io::{ErrorKind, Write};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
@@ -10,6 +10,17 @@ pub fn command<S: AsRef<std::ffi::OsStr>>(arguments: impl IntoIterator<Item = S>
     // Docker's advertisements for its other products.
     command.env("DOCKER_CLI_HINTS", "false").args(arguments);
     command
+}
+
+/// Runs it until this process ends, however that ends, or until its input is closed. What it writes can be read.
+pub fn follow<S: AsRef<std::ffi::OsStr>>(arguments: impl IntoIterator<Item = S>) -> Result<Child> {
+    let docker = command(arguments);
+    let mut shell = Command::new("/bin/sh");
+    // The shell's input ends with this process. Its output is Docker's alone, and so ends with Docker.
+    shell.args(["-c", r#""$@" & exec > /dev/null; read -r _; kill $! 2> /dev/null"#, "sh"]);
+    shell.arg(docker.get_program()).args(docker.get_args());
+    shell.envs(docker.get_envs().filter_map(|(name, value)| Some((name, value?))));
+    shell.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("Couldn't run /bin/sh")
 }
 
 /// What it writes, without the line end.
