@@ -13,12 +13,23 @@ const SIZE: u64 = 1 << 40;
 
 const BLOCK: usize = 4096;
 
+/// How much is read at once.
+const BUFFER: usize = 1 << 20;
+
 /// An empty file system. See `templates/empty-disk.sh`.
 const EMPTY: &[u8] = include_bytes!("../../../../templates/empty-disk.zst");
 
+/// Makes an empty file of this size. macOS may fill the gaps between what is written to a file that grows by it, and doesn't do so when
+/// the file has its size from the start.
+fn new_disk(path: &Path, size: u64) -> io::Result<File> {
+    let file = File::create(path)?;
+    file.set_len(size)?;
+    Ok(file)
+}
+
 /// Makes a disk with an empty file system.
 pub fn create(path: &Path) -> Result<()> {
-    let mut file = File::create(path)?;
+    let mut file = new_disk(path, SIZE)?;
     let mut blocks = StreamingDecoder::new(EMPTY).map_err(|error| anyhow!("{error}"))?;
     let mut entry = [0; 4 + BLOCK];
     while blocks.read(&mut entry[..1])? > 0 {
@@ -27,7 +38,7 @@ pub fn create(path: &Path) -> Result<()> {
         file.seek(SeekFrom::Start(u64::from(u32::from_le_bytes(number.try_into()?)) * BLOCK as u64))?;
         file.write_all(block)?;
     }
-    Ok(file.set_len(SIZE)?)
+    Ok(())
 }
 
 /// Copies a disk. Where the file system can, both share what neither has changed, which takes no time.
@@ -36,7 +47,7 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
         return Ok(());
     }
     let mut source = File::open(from)?;
-    let mut target = File::create(to)?;
+    let mut target = new_disk(to, source.metadata()?.len())?;
     let mut position = 0;
     while let Some((start, length)) = next_part(&source, position)? {
         source.seek(SeekFrom::Start(start))?;
@@ -44,18 +55,27 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
         io::copy(&mut (&source).take(length), &mut target)?;
         position = start + length;
     }
-    target.set_len(source.metadata()?.len())
+    Ok(())
 }
 
 /// Writes what is on a disk: each part's start and length, as 8 bytes, and then the part. One without a length is the end.
 pub fn send(from: &Path, to: &mut dyn Write) -> io::Result<()> {
     let mut source = File::open(from)?;
+    let mut buffer = vec![0; BUFFER];
     let mut position = 0;
     while let Some((start, length)) = next_part(&source, position)? {
         source.seek(SeekFrom::Start(start))?;
         to.write_all(&start.to_le_bytes())?;
         to.write_all(&length.to_le_bytes())?;
-        io::copy(&mut (&source).take(length), to)?;
+        let mut left = length;
+        while left > 0 {
+            let count = source.read(&mut buffer[..left.min(BUFFER as u64) as usize])?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            to.write_all(&buffer[..count])?;
+            left -= count as u64;
+        }
         position = start + length;
     }
     to.write_all(&[0; 16])
@@ -63,7 +83,7 @@ pub fn send(from: &Path, to: &mut dyn Write) -> io::Result<()> {
 
 /// Makes a disk of what [`send`] writes.
 pub fn receive(from: &mut dyn Read, to: &Path) -> Result<()> {
-    let mut target = File::create(to)?;
+    let mut target = new_disk(to, SIZE)?;
     loop {
         let mut number = || {
             let mut bytes = [0; 8];
@@ -71,7 +91,7 @@ pub fn receive(from: &mut dyn Read, to: &Path) -> Result<()> {
         };
         let (start, length) = (number()?, number()?);
         if length == 0 {
-            return Ok(target.set_len(SIZE)?);
+            return Ok(());
         }
         if start.checked_add(length).is_none_or(|end| end > SIZE) {
             bail!("It isn't a disk");

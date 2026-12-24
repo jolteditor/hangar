@@ -2,7 +2,7 @@
 //! confined, and that in `confined` one that is. Hangar's other parts have to be built first, as for the tests of `hangar`:
 //!
 //! ```sh
-//! cargo build && cargo test -p hangar-server -- --ignored    # or only `people::` or `bays::`
+//! cargo build && cargo test -p hangar-server -- --ignored    # or only `people::`, `company::` or `bays::`
 //! cargo test -p hangar-server --config 'target."cfg(unix)".runner="sudo"' -- --ignored confined::    # Linux only
 //! HANGAR_TEST_CLUSTER=values.yaml cargo test -p hangar-server -- --ignored cluster::
 //! ```
@@ -1019,6 +1019,85 @@ mod bays {
         create(&ben, "work");
         assert!(admin.fail(&["admin", "limit", "set", "--team", "core", "--bays", "1"]).contains("no team named core"));
         assert_eq!(record(&admin, &["--action", "team.limit"]), ["admin team.limit core"]);
+    }
+
+    #[test]
+    #[ignore = "needs a kernel, and to be allowed virtual machines"]
+    fn bays_move_between_machines() {
+        let server = Server::start();
+        let admin = server.admin();
+        let one = Host::join(&server, &admin, "one");
+        let ana = server.person(&admin, "ana");
+        create(&ana, "work");
+        ana.succeed(&["create", "api"]);
+        ana.succeed(&[
+            "run",
+            "api",
+            "--",
+            "sh",
+            "-c",
+            "head -c 50M /dev/urandom > big; sha256sum big > sum; echo kept | sudo tee /etc/kept",
+        ]);
+        let is_whole = |person: &Person| {
+            person.succeed(&["run", "api", "--", "sh", "-c", "sha256sum --check sum && cat /etc/kept"]);
+        };
+        let bay = || {
+            let all = admin.json(&["admin", "bay", "list", "--json"]);
+            assert_eq!(all.as_array().unwrap().len(), 1);
+            (all[0]["host"].as_str().unwrap().to_owned(), all[0]["status"].as_str().unwrap().to_owned())
+        };
+        assert!(admin.fail(&["admin", "bay", "move", "ana/work"]).contains("No other host is connected"));
+
+        let mut two = Host::join(&server, &admin, "two");
+        assert!(admin.fail(&["admin", "bay", "move", "ana/work", "one"]).contains("on one already"));
+        assert!(ana.fail(&["admin", "bay", "move", "ana/work", "two"]).contains("administrator"));
+        // In MB.
+        let size = |host: &Host| -> u64 {
+            let output = Command::new("du").arg("-sm").arg(host.data.path().join("bays")).output().unwrap();
+            text(&output.stdout).split_whitespace().next().unwrap().parse().unwrap()
+        };
+        let before = size(&one);
+        // The copy doesn't count as another bay.
+        admin.succeed(&["admin", "limit", "set", "--user", "ana", "--bays", "1"]);
+        let mut moving = admin.command(&["admin", "bay", "move", "ana/work", "two"]).stderr(Stdio::null()).spawn().unwrap();
+        let mut refusals = vec![];
+        let result = loop {
+            if let Some(result) = moving.try_wait().unwrap() {
+                break result;
+            }
+            let output = ana.command(&["bay", "start", "work"]).output().unwrap();
+            if !output.status.success() {
+                refusals.push(text(&output.stderr));
+            }
+        };
+        assert!(result.success());
+        assert!(refusals.iter().any(|refusal| refusal.contains("is being moved to another host")), "{refusals:?}");
+        assert!(size(&two) < before + 500, "{} MB became {}", before, size(&two));
+        assert_eq!(bay(), ("two".into(), "running".into()));
+        assert_eq!((one.bays(), two.bays()), (0, 1));
+        is_whole(&ana);
+        assert_eq!(ana.names(&["list", "--json"]), ["api"]);
+
+        // One that can't be moved goes on where it is.
+        let bays = one.data.path().join("bays");
+        fs::set_permissions(&bays, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!admin.fail(&["admin", "bay", "move", "ana/work"]).is_empty());
+        fs::set_permissions(&bays, fs::Permissions::from_mode(0o711)).unwrap();
+        assert_eq!(bay(), ("two".into(), "running".into()));
+        is_whole(&ana);
+
+        // A stopped one stays stopped. Its host gets no others.
+        ana.succeed(&["bay", "stop", "work"]);
+        admin.succeed(&["admin", "host", "close", "two", "--move-bays"]);
+        assert_eq!(bay(), ("one".into(), "stopped".into()));
+        assert_eq!((one.bays(), two.bays()), (1, 0));
+        is_whole(&ana);
+        admin.succeed(&["admin", "host", "close", "one"]);
+        assert!(ana.fail(&["bay", "create", "other", "--type", "vm"]).contains("No host is connected"));
+        admin.succeed(&["admin", "host", "open", "one"]);
+        two.end();
+        assert!(admin.fail(&["admin", "bay", "move", "ana/work", "two"]).contains("no host two that is connected"));
+        assert_eq!(record(&admin, &["--action", "bay.move"]), ["admin bay.move ana/work", "admin bay.move ana/work"]);
     }
 
     #[test]

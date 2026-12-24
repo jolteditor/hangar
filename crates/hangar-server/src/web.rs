@@ -15,9 +15,9 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use hangar_link::host::{BAY, CONNECTIONS, FromHost, HOST, Join, Joined};
 use hangar_types::api::{
-    BeginSignIn, ChangeLimits, ChangePassword, ChangePerson, ChangeTeam, Code, Entry, Event, Everything, Failure, FinishSignIn, GoTo, Host,
-    LimitsOf, NewBay, NewHost, NewPerson, NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search, Session, SetTemplate,
-    SignIn, SignOut, Team, Ways,
+    BeginSignIn, ChangeHost, ChangeLimits, ChangePassword, ChangePerson, ChangeTeam, Code, Entry, Event, Everything, Failure, FinishSignIn,
+    GoTo, Host, LimitsOf, MoveBay, NewBay, NewHost, NewPerson, NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search,
+    Session, SetTemplate, SignIn, SignOut, Team, Ways,
 };
 use hangar_types::{Bay, Template};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -81,7 +81,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/people/{name}/code", post(new_code))
         .route("/hosts", get(hosts).post(add_host))
         .route("/hosts/join", post(join_host))
-        .route("/hosts/{name}", delete(remove_host))
+        .route("/hosts/{name}", patch(change_host).delete(remove_host))
         .route("/teams", get(teams).post(add_team))
         .route("/teams/{name}", patch(change_team).delete(remove_team))
         .route("/limits", get(limits).patch(change_limits))
@@ -91,6 +91,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/all-bays", get(all_bays))
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
         .route("/all-bays/{owner}/{name}/stop", post(stop_any_bay))
+        .route("/all-bays/{owner}/{name}/move", post(move_bay))
         .merge(for_hosts());
     let browsers = Router::new().route(RETURN, get(return_from_provider));
     Router::new().route("/health", get(|| async { "ok" })).merge(browsers).nest(PATH, api).fallback(unknown).with_state(app)
@@ -459,6 +460,20 @@ async fn record(State(app): Shared, _: Admin, Query(search): Query<Search>) -> R
 async fn stop_any_bay(State(app): Shared, Admin(by): Admin, Path((owner, name)): Path<(String, String)>) -> Result<Response> {
     let row = app.bays.find(app.people.find(&owner).await?, &name).await?;
     Ok(follow(move |_| async move { app.bays.stop(&by.actor(), &row).await }))
+}
+
+async fn move_bay(
+    State(app): Shared,
+    Admin(by): Admin,
+    Path((owner, name)): Path<(String, String)>,
+    Json(to): Json<MoveBay>,
+) -> Result<Response> {
+    let row = app.bays.find(app.people.find(&owner).await?, &name).await?;
+    Ok(follow(move |sender| async move { app.bays.move_to(&by.actor(), &row, to.host.as_deref(), self::to(sender)).await }))
+}
+
+async fn change_host(State(app): Shared, Admin(by): Admin, Path(name): Path<String>, Json(change): Json<ChangeHost>) -> Result<Json<()>> {
+    Ok(Json(app.hosts.change(&by.actor(), &name, change).await?))
 }
 
 async fn remove_any_bay(State(app): Shared, Admin(by): Admin, Path((owner, name)): Path<(String, String)>) -> Result<Json<()>> {

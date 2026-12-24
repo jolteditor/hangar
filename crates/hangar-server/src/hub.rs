@@ -38,10 +38,6 @@ impl<K: Clone + Eq + Hash> Peers<K> {
         self.connected.lock().unwrap().get(id).cloned()
     }
 
-    pub fn ids(&self) -> Vec<K> {
-        self.connected.lock().unwrap().keys().cloned().collect()
-    }
-
     /// Waits until the host is connected.
     pub async fn wait(&self, id: &K) -> Peer {
         loop {

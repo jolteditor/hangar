@@ -6,15 +6,15 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use hangar_types::BayStatus;
 use hangar_types::api::{
-    ChangeLimits, ChangePerson, ChangeTeam, Code, Entry, Host, LimitsOf, NewHost, NewPerson, NewTeam, OwnedBay, Person, Search,
-    SetTemplate, Team, Ways, Whom,
+    ChangeHost, ChangeLimits, ChangePerson, ChangeTeam, Code, Entry, Host, LimitsOf, MoveBay, NewHost, NewPerson, NewTeam, OwnedBay,
+    Person, Search, SetTemplate, Team, Ways, Whom,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::bays::{confirm, print_table};
+use crate::bays::{confirm, plain, print_table};
 use crate::environments::memory;
 use crate::location::Remote;
 use crate::servers;
@@ -193,6 +193,15 @@ pub enum HostCommand {
     Add { name: String },
     /// List the machines
     List(Format),
+    /// Give a machine no new bays, as before it is updated or taken away. Those that it has stay
+    Close {
+        name: String,
+        /// Move its bays to other machines, one after another. Each is stopped while it is copied
+        #[arg(long)]
+        move_bays: bool,
+    },
+    /// Give a machine new bays again
+    Open { name: String },
     /// Remove a machine that has no bays
     Remove { name: String },
 }
@@ -206,6 +215,14 @@ pub enum Bay {
         /// As in `ana/work`
         #[arg(value_parser = owned)]
         bay: (String, String),
+    },
+    /// Move someone's bay to another machine. It is stopped while it is copied, and starts there if it ran
+    Move {
+        /// As in `ana/work`
+        #[arg(value_parser = owned)]
+        bay: (String, String),
+        /// The machine. The one with the most room if left out
+        host: Option<String>,
     },
     /// Delete someone's bay and all files in it, its home included
     Remove {
@@ -306,14 +323,43 @@ fn hosts(command: HostCommand, remote: &Remote) -> Result<()> {
             write(&format, &hosts, ["NAME", "STATUS", "BAYS", "MEMORY", "CPUS"], |host| {
                 [
                     host.name.clone(),
-                    if host.is_connected { "connected" } else { "disconnected" }.into(),
+                    match (host.is_connected, host.is_open) {
+                        (true, true) => "connected",
+                        (true, false) => "closed",
+                        (false, _) => "disconnected",
+                    }
+                    .into(),
                     host.bays.to_string(),
                     host.memory.map_or_else(|| "-".into(), |memory| format!("{}G", memory >> 30)),
                     host.processors.map_or_else(|| "-".into(), |processors| processors.to_string()),
                 ]
             })?;
         }
+        HostCommand::Close { name, move_bays } => {
+            remote.ask::<()>("PATCH", &format!("/hosts/{name}"), &ChangeHost { is_open: false })?;
+            if move_bays {
+                move_all(&name, remote)?;
+            }
+        }
+        HostCommand::Open { name } => remote.ask("PATCH", &format!("/hosts/{name}"), &ChangeHost { is_open: true })?,
         HostCommand::Remove { name } => remote.ask("DELETE", &format!("/hosts/{name}"), &())?,
+    }
+    Ok(())
+}
+
+/// Moves all bays away from a host. When one can't be moved, the others still are.
+fn move_all(host: &str, remote: &Remote) -> Result<()> {
+    let bays: Vec<OwnedBay> = remote.ask("GET", "/all-bays", &())?;
+    let mut left = 0;
+    for OwnedBay { owner, bay, .. } in bays.into_iter().filter(|owned| owned.host == host) {
+        eprintln!("{owner}/{}:", bay.name);
+        if let Err(error) = remote.follow(&format!("/all-bays/{owner}/{}/move", bay.name), &MoveBay::default()) {
+            eprintln!("{}", plain(&format!("{error:#}")));
+            left += 1;
+        }
+    }
+    if left > 0 {
+        bail!("{left} bays are still on the host {host}");
     }
     Ok(())
 }
@@ -333,6 +379,7 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
             })?;
         }
         Bay::Stop { bay: (owner, name) } => remote.follow(&format!("/all-bays/{owner}/{name}/stop"), &())?,
+        Bay::Move { bay: (owner, name), host } => remote.follow(&format!("/all-bays/{owner}/{name}/move"), &MoveBay { host })?,
         Bay::Remove { bay: (owner, name), yes } => {
             if !yes {
                 let bay = format!("{owner}/{name}");

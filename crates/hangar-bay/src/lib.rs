@@ -154,6 +154,16 @@ const LEAST_MEMORY: u64 = 512 << 20;
 /// Enough for the system and what an environment needs to start.
 const LEAST_DISK: u64 = 2 << 30;
 
+/// What is sent of a bay before its files.
+#[derive(Deserialize, Serialize)]
+struct About {
+    settings: Settings,
+    environments: Vec<EnvironmentInfo>,
+}
+
+/// The most bytes of that.
+const MOST_ABOUT: u64 = 16 << 20;
+
 /// Told what is being done, for the person who waits.
 pub type Progress<'a> = &'a mut dyn FnMut(&str);
 
@@ -227,6 +237,16 @@ trait Runner: Send + Sync {
 
     fn prepare_template(&self, _: &str, _: Option<Login>, _: Progress) -> Result<()> {
         bail!("Docker has its own images")
+    }
+
+    /// Writes a bay's files, for [`Runner::receive`].
+    fn send(&self, _: &Settings, _: &mut dyn Write, _: Progress) -> Result<()> {
+        bail!("Only a VM can be moved")
+    }
+
+    /// Makes a bay's files of what [`Runner::send`] wrote.
+    fn receive(&self, _: &Settings, _: &mut dyn Read) -> Result<()> {
+        bail!("Only a VM can be moved")
     }
 
     /// Writes a template, for [`New::files`]. It is made ready first if it isn't.
@@ -387,6 +407,48 @@ impl Bays {
             return Err(error.context("The bay keeps the system that it had, as the new one doesn't start"));
         }
         self.remove_system(&old)
+    }
+
+    /// Writes a bay with all its files, for [`Bays::receive`] elsewhere. It is stopped first, and nothing starts it while this goes on.
+    pub fn send(&self, name: &str, to: &mut dyn Write, progress: Progress) -> Result<()> {
+        self.settings(name)?;
+        let _turn = self.turn(name)?;
+        let settings = self.settings(name)?;
+        // If it runs, it knows best. If it doesn't answer, there is what it last said.
+        let _ = self.environments_now(name, Status::Running);
+        self.stop_now(&settings)?;
+        let about = serde_json::to_vec(&About { settings: settings.clone(), environments: self.remembered(name)? })?;
+        to.write_all(&u32::try_from(about.len())?.to_le_bytes())?;
+        to.write_all(&about)?;
+        self.runner(settings.bay_type).send(&settings, to, progress)
+    }
+
+    /// Makes a bay with this name and size of what [`Bays::send`] wrote. It isn't started.
+    pub fn receive(&self, name: &str, size: Size, from: &mut dyn Read) -> Result<()> {
+        check_name(name)?;
+        fs::create_dir_all(&self.folder)?;
+        let _turn = self.turn(name)?;
+        if self.path(name).exists() {
+            bail!("There is already a bay named {name}");
+        }
+        size.check()?;
+        let mut length = [0; 4];
+        from.read_exact(&mut length).context("Nothing was sent")?;
+        let length = u64::from(u32::from_le_bytes(length));
+        if length > MOST_ABOUT {
+            bail!("It isn't a bay");
+        }
+        let mut about = vec![];
+        (&mut *from).take(length).read_to_end(&mut about)?;
+        let About { settings: sent, environments } = serde_json::from_slice(&about).context("It isn't a bay")?;
+        if sent.architecture != std::env::consts::ARCH {
+            bail!("The bay is for another processor, {}", sent.architecture);
+        }
+        // What becomes part of paths, or lets it reach something here, isn't for the sender to say.
+        let settings = Settings { name: name.to_owned(), id: new_id(), system: new_id(), size, shared: vec![], ..sent };
+        self.runner(settings.bay_type).receive(&settings, from)?;
+        self.remember(name, &environments)?;
+        self.keep(&settings)
     }
 
     fn remove_system(&self, settings: &Settings) -> Result<()> {

@@ -131,6 +131,16 @@ pub enum BayTask {
     StopUnused {
         since: u64,
     },
+    /// Stops the bay, and dials the server for a connection to which it writes all that there is of the bay.
+    Send {
+        connection: String,
+    },
+    /// Dials the server for a connection with what another host wrote for [`BayTask::Send`], and makes the bay of it. It isn't started.
+    Receive {
+        connection: String,
+        name: String,
+        size: Size,
+    },
     /// Sends a [`Report`], as it does by itself after each change.
     Report,
     /// Dials the server for a connection to the bay, which is started if needed. Done when that has ended.

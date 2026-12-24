@@ -1,6 +1,8 @@
 //! Whose bays there are, and on which host. What a bay is, its host knows best, and tells.
 
-use std::collections::HashMap;
+mod moving;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::time::{sleep, timeout};
 
 use crate::cluster::{Cluster, Settings, State, Wanted};
-use crate::db::Db;
+use crate::db::{Db, Transaction};
 use crate::error::{Result, refuse};
 use crate::hub::{Peer, Peers, join};
 use crate::limits;
@@ -78,6 +80,16 @@ pub struct Bays {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// When it was last recorded that someone uses a bay, by their session and the bay.
     noted: Mutex<HashMap<(i64, String), Instant>>,
+    /// Those that are being moved to another host.
+    moving: Mutex<HashSet<String>>,
+}
+
+/// A connected machine.
+struct HostWithRoom {
+    id: i64,
+    name: String,
+    /// Whether it gets new bays.
+    is_open: bool,
 }
 
 /// The cluster that the server runs in.
@@ -173,13 +185,14 @@ impl Bays {
             templates: Peers::default(),
             turns: Mutex::default(),
             noted: Mutex::default(),
+            moving: Mutex::default(),
         }
     }
 
-    /// Gives up the bays that were being made when the server ended.
+    /// Gives up the bays that were being made or moved to when the server ended.
     pub async fn tidy(&self) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        sqlx::query("update bays set state = 'removing' where state = 'creating'").execute(&mut *tx).await?;
+        sqlx::query("update bays set state = 'removing' where state in ('creating', 'copying')").execute(&mut *tx).await?;
         Ok(tx.commit().await?)
     }
 
@@ -317,6 +330,7 @@ impl Bays {
     }
 
     fn host(&self, row: &Row) -> Result<Peer> {
+        self.check_moving(row)?;
         let Some(host) = self.connected.get(&row.id) else {
             refuse!(SERVICE_UNAVAILABLE, "The bay {} can't be reached, as its host {} isn't connected", row.name, row.host_name);
         };
@@ -432,6 +446,9 @@ impl Bays {
     }
 
     async fn stop_if_unused(&self, row: &Row) -> Result<()> {
+        if self.check_moving(row).is_err() {
+            return Ok(());
+        }
         let since = row.report.as_ref().and_then(|report| report.unused_since);
         let (Some(host), Some(since)) = (self.connected.get(&row.id).filter(|_| row.is_running()), since) else { return Ok(()) };
         // It may be used again by now.
@@ -505,14 +522,11 @@ impl Bays {
         }
         let (id, token) = (secrets::id()?, secrets::token("bay")?);
         let mut tx = self.db.begin().await?;
-        // Has bays be given to hosts one after another, and nobody remove the person or the host now.
-        sqlx::query("select from hosts order by id for update").execute(&mut *tx).await?;
+        let hosts = self.hosts_with_room(&mut tx).await?;
         sqlx::query("select from people where id = $1 for share").bind(caller.id).execute(&mut *tx).await?;
-        let promised: Vec<(i64, i64)> =
-            sqlx::query_as("select host, sum(memory)::bigint from bays group by host").fetch_all(&mut *tx).await?;
-        let promised: HashMap<_, _> = promised.into_iter().collect();
         // Which node a bay is on is for the cluster to say.
-        let Some(host) = self.cluster.as_ref().map(|cluster| cluster.id).or_else(|| self.roomiest(&promised)) else {
+        let roomiest = || hosts.iter().find(|host| host.is_open).map(|host| host.id);
+        let Some(host) = self.cluster.as_ref().map(|cluster| cluster.id).or_else(roomiest) else {
             refuse!(SERVICE_UNAVAILABLE, "No host is connected that could have the bay");
         };
         let size = size(self.usual(host, new.size), self.most(host).context("The host was connected")?)?;
@@ -541,11 +555,30 @@ impl Bays {
         Ok(Creation { id, token, host, size, by: caller.clone(), new, source })
     }
 
-    /// The connected host with the most memory that isn't promised to bays.
-    fn roomiest(&self, promised: &HashMap<i64, i64>) -> Option<i64> {
+    /// The connected machines, that with the most memory first that isn't promised to bays. Until the transaction ends, bays are given to
+    /// no other, and no host is removed.
+    async fn hosts_with_room(&self, tx: &mut Transaction) -> Result<Vec<HostWithRoom>> {
+        sqlx::query("select from hosts order by id for update").execute(&mut **tx).await?;
+        let rows: Vec<(i64, String, bool, i64)> = sqlx::query_as(
+            "select id, name, is_open, coalesce((select sum(memory) from bays where host = hosts.id), 0)::bigint from hosts
+             where not is_cluster",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
         let machines = self.machines.lock().unwrap();
-        let hosts = self.hosts.ids().into_iter().filter_map(|id| Some((id, machines.get(&id)?.memory)));
-        hosts.max_by_key(|(id, memory)| *memory as i64 - promised.get(id).unwrap_or(&0)).map(|(id, _)| id)
+        let mut hosts: Vec<_> = rows
+            .into_iter()
+            .filter(|(id, ..)| self.hosts.get(id).is_some())
+            .filter_map(|(id, name, is_open, promised)| {
+                Some((machines.get(&id)?.memory as i64 - promised, HostWithRoom { id, name, is_open }))
+            })
+            .collect();
+        hosts.sort_by_key(|(room, _)| -room);
+        Ok(hosts.into_iter().map(|(_, host)| host).collect())
+    }
+
+    fn architecture(&self, host: i64) -> Option<String> {
+        self.machines.lock().unwrap().get(&host).map(|machine| machine.architecture.clone())
     }
 
     /// What is wanted, with what a cluster's bays get unless someone says otherwise.
@@ -678,6 +711,7 @@ impl Bays {
     }
 
     pub async fn remove(&self, by: &Actor, row: &Row) -> Result<()> {
+        self.check_moving(row)?;
         let mut tx = self.db.begin().await?;
         sqlx::query("update bays set state = 'removing' where id = $1").bind(&row.id).execute(&mut *tx).await?;
         note(&mut tx, by, "bay.remove", &row.full_name(), "").await?;
@@ -721,7 +755,14 @@ impl Bays {
         }
         bay.ask(&BayTask::Rebuild { template: Some(source.image), files })?.done(progress).await?;
         let mut tx = self.db.begin().await?;
-        sqlx::query("update bays set template = $1 where id = $2").bind(&source.name).bind(&row.id).execute(&mut *tx).await?;
+        let changed = sqlx::query("update bays set template = $1 where id = $2 and state = 'made'")
+            .bind(&source.name)
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
+        if changed.rows_affected() == 0 {
+            refuse!(CONFLICT, "The bay was moved to another host or removed meanwhile, and wasn't rebuilt");
+        }
         note(&mut tx, by, "bay.rebuild", &row.full_name(), &format!("From {}", source.name)).await?;
         tx.commit().await?;
         self.changed(row.owner);

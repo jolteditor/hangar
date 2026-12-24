@@ -328,6 +328,26 @@ pub struct Host {
     pub architecture: Option<String>,
     /// How many bays are on it.
     pub bays: u32,
+    /// Whether it gets new ones.
+    #[serde(default = "yes")]
+    pub is_open: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `PATCH /hosts/{name}`, for administrators.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct ChangeHost {
+    pub is_open: bool,
+}
+
+/// `POST /all-bays/{owner}/{name}/move`, for administrators. Answers with events. The bay is stopped for as long as that takes.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct MoveBay {
+    /// The host to move it to. The one with the most room if none is given.
+    pub host: Option<String>,
 }
 
 /// Someone's bay: `GET /all-bays`, for administrators. `POST /all-bays/{owner}/{name}/stop` answers with events.

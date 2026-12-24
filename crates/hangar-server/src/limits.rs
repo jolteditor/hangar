@@ -41,7 +41,7 @@ impl From<Row> for BayLimits {
 const USED: &str =
     "select count(*) as bays, coalesce(sum(memory), 0)::bigint as memory, coalesce(sum(processors), 0)::bigint as processors,
         coalesce(sum(disk), 0)::bigint as disk
-    from bays where state <> 'removing' and";
+    from bays where state in ('creating', 'made') and";
 
 impl Limits {
     pub fn new(db: Db) -> Self {

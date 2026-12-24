@@ -1,7 +1,7 @@
 # A shared server
 
-The first two of its [steps](#order-of-work) are **built**: a server for bays on plain machines, and in a Kubernetes cluster. Everything
-else is **proposed**, except what is marked as **decided**. This adds to [the architecture](architecture.md), whose words it uses.
+The first three of its [steps](#order-of-work) are **built**, and part of the fourth. Everything that isn't marked as **built** or
+**decided** is **proposed**. This adds to [the architecture](architecture.md), whose words it uses.
 
 People sign in to a server, and get bays on its machines or in a Kubernetes cluster. They use them with the same `hangar`
 command, and editors do too. It is for companies, and as much for a small team or a home lab.
@@ -109,7 +109,8 @@ command and hosts don't use a proxy that `HTTPS_PROXY` names.
 **Built.** `hangar-host run` is a systemd service that makes room for bays: it prepares templates, and gives each bay a folder, a user and
 a unit of its own. Then it has no part in it. Bays go on when it ends or is replaced, and take a new version when they next stop.
 
-- **Placement:** the machine with the most memory that isn't promised to a bay. The bay stays there, as its disks do.
+- **Placement:** the machine with the most memory that isn't promised to a bay. The bay stays there, as its disks do, until an
+  administrator [moves](#moving-bays) it.
 - **Size:** 4 GB of memory, 4 processors and 100 GB of disk unless the person says otherwise, and at most half of the machine's memory and
   disk. A bay takes only what it uses of its memory and disk, so the machine can promise more than it has.
 - **Confinement:** libkrun says that a VM's process is to be confined by the system, as a guest that breaks out has what the
@@ -124,6 +125,20 @@ a unit of its own. Then it has no part in it. Bays go on when it ends or is repl
   allow them, for a team that trusts each other. They are off by default. **Proposed**, and until then all bays are VMs.
 - **Disks** are on one machine. If it breaks, its bays are gone unless they are backed up. Until Hangar can do that, it is for the
   administrator's own backups of the machine.
+
+### Moving bays
+
+**Built.** `hangar admin bay move ana/work [HOST]` moves a bay to another machine, or to the one with the most room.
+`hangar admin host close NAME` has a machine get no new bays, and with `--move-bays` moves those that it has, as before it is updated or
+taken away. `hangar admin host open NAME` ends that.
+
+- **The bay is stopped while it is copied,** and nobody can use it until that is over. It starts again if it ran before.
+- **Its files go through the server,** from one bay's host to the other's, as machines need not reach each other. Only what is on the
+  disks is sent, not what they could hold.
+- **The other machine gets a bay of its own,** with a new token, which takes the place of the first once all is there and it has started.
+  Whatever fails before that, the bay goes on where it was. If the server itself ends meanwhile, the bay is there too, but stopped.
+- **Both machines need the same kind of processor,** as a bay's programs are for one.
+- **In a cluster** there is nothing to move: Kubernetes finds a node for the bay at each start.
 
 ## Kubernetes
 
@@ -361,7 +376,8 @@ Each step ends with something usable:
 2. **Kubernetes. Built.** VM bays in pods, container bays in user namespaces, and a Helm chart. It is still to be tried on each of the
    three clouds.
 3. **Companies: built.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
-4. **Several machines.** Several can join already, and a new bay goes to the one with the most room. Moving bays and backups are missing.
+4. **Several machines.** Several can join, a new bay goes to the one with the most room, and bays can be moved: **built**. Backups are
+   missing.
 5. **Later.** The web interface, on the same API. A second factor and passkeys, several servers at once, web pages of a bay
    in the browser, SCIM, direct connections, sharing a bay.
 

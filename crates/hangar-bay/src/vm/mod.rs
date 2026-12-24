@@ -11,8 +11,10 @@ mod template;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use hangar_proto::{Boot, Start};
@@ -22,6 +24,9 @@ use crate::agent::Agent;
 use crate::registry::Login;
 use crate::templates::Templates;
 use crate::{Connection, Files, Progress, Runner, Settings, process};
+
+/// How often it is told how a copy goes.
+const TIME_TO_TELL: Duration = Duration::from_secs(2);
 
 pub struct Machines {
     /// Holds a folder for each bay.
@@ -127,12 +132,64 @@ impl Runner for Machines {
         process::open(&self.folder(settings)).with_context(|| format!("Couldn't connect to the bay {}", settings.name))
     }
 
+    fn send(&self, settings: &Settings, to: &mut dyn Write, progress: Progress) -> Result<()> {
+        let folder = self.folder(settings);
+        let disks = [system(settings), machine::DATA.to_owned()].map(|disk| folder.join(disk));
+        let size = |disk: &PathBuf| fs::metadata(disk).map(|data| data.blocks() * 512);
+        let total = disks.iter().map(size).sum::<io::Result<u64>>().context("The bay's files are gone")?;
+        let mut to = Counted { to, count: 0, total, told: Instant::now(), progress };
+        for disk in &disks {
+            disk::send(disk, &mut to).context("Couldn't send the bay's files")?;
+        }
+        Ok(())
+    }
+
+    fn receive(&self, settings: &Settings, from: &mut dyn Read) -> Result<()> {
+        check_computer()?;
+        let folder = self.folder(settings);
+        if folder.exists() {
+            bail!("There is already a folder {}", folder.display());
+        }
+        fs::create_dir_all(&folder).with_context(|| format!("Couldn't make the folder {}", folder.display()))?;
+        let mut receive = || {
+            disk::receive(from, &folder.join(system(settings)))?;
+            disk::receive(from, &folder.join(machine::DATA))
+        };
+        receive().context("Couldn't get the bay's files").inspect_err(|_| drop(process::delete(&folder)))
+    }
+
     fn prepare_template(&self, name: &str, login: Option<Login>, progress: Progress) -> Result<()> {
         self.prepare(name, login, progress)
     }
 
     fn send_template(&self, name: &str, to: &mut dyn Write) -> Result<()> {
         self.send(name, to)
+    }
+}
+
+/// Tells how much of a bay's files has been written.
+struct Counted<'a> {
+    to: &'a mut dyn Write,
+    count: u64,
+    total: u64,
+    told: Instant,
+    progress: Progress<'a>,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.to.write(bytes)?;
+        self.count += count as u64;
+        if self.told.elapsed() > TIME_TO_TELL {
+            self.told = Instant::now();
+            let part = (self.count * 100 / self.total.max(1)).min(100);
+            (self.progress)(&format!("Copying the bay's files: {part}% of {} MB", self.total >> 20));
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
     }
 }
 

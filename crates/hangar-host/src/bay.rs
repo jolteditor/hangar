@@ -314,16 +314,23 @@ impl Host {
     }
 
     async fn work(&self, task: BayTask, answer: Answer) -> Result<()> {
-        let (BayTask::Create { files, .. } | BayTask::Rebuild { files, .. }) = &task else {
-            return self.do_now(task, None, answer).await;
+        let connection = match &task {
+            BayTask::Create { files, .. } | BayTask::Rebuild { files, .. } => files.as_ref(),
+            BayTask::Send { connection } | BayTask::Receive { connection, .. } => Some(connection),
+            _ => None,
         };
-        let Some(connection) = files else { return self.do_now(task, None, answer).await };
+        let Some(connection) = connection else { return self.do_now(task, None, answer).await };
         let socket = self.server.open(&format!("{CONNECTIONS}{connection}")).await?;
         let (stream, files) = std::os::unix::net::UnixStream::pair()?;
         stream.set_nonblocking(true)?;
-        let receiving = tokio::spawn(carry(socket, UnixStream::from_std(stream)?));
+        let is_sent = matches!(task, BayTask::Send { .. });
+        let mut carrying = tokio::spawn(carry(socket, UnixStream::from_std(stream)?));
         let result = self.do_now(task, Some(files), answer).await;
-        receiving.abort();
+        if result.is_ok() && is_sent {
+            // What was written may still be on its way.
+            (&mut carrying).await??;
+        }
+        carrying.abort();
         result
     }
 
@@ -338,7 +345,10 @@ impl Host {
         done.await?
     }
 
-    fn do_task(&self, task: BayTask, mut files: Option<impl Read>, progress: &mut dyn FnMut(&str)) -> Result<()> {
+    fn do_task(&self, task: BayTask, mut files: Option<std::os::unix::net::UnixStream>, progress: &mut dyn FnMut(&str)) -> Result<()> {
+        if let (BayTask::Send { .. }, Some(to)) = (&task, &mut files) {
+            return self.bays.send(&self.name()?, to, progress);
+        }
         let files = files.as_mut().map(|files| files as &mut dyn Read);
         match task {
             BayTask::Create { name, template, size, user, .. } => {
@@ -363,7 +373,14 @@ impl Host {
                 }
                 self.bays.stop(&self.name()?)
             }
-            BayTask::Report | BayTask::Connect { .. } => Ok(()),
+            BayTask::Receive { name, size, .. } => {
+                if only(&self.bays)?.is_some() {
+                    bail!("The bay is there already");
+                }
+                let size = Size { memory: Some(size.memory), processors: Some(size.processors), disk: size.disk };
+                self.bays.receive(&name, size, files.context("There is no connection")?)
+            }
+            BayTask::Send { .. } | BayTask::Report | BayTask::Connect { .. } => Ok(()),
         }
     }
 

@@ -1,7 +1,8 @@
 //! The machines that run bays.
 
 use hangar_link::host::{Joined, Machine};
-use hangar_types::api::{Code, Host};
+use hangar_types::api::{ChangeHost, Code, Host};
+use sqlx::FromRow;
 use sqlx::types::Json;
 
 use crate::db::Db;
@@ -21,18 +22,28 @@ impl Hosts {
     /// `is_connected` tells whether a host is, by ID.
     pub async fn list(&self, is_connected: impl Fn(i64) -> bool) -> Result<Vec<Host>> {
         let mut tx = self.db.begin().await?;
-        let rows: Vec<(i64, String, Option<Json<Machine>>, i64)> = sqlx::query_as(
-            "select id, name, machine, (select count(*) from bays where host = hosts.id and state <> 'removing') from hosts order by name",
+        #[derive(FromRow)]
+        struct Row {
+            id: i64,
+            name: String,
+            machine: Option<Json<Machine>>,
+            bays: i64,
+            is_open: bool,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "select id, name, machine, (select count(*) from bays where host = hosts.id and state <> 'removing') as bays, is_open
+             from hosts order by name",
         )
         .fetch_all(&mut *tx)
         .await?;
-        let host = |(id, name, machine, bays): (i64, String, Option<Json<Machine>>, i64)| Host {
+        let host = |Row { id, name, machine, bays, is_open }| Host {
             name,
             is_connected: is_connected(id),
             memory: machine.as_ref().map(|machine| machine.memory),
             processors: machine.as_ref().map(|machine| machine.processors),
             architecture: machine.map(|machine| machine.0.architecture),
             bays: bays as u32,
+            is_open,
         };
         Ok(rows.into_iter().map(host).collect())
     }
@@ -101,6 +112,21 @@ impl Hosts {
     pub async fn describe(&self, id: i64, machine: &Machine) -> Result<()> {
         let mut tx = self.db.begin().await?;
         sqlx::query("update hosts set machine = $1 where id = $2").bind(Json(machine)).bind(id).execute(&mut *tx).await?;
+        Ok(tx.commit().await?)
+    }
+
+    /// Has it get new bays, or not any more.
+    pub async fn change(&self, by: &Actor, name: &str, ChangeHost { is_open }: ChangeHost) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let changed = sqlx::query("update hosts set is_open = $1 where name = $2 and not is_cluster")
+            .bind(is_open)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        if changed.rows_affected() == 0 {
+            refuse!(NOT_FOUND, "There is no host named {name}");
+        }
+        note(&mut tx, by, if is_open { "host.open" } else { "host.close" }, name, "").await?;
         Ok(tx.commit().await?)
     }
 
