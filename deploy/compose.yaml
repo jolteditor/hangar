@@ -25,6 +25,11 @@ services:
       # The certificate, followed by those that vouch for it. A new one is used within an hour.
       HANGAR_CERTIFICATE: /certificate/certificate.pem
       HANGAR_KEY: /certificate/key.pem
+      # A company's accounts, by OpenID Connect. The provider has to know HANGAR_ADDRESS with /sign-in/return after it.
+      HANGAR_OIDC_ISSUER: ${HANGAR_OIDC_ISSUER:-}
+      HANGAR_OIDC_CLIENT: ${HANGAR_OIDC_CLIENT:-}
+      HANGAR_OIDC_SECRET: ${HANGAR_OIDC_SECRET:-}
+      HANGAR_OIDC_ADD_PEOPLE: ${HANGAR_OIDC_ADD_PEOPLE:-false}
       # Logins for the registries of your own templates, as `docker login` writes them. Mount the file below for it.
       # HANGAR_REGISTRIES: /registries.json
       # HANGAR_ONLY_NAMED_TEMPLATES: "true"

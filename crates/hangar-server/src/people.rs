@@ -1,5 +1,9 @@
 //! Accounts, and the sessions of those who signed in.
 
+mod provider;
+
+use std::sync::Arc;
+
 use anyhow::Context as _;
 use hangar_types::api::{ChangePerson, Code, Person, Session};
 use sqlx::FromRow;
@@ -7,6 +11,7 @@ use tokio::sync::broadcast;
 
 use crate::db::{Db, Transaction};
 use crate::error::{Result, refuse};
+use crate::oidc::Provider;
 use crate::record::{Actor, note};
 use crate::secrets;
 use crate::slowdown::Slowdown;
@@ -53,6 +58,9 @@ const TAKEN: [&str; 30] = [
 pub struct People {
     db: Db,
     slowdown: Slowdown,
+    provider: Option<Arc<Provider>>,
+    /// Who can sign in with a password. Everyone who has one, if this is empty.
+    passwords_for: Vec<String>,
     /// Tells of people some of whose sessions have ended.
     ended: broadcast::Sender<i64>,
 }
@@ -64,6 +72,8 @@ pub struct Caller {
     pub name: String,
     pub is_admin: bool,
     pub session: i64,
+    /// Whether the session began with a password.
+    by_password: bool,
     /// Where they are.
     #[sqlx(skip)]
     pub address: String,
@@ -82,24 +92,30 @@ struct Row {
     is_admin: bool,
     is_enabled: bool,
     has_password: bool,
+    has_provider: bool,
     team: Option<String>,
     created: i64,
 }
 
 impl From<Row> for Person {
     fn from(row: Row) -> Self {
-        let Row { name, is_admin, is_enabled, has_password, team, created, .. } = row;
-        Self { name, is_admin, is_enabled, has_password, team, created: created as u64 }
+        let Row { name, is_admin, is_enabled, has_password, has_provider, team, created, .. } = row;
+        Self { name, is_admin, is_enabled, has_password, has_provider, team, created: created as u64 }
     }
 }
 
 const COLUMNS: &str =
-    "id, name, is_admin, is_enabled, password is not null as has_password, (select teams.name from teams where teams.id = team) as team,
+    "id, name, is_admin, is_enabled, password is not null as has_password,
+        exists (select from identities where person = people.id) as has_provider, (select teams.name from teams where teams.id = team) as team,
         extract(epoch from created)::bigint as created";
 
 impl People {
-    pub fn new(db: Db) -> Self {
-        Self { db, slowdown: Slowdown::default(), ended: broadcast::channel(256).0 }
+    pub fn new(db: Db, provider: Option<Provider>, passwords_for: Vec<String>) -> Self {
+        Self { db, slowdown: Slowdown::default(), provider: provider.map(Arc::new), passwords_for, ended: broadcast::channel(256).0 }
+    }
+
+    fn can_have_password(&self, name: &str) -> bool {
+        self.passwords_for.is_empty() || self.passwords_for.iter().any(|other| other == name)
     }
 
     /// A code for the first administrator, until someone has chosen a password.
@@ -138,13 +154,19 @@ impl People {
             sqlx::query_as("select id, password from people where name = $1 and is_enabled").bind(&name).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         let (id, hash) = found.unzip();
+        let hash = hash.filter(|_| self.can_have_password(&name));
         if !secrets::verify_password(password, hash.clone().flatten()).await? {
             // What was typed as a name that nobody has may be someone's password.
             let (about, details) = if id.is_some() { (name.as_str(), "") } else { ("", "There is no such account") };
             let mut tx = self.db.begin().await?;
             note(&mut tx, &Actor::unknown(address), "user.sign-in-failed", about, details).await?;
             tx.commit().await?;
-            refuse!(UNAUTHORIZED, "The name or the password is wrong");
+            match self.provider.as_ref().filter(|_| !self.passwords_for.is_empty()) {
+                Some(provider) => {
+                    refuse!(UNAUTHORIZED, "The name or the password is wrong. Most people sign in with {} here", provider.name)
+                }
+                None => refuse!(UNAUTHORIZED, "The name or the password is wrong"),
+            }
         }
         keys.iter().for_each(|key| self.slowdown.succeeded(key));
         let mut tx = self.db.begin().await?;
@@ -177,6 +199,9 @@ impl People {
             refuse!(UNAUTHORIZED, "The code is wrong, or was used already, or is too old. An administrator can make another")
         };
         self.slowdown.succeeded(&key);
+        if !self.can_have_password(&name) {
+            refuse!(FORBIDDEN, "You can't have a password here. Add --link to the command, to sign in with your company's account");
+        }
         secrets::check_password(&password, &name)?;
         let password = secrets::hash_password(password).await?;
         let mut tx = self.db.begin().await?;
@@ -199,12 +224,15 @@ impl People {
     pub async fn caller(&self, token: &str, address: String) -> Result<Caller> {
         let mut tx = self.db.begin().await?;
         let caller: Option<Caller> = sqlx::query_as(
-            "select people.id, name, is_admin, sessions.id as session from sessions join people on people.id = person
-             where hash = $1 and is_enabled and used > now() - interval '30 days'",
+            "select people.id, name, is_admin, sessions.id as session, identity is null as by_password
+             from sessions join people on people.id = person
+             where hash = $1 and is_enabled and used > now() - interval '30 days'
+                 and (identity is null or checked > now() - interval '1 day')",
         )
         .bind(secrets::hash(token))
         .fetch_optional(&mut *tx)
         .await?;
+        let caller = caller.filter(|caller| !caller.by_password || self.can_have_password(&caller.name));
         let Some(caller) = caller else { refuse!(UNAUTHORIZED, "You are not signed in, or your session has ended") };
         sqlx::query("update sessions set used = now() where id = $1 and used < now() - interval '1 hour'")
             .bind(caller.session)
@@ -248,6 +276,9 @@ impl People {
 
     /// Ends the person's other sessions.
     pub async fn change_password(&self, caller: &Caller, old: String, new: String) -> Result<()> {
+        if !self.can_have_password(&caller.name) {
+            refuse!(FORBIDDEN, "You can't have a password here");
+        }
         let key = format!("person {}", caller.name);
         self.slowdown.attempt(&key, FREE_FOR_ACCOUNT)?;
         let mut tx = self.db.begin().await?;

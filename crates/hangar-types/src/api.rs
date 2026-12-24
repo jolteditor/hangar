@@ -26,6 +26,42 @@ pub enum Event {
     Failed(String),
 }
 
+/// `GET /sign-in`: how people sign in here.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Ways {
+    /// What the provider of the company's accounts is called, if there is one.
+    pub provider: Option<String>,
+    /// Whether everyone can have a password. If not, only a few can, for when the provider doesn't work.
+    pub has_passwords: bool,
+}
+
+/// `POST /sign-in/provider` answers with [`GoTo`]. After that, the person gets a code, for [`FinishSignIn`].
+///
+/// With the token of a session, or with a code that an administrator passed on, it is for that account from now on.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct BeginSignIn {
+    /// The SHA-256 hash of [`FinishSignIn::verifier`], in hexadecimal.
+    pub challenge: String,
+    /// The port of `127.0.0.1` where the browser is to go with `/?code=` when it is done. Without one, it shows the code.
+    pub port: Option<u16>,
+    pub code: Option<String>,
+    pub computer: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct GoTo {
+    /// Where the person signs in, with a browser.
+    pub address: String,
+}
+
+/// `POST /sign-in/provider/code` answers with a [`Session`].
+#[derive(Clone, Deserialize, Serialize)]
+pub struct FinishSignIn {
+    pub code: String,
+    /// Something random, that shows that it is for who began.
+    pub verifier: String,
+}
+
 /// `POST /sign-in` answers with a [`Session`].
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SignIn {
@@ -59,6 +95,9 @@ pub struct Person {
     pub is_enabled: bool,
     /// Whether they have chosen a password yet.
     pub has_password: bool,
+    /// Whether they sign in with the company's account.
+    #[serde(default)]
+    pub has_provider: bool,
     #[serde(default)]
     pub team: Option<String>,
     /// In seconds since 1970.
@@ -151,10 +190,14 @@ fn given<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Res
     T::deserialize(deserializer).map(Some)
 }
 
-/// `GET /teams`, for administrators. `POST /teams` takes a [`NewTeam`], and `DELETE /teams/{name}` nothing.
+/// `GET /teams`, for administrators. `POST /teams` takes a [`NewTeam`], `PATCH /teams/{name}` a [`ChangeTeam`], and
+/// `DELETE /teams/{name}` nothing.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Team {
     pub name: String,
+    /// The group at the company's provider whose people are in it. None if administrators say who is.
+    #[serde(default)]
+    pub group: Option<String>,
     /// The names of those in it. Nobody is in two.
     pub people: Vec<String>,
 }
@@ -162,6 +205,14 @@ pub struct Team {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NewTeam {
     pub name: String,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChangeTeam {
+    /// See [`Team::group`].
+    pub group: Option<String>,
 }
 
 /// What bays may use together, or do use, those that are stopped included. None is no limit.

@@ -2,6 +2,7 @@
 
 mod admin;
 mod bays;
+mod browser;
 mod environments;
 mod location;
 mod servers;

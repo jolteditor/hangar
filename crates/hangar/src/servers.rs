@@ -6,17 +6,19 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::thread;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
 use hangar_bay::Bays;
 use hangar_link::Server;
-use hangar_types::api::{ChangePassword, Redeem, Session, SignIn, SignOut};
+use hangar_types::api::{BeginSignIn, ChangePassword, FinishSignIn, GoTo, Redeem, Session, SignIn, SignOut, Ways};
 use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::bays::print_table;
+use crate::browser::{self, Listener};
 use crate::location::{Location, Remote};
 
 /// What this computer is called among the servers.
@@ -29,12 +31,18 @@ pub struct Login {
     /// What to call it here. The start of its address if left out
     #[arg(long)]
     name: Option<String>,
-    /// Your name there. You are asked for it if left out
-    #[arg(long, value_name = "NAME", conflicts_with = "code")]
+    /// Sign in with this name and a password. If the server has no company's accounts, you are asked for the name if it is left out
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["code", "link"])]
     user: Option<String>,
     /// The code that an administrator gave you, with which you choose a password
     #[arg(long)]
     code: Option<String>,
+    /// Sign in with your company's account from now on, to the account here that you are signed in to, or that the code is for
+    #[arg(long)]
+    link: bool,
+    /// Show where to sign in with your company's account, for a browser that is somewhere else
+    #[arg(long)]
+    no_browser: bool,
     /// Accept a server that is reached without encryption, as in a network that is encrypted itself
     #[arg(long)]
     insecure: bool,
@@ -114,7 +122,7 @@ pub fn remote(given: Option<&str>) -> Result<Remote> {
     }
 }
 
-pub fn login(Login { address, name, user, code, insecure }: Login) -> Result<()> {
+pub fn login(Login { address, name, user, code, link, no_browser, insecure }: Login) -> Result<()> {
     let server = Server::new(&address, None)?;
     if !insecure {
         server.check_encrypted()?;
@@ -131,7 +139,20 @@ pub fn login(Login { address, name, user, code, insecure }: Login) -> Result<()>
     }
 
     let computer = nix::unistd::gethostname().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let provider = if user.is_some() || code.is_some() && !link { None } else { server.get::<Ways>("/sign-in")?.provider };
+    if link && provider.is_none() {
+        bail!("The server {} has no company's accounts to sign in with", server.address());
+    }
     let session: Session = match code {
+        code if let Some(provider) = provider => {
+            let mut server = server.clone();
+            if link && code.is_none() {
+                let now = Servers::load()?.servers.into_iter().find(|other| other.address == server.address());
+                let now = now.context("Sign in with your password first, with --user, or use the code that an administrator gave you")?;
+                server = Server::new(&address, Some(now.token))?;
+            }
+            sign_in_with(&provider, &server, code, computer, no_browser)?
+        }
         Some(code) => {
             let password = new_password()?;
             server.ask("POST", "/sign-in/code", &Redeem { code, password, computer })?
@@ -158,6 +179,32 @@ pub fn login(Login { address, name, user, code, insecure }: Login) -> Result<()>
     }
     eprintln!("You are signed in as {person}. Commands are about the server {name} now. For this computer again, run: hangar use {LOCAL}");
     Ok(())
+}
+
+/// Has the person sign in with their company's account, in a browser.
+fn sign_in_with(provider: &str, server: &Server, code: Option<String>, computer: String, no_browser: bool) -> Result<Session> {
+    let mut random = [0; 32];
+    getrandom::fill(&mut random).map_err(|error| anyhow!("The system has no random numbers: {error}"))?;
+    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let verifier = hex(&random);
+    let listener = if no_browser || !browser::is_likely() { None } else { Some(Listener::new()?) };
+    let port = listener.as_ref().map(Listener::port).transpose()?;
+    let begin = BeginSignIn { challenge: hex(&Sha256::digest(&verifier)), port, code, computer };
+    let GoTo { address } = server.ask("POST", "/sign-in/provider", &begin)?;
+    let code = match listener {
+        Some(listener) => {
+            eprintln!("Sign in with {provider} in the browser. If it doesn't open, go there yourself:\n\n    {address}\n");
+            if let Err(error) = browser::open(&address) {
+                eprintln!("{error:#}");
+            }
+            listener.wait()?
+        }
+        None => {
+            eprintln!("Sign in with {provider} in a browser, which then shows a code:\n\n    {address}\n");
+            ask("Code: ", false)?.trim().to_owned()
+        }
+    };
+    server.ask("POST", "/sign-in/provider/code", &FinishSignIn { code, verifier })
 }
 
 pub fn logout(name: Option<String>, everywhere: bool) -> Result<()> {

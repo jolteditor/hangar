@@ -11,6 +11,7 @@ mod hub;
 mod kubernetes;
 mod limits;
 mod listen;
+mod oidc;
 mod people;
 mod record;
 mod secrets;
@@ -25,7 +26,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use hangar_types::api::Code;
 use tokio::signal::unix::{SignalKind, signal};
@@ -37,6 +38,7 @@ use db::Db;
 use hosts::Hosts;
 use limits::Limits;
 use listen::{Certificate, Client, Ready};
+use oidc::Provider;
 use people::People;
 use record::Record;
 use teams::Teams;
@@ -88,6 +90,11 @@ struct Options {
     /// Let people make bays only from what `hangar admin template set` gave a name, and not from any image
     #[arg(long, env = "HANGAR_ONLY_NAMED_TEMPLATES")]
     only_named_templates: bool,
+    #[command(flatten)]
+    oidc: oidc::Options,
+    /// Let only these people sign in with a password, for when the provider doesn't work. All others need the provider
+    #[arg(long, env = "HANGAR_PASSWORDS_FOR", value_name = "NAMES", value_delimiter = ',')]
+    passwords_for: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -116,7 +123,12 @@ async fn main() -> ExitCode {
 async fn run(Cli { options, command }: Cli) -> Result<()> {
     let database = options.database.context("Say which database to use, with --database or HANGAR_DATABASE")?;
     let db = Db::open(&database).await?;
-    let people = People::new(db.clone());
+    let provider = Provider::new(options.oidc, &options.address)?;
+    let passwords_for: Vec<_> = options.passwords_for.into_iter().filter(|name| !name.is_empty()).collect();
+    if provider.is_none() && !passwords_for.is_empty() {
+        bail!("--passwords-for needs a provider with which all others sign in. Say which with --oidc-issuer");
+    }
+    let people = People::new(db.clone(), provider, passwords_for);
     let failed = |error: error::Error| anyhow!(error.text());
     if let Some(Command::Recover { name }) = command {
         let code = people.recover(&name).await.map_err(failed)?;
@@ -179,6 +191,10 @@ async fn run(Cli { options, command }: Cli) -> Result<()> {
     tokio::spawn({
         let app = app.clone();
         async move { app.bays.stop_unused().await }
+    });
+    tokio::spawn({
+        let app = app.clone();
+        async move { app.people.look_after_sessions().await }
     });
 
     if let Some(listener) = for_bays {

@@ -86,6 +86,26 @@ networkPolicy:
   # Private networks that bays may reach all the same, as in 10.1.0.0/16
   allow: []
 
+# Lets people sign in with a company's accounts, by OpenID Connect. The provider has to know `address` with /sign-in/return after it as where
+# it may send people back to.
+oidc:
+  # Such as https://login.example.com
+  issuer: ""
+  # A secret with the keys `id` and `secret`, which the provider gave this server
+  secret: ""
+  # What people call the provider
+  name: ""
+  # More to ask it for, such as `groups` if it needs that to tell them
+  scopes: []
+  # Whether everyone gets an account whom the provider lets sign in here. Otherwise an administrator adds them first
+  addPeople: false
+  # What the provider calls the list of someone's groups
+  groups: groups
+  # The group there whose people are administrators here. Without one, administrators say who is
+  admins: ""
+# Who can still sign in with a password, for when the provider doesn't work. Everyone who has one, if this is empty
+passwordsFor: []
+
 # For how many days the record of what people did is kept
 keepRecord: 365
 

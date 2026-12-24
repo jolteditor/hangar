@@ -6,7 +6,8 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use hangar_types::BayStatus;
 use hangar_types::api::{
-    ChangeLimits, ChangePerson, Code, Entry, Host, LimitsOf, NewHost, NewPerson, NewTeam, OwnedBay, Person, Search, SetTemplate, Team, Whom,
+    ChangeLimits, ChangePerson, ChangeTeam, Code, Entry, Host, LimitsOf, NewHost, NewPerson, NewTeam, OwnedBay, Person, Search,
+    SetTemplate, Team, Ways, Whom,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -84,7 +85,7 @@ pub enum User {
     /// Have someone be in a team, and in no other
     Team {
         name: String,
-        /// The team. They are in none if it is left out
+        /// The team, which shouldn't be one that follows a group. They are in none if it is left out
         team: Option<String>,
     },
     /// Remove someone who has no bays
@@ -93,10 +94,21 @@ pub enum User {
 
 #[derive(Subcommand)]
 pub enum TeamCommand {
-    /// Add a team. Who is in it is for `hangar admin user team` to say
-    Add { name: String },
+    /// Add a team. Who is in it is for `hangar admin user team` to say, or for a group
+    Add {
+        name: String,
+        /// Have those be in it who are in this group at the company's provider of accounts
+        #[arg(long)]
+        group: Option<String>,
+    },
     /// List the teams, and who is in them
     List(Format),
+    /// Have those be in a team who are in a group at the company's provider of accounts, once they next sign in or within an hour
+    Group {
+        name: String,
+        /// The group. Who is in the team is for `hangar admin user team` to say if it is left out
+        group: Option<String>,
+    },
     /// Remove a team. Its people stay
     Remove { name: String },
 }
@@ -242,18 +254,18 @@ fn users(command: User, remote: &Remote) -> Result<()> {
     match command {
         User::Add { name, admin } => {
             let code: Code = remote.ask("POST", "/people", &NewPerson { name: name.clone(), is_admin: admin })?;
-            tell_code(remote, &name, &code);
+            tell_code(remote, &name, &code)?;
         }
         User::Code { name } => {
             let code: Code = remote.ask("POST", &format!("/people/{name}/code"), &())?;
-            tell_code(remote, &name, &code);
+            tell_code(remote, &name, &code)?;
         }
         User::List(format) => {
             let people: Vec<Person> = remote.ask("GET", "/people", &())?;
             write(&format, &people, ["NAME", "ROLE", "TEAM", "STATUS"], |person| {
-                let status = match (person.is_enabled, person.has_password) {
+                let status = match (person.is_enabled, person.has_password || person.has_provider) {
                     (false, _) => "disabled",
-                    (true, false) => "no password yet",
+                    (true, false) => "never signed in",
                     (true, true) => "enabled",
                 };
                 let role = if person.is_admin { "administrator" } else { "user" };
@@ -270,9 +282,16 @@ fn users(command: User, remote: &Remote) -> Result<()> {
     Ok(())
 }
 
-fn tell_code(remote: &Remote, name: &str, code: &Code) {
-    println!("{name} can choose a password with this, once, within three days:\n");
-    println!("    hangar login {} --code {}\n", remote.server.address(), code.code);
+fn tell_code(remote: &Remote, name: &str, code: &Code) -> Result<()> {
+    let Ways { provider, has_passwords } = remote.server.get("/sign-in")?;
+    let link = if has_passwords { "" } else { " --link" };
+    let what = if has_passwords { "choose a password" } else { "sign in" };
+    println!("{name} can {what} with this, once, within three days:\n");
+    println!("    hangar login {} --code {}{link}\n", remote.server.address(), code.code);
+    if let Some(provider) = provider.filter(|_| has_passwords) {
+        println!("With --link added, it is for signing in with {provider} instead.\n");
+    }
+    Ok(())
 }
 
 fn hosts(command: HostCommand, remote: &Remote) -> Result<()> {
@@ -327,10 +346,13 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
 
 fn teams(command: TeamCommand, remote: &Remote) -> Result<()> {
     match command {
-        TeamCommand::Add { name } => remote.ask("POST", "/teams", &NewTeam { name })?,
+        TeamCommand::Add { name, group } => remote.ask("POST", "/teams", &NewTeam { name, group })?,
+        TeamCommand::Group { name, group } => remote.ask("PATCH", &format!("/teams/{name}"), &ChangeTeam { group })?,
         TeamCommand::List(format) => {
             let teams: Vec<Team> = remote.ask("GET", "/teams", &())?;
-            write(&format, &teams, ["NAME", "PEOPLE"], |team| [team.name.clone(), team.people.join(", ")])?;
+            write(&format, &teams, ["NAME", "GROUP", "PEOPLE"], |team| {
+                [team.name.clone(), team.group.clone().unwrap_or_else(|| "-".into()), team.people.join(", ")]
+            })?;
         }
         TeamCommand::Remove { name } => remote.ask("DELETE", &format!("/teams/{name}"), &())?,
     }

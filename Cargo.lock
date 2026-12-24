@@ -1035,6 +1035,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "getrandom 0.4.4",
  "hangar-bay",
  "hangar-link",
  "hangar-proto",
@@ -1043,6 +1044,7 @@ dependencies = [
  "nix 0.32.0",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
  "tempfile",
  "tokio",

@@ -9,14 +9,15 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use hangar_link::host::{BAY, CONNECTIONS, FromHost, HOST, Join, Joined};
 use hangar_types::api::{
-    ChangeLimits, ChangePassword, ChangePerson, Code, Entry, Event, Everything, Failure, Host, LimitsOf, NewBay, NewHost, NewPerson,
-    NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search, Session, SetTemplate, SignIn, SignOut, Team,
+    BeginSignIn, ChangeLimits, ChangePassword, ChangePerson, ChangeTeam, Code, Entry, Event, Everything, Failure, FinishSignIn, GoTo, Host,
+    LimitsOf, NewBay, NewHost, NewPerson, NewSize, NewTeam, Opening, OwnedBay, PATH, Person, Rebuild, Redeem, Search, Session, SetTemplate,
+    SignIn, SignOut, Team, Ways,
 };
 use hangar_types::{Bay, Template};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -29,6 +30,7 @@ use crate::hosts::Hosts;
 use crate::hub::join;
 use crate::limits::Limits;
 use crate::listen::Client;
+use crate::oidc::{Answer, Next, RETURN};
 use crate::people::{Caller, People};
 use crate::record::Record;
 use crate::teams::Teams;
@@ -59,7 +61,9 @@ type Shared = State<Arc<App>>;
 
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
-        .route("/sign-in", post(sign_in))
+        .route("/sign-in", get(ways).post(sign_in))
+        .route("/sign-in/provider", post(begin_sign_in))
+        .route("/sign-in/provider/code", post(finish_sign_in))
         .route("/sign-in/code", post(redeem))
         .route("/sign-out", post(sign_out))
         .route("/me", get(me))
@@ -79,7 +83,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/hosts/join", post(join_host))
         .route("/hosts/{name}", delete(remove_host))
         .route("/teams", get(teams).post(add_team))
-        .route("/teams/{name}", delete(remove_team))
+        .route("/teams/{name}", patch(change_team).delete(remove_team))
         .route("/limits", get(limits).patch(change_limits))
         .route("/templates", get(templates))
         .route("/templates/{name}", put(set_template).delete(remove_template))
@@ -88,7 +92,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/all-bays/{owner}/{name}", delete(remove_any_bay))
         .route("/all-bays/{owner}/{name}/stop", post(stop_any_bay))
         .merge(for_hosts());
-    Router::new().route("/health", get(|| async { "ok" })).nest(PATH, api).fallback(unknown).with_state(app)
+    let browsers = Router::new().route(RETURN, get(return_from_provider));
+    Router::new().route("/health", get(|| async { "ok" })).merge(browsers).nest(PATH, api).fallback(unknown).with_state(app)
 }
 
 /// Only what hosts use, for those that can reach nothing else of this server.
@@ -159,6 +164,50 @@ impl FromRequestParts<Arc<App>> for From {
 
 async fn sign_in(State(app): Shared, From(address): From, Json(body): Json<SignIn>) -> Result<Json<Session>> {
     Ok(Json(app.people.sign_in(&body.name, body.password, &body.computer, &address).await?))
+}
+
+async fn ways(State(app): Shared) -> Json<Ways> {
+    Json(app.people.ways())
+}
+
+async fn begin_sign_in(State(app): Shared, From(address): From, headers: HeaderMap, Json(begin): Json<BeginSignIn>) -> Result<Json<GoTo>> {
+    let caller = match token(&headers) {
+        Ok(token) => Some(app.people.caller(token, address.clone()).await?),
+        Err(_) => None,
+    };
+    Ok(Json(GoTo { address: app.people.begin(begin, caller, &address).await? }))
+}
+
+async fn finish_sign_in(State(app): Shared, From(address): From, Json(finish): Json<FinishSignIn>) -> Result<Json<Session>> {
+    Ok(Json(app.people.finish(finish, &address).await?))
+}
+
+/// The one page that people see. The command that they ran does the rest.
+async fn return_from_provider(State(app): Shared, Query(answer): Query<Answer>) -> Response {
+    let (status, text) = match app.people.take_back(answer).await {
+        Ok(Next { port: Some(port), code, .. }) => return Redirect::to(&format!("http://127.0.0.1:{port}/?code={code}")).into_response(),
+        Ok(Next { port: None, computer, code }) => {
+            let ask = format!("On {}, <code>hangar login</code> asks for this code:", escape(&computer));
+            let warn = "Give it to nobody. If you didn't run that command yourself, close this page.";
+            (StatusCode::OK, format!("<p>{ask}</p><p><strong><code>{code}</code></strong></p><p>{warn}</p>"))
+        }
+        Err(error) => (StatusCode::BAD_REQUEST, format!("<p>{}</p>", escape(&error.text()))),
+    };
+    let page = format!(
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'><title>Hangar</title>
+<style>:root {{ color-scheme: light dark }} body {{ font: 1rem/1.5 system-ui, sans-serif; max-width: 34rem; margin: 15vh auto; padding: 0 1rem }}
+strong {{ font-size: 1.3rem }}</style><h1>Hangar</h1>{text}</html>"
+    );
+    let headers = [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"),
+    ];
+    (status, headers, Html(page)).into_response()
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 async fn redeem(State(app): Shared, From(address): From, Json(body): Json<Redeem>) -> Result<Json<Session>> {
@@ -350,7 +399,11 @@ async fn teams(State(app): Shared, _: Admin) -> Result<Json<Vec<Team>>> {
 }
 
 async fn add_team(State(app): Shared, Admin(by): Admin, Json(new): Json<NewTeam>) -> Result<Json<()>> {
-    Ok(Json(app.teams.add(&by.actor(), &new.name).await?))
+    Ok(Json(app.teams.add(&by.actor(), &new).await?))
+}
+
+async fn change_team(State(app): Shared, Admin(by): Admin, Path(name): Path<String>, Json(change): Json<ChangeTeam>) -> Result<Json<()>> {
+    Ok(Json(app.teams.follow(&by.actor(), &name, change.group.as_deref()).await?))
 }
 
 async fn remove_team(State(app): Shared, Admin(by): Admin, Path(name): Path<String>) -> Result<Json<()>> {

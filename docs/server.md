@@ -243,18 +243,30 @@ What both kinds share, of which the right to connect to someone's bay is still *
 
 ### A company's accounts
 
-**Proposed.**
+**Built,** and tried with Keycloak. Okta, Entra and Google are **to be tried**.
 
-- **Any OIDC provider:** Okta, Entra, Google, or Keycloak, which a home lab may run too. GitHub isn't one, and gets a small part of its
-  own if wanted. Someone is known by the provider's ID for them, never by their email address, which can be given to someone else.
-- **`hangar login`** opens the browser, which hands the result to a port on `localhost` (RFC 8252, with PKCE). Without a
-  browser, as over SSH, it shows a link, and the person pastes back a code. The usual way for that, typing a short code from the
-  terminal into a web page, is what much phishing now uses, and companies are advised to block it.
-- **An account is made** at the first sign-in, if the administrator allows it for that provider. To add a provider to an account that
-  is there, its owner has to be signed in. The same email address isn't enough.
-- **Leaving:** the provider is asked again every hour, so someone who left the company is out by then. SCIM can come later.
-- **Teams and administrators** can follow the provider's groups.
-- **Passwords can be turned off** for all but administrators named in the server's settings, who are for when the provider is down.
+At the provider, the server is a confidential web application that may send people back to `https://hangar.example.com/sign-in/return`.
+Its ID and secret go into the server's settings, as `HANGAR_OIDC_ISSUER`, `HANGAR_OIDC_CLIENT` and `HANGAR_OIDC_SECRET`, or `oidc` in the
+chart. A server has one provider.
+
+- **Any OIDC provider** will do: Okta, Entra, Google, or Keycloak, which a home lab may run too. GitHub isn't one, and gets a small part of
+  its own if wanted. Someone is known by the provider's ID for them, never by their name or email address, which can be given to someone
+  else.
+- **`hangar login`** opens the browser. The provider sends that to the server, and the server sends it on to a port on `localhost`, where
+  the command waits, with a code that works only for this command. Without a browser, as over SSH, the command shows a link, and the
+  person pastes the code from the page. The usual way for that, typing a short code from the terminal into a web page, is what much
+  phishing now uses, and companies are advised to block it.
+- **An account is made** at the first sign-in with `HANGAR_OIDC_ADD_PEOPLE`, for everyone whom the provider lets use the server. So with
+  Google, for example, the application has to be one for the company only. Otherwise an administrator adds a name, whose owner signs in
+  with the code and `--link`.
+- **An account that is there** is linked by its owner, who is signed in to it, with `hangar login ADDRESS --link`. The same name isn't
+  enough: until then, who has that name at the provider is turned away.
+- **Leaving:** the provider is asked again every hour, so someone who left the company is out by then. While it can't be reached, people
+  stay signed in for a day. That is also how long a session lasts with a provider that gives no refresh tokens. SCIM can come later.
+- **Teams and administrators** can follow groups, with `hangar admin team add NAME --group GROUP` and `HANGAR_OIDC_ADMINS`. A person who is
+  in the groups of several teams is in the first one by name.
+- **Passwords can be turned off** for all but those in `HANGAR_PASSWORDS_FOR`, who are for when the provider is down. The last
+  administrator with a password stays one, whatever their groups are.
 
 ## Certificates
 
@@ -348,7 +360,7 @@ Each step ends with something usable:
    is what a home lab or a small team needs.
 2. **Kubernetes. Built.** VM bays in pods, container bays in user namespaces, and a Helm chart. It is still to be tried on each of the
    three clouds.
-3. **Companies.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
+3. **Companies: built.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
 4. **Several machines.** Several can join already, and a new bay goes to the one with the most room. Moving bays and backups are missing.
 5. **Later.** The web interface, on the same API. A second factor and passkeys, several servers at once, web pages of a bay
    in the browser, SCIM, direct connections, sharing a bay.

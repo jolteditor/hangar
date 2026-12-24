@@ -10,9 +10,11 @@
 //! The last one installs the Helm chart with these values in the cluster that `kubectl` is set up for. They name the images at least.
 //! Without them, that test does nothing.
 
+mod provider;
+
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -20,6 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use provider::Provider;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -47,9 +50,11 @@ fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
+/// The container with the databases, and its port.
+static CONTAINER: OnceLock<(String, u16)> = OnceLock::new();
+
 /// A new database in a container that all tests share. It ends with this process.
 fn database() -> String {
-    static CONTAINER: OnceLock<(String, u16)> = OnceLock::new();
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let (container, port) = CONTAINER.get_or_init(|| {
         let name = format!("hangar-test-database-{}", std::process::id());
@@ -87,11 +92,25 @@ impl Server {
         Self::start_with(&[])
     }
 
+    /// One whose people have accounts at a company's provider.
+    fn start_for(provider: &Provider, options: &[&str]) -> Self {
+        // The server has to know it before.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let address = format!("http://127.0.0.1:{port}");
+        let more = provider.options();
+        let options: Vec<_> = more.iter().map(String::as_str).chain(["--address", &address]).chain(options.iter().copied()).collect();
+        Self::start_at(port, &options)
+    }
+
     fn start_with(options: &[&str]) -> Self {
+        Self::start_at(0, options)
+    }
+
+    fn start_at(port: u16, options: &[&str]) -> Self {
         let folder = tempfile::Builder::new().prefix("server-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let database = database();
         let options: Vec<_> = options.iter().map(|option| option.to_string()).collect();
-        let (child, port) = Self::run(&folder, &database, 0, &options);
+        let (child, port) = Self::run(&folder, &database, port, &options);
         Self { folder, database, options, port, child }
     }
 
@@ -111,6 +130,15 @@ impl Server {
         // It is told after that.
         thread::sleep(Duration::from_millis(100));
         (child, found)
+    }
+
+    /// Changes something in the database, as if time had passed.
+    fn change(&self, change: &str) {
+        let name = self.database.rsplit('/').next().unwrap();
+        let container = &CONTAINER.get().unwrap().0;
+        let changed =
+            Command::new("docker").args(["exec", container, "psql", "--username", "postgres", name, "--command", change]).output();
+        assert!(changed.unwrap().status.success());
     }
 
     fn end(&mut self) {
@@ -219,6 +247,17 @@ impl Person {
 
     fn sign_in(&self, name: &str, password: &str) -> Output {
         self.with_input(&["login", &self.address, "--name", "test", "--user", name], password)
+    }
+
+    /// Signs in with the company's account, in a browser that needs no further word.
+    fn sign_in_with_browser(&self, options: &[&str]) -> Output {
+        let browser = self.home.path().join("browser");
+        if !browser.exists() {
+            fs::write(&browser, "#!/bin/sh\nexec curl --silent --location --output /dev/null \"$1\"\n").unwrap();
+            fs::set_permissions(&browser, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut command = self.command(&["login", &self.address, "--name", "test"]);
+        command.args(options).env("BROWSER", browser).output().unwrap()
     }
 
     /// The names in a list that the command writes as JSON.
@@ -648,6 +687,162 @@ mod people {
         assert_eq!(admin.json(&["admin", "host", "list", "--json"])[0]["is_connected"], false);
         admin.succeed(&["admin", "host", "remove", "box"]);
         assert_eq!(admin.names(&["admin", "host", "list", "--json"]), [""; 0]);
+    }
+}
+
+mod company {
+    use super::*;
+
+    /// Whom someone is signed in as.
+    fn signed_in(person: &Person, options: &[&str]) -> String {
+        let output = person.sign_in_with_browser(options);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        person.json(&["servers", "--json"])[1]["person"].as_str().unwrap().to_owned()
+    }
+
+    fn refused(person: &Person, options: &[&str]) -> String {
+        let output = person.sign_in_with_browser(options);
+        assert!(!output.status.success());
+        text(&output.stderr)
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn people_sign_in_with_their_companys_accounts() {
+        let provider = Provider::start();
+        let server = Server::start_for(&provider, &["--oidc-add-people"]);
+        let admin = server.admin();
+        provider.is("1", "Ana.Berg@example.com", &[]);
+        let ana = server.nobody();
+        assert_eq!(signed_in(&ana, &[]), "ana-berg");
+        assert_eq!(signed_in(&server.nobody(), &[]), "ana-berg");
+        // It is the provider's ID that counts, not the name.
+        provider.is("1", "ana.miller@example.com", &[]);
+        assert_eq!(signed_in(&server.nobody(), &[]), "ana-berg");
+        provider.is("2", "ana.berg@example.org", &[]);
+        assert_eq!(signed_in(&server.nobody(), &[]), "ana-berg2");
+        provider.is("3", "root", &[]);
+        assert_eq!(signed_in(&server.nobody(), &[]), "root2");
+        assert_eq!(admin.names(&["admin", "user", "list", "--json"]), ["admin", "ana-berg", "ana-berg2", "root2"]);
+
+        // An account that isn't linked may be someone else's.
+        let ben = server.person(&admin, "ben");
+        provider.is("4", "ben", &[]);
+        assert!(refused(&server.nobody(), &[]).contains("isn't linked to Example"));
+        assert_eq!(signed_in(&ben, &["--link"]), "ben");
+        assert_eq!(signed_in(&server.nobody(), &[]), "ben");
+        assert!(server.nobody().sign_in("ben", PASSWORD).status.success());
+        // One there is for one here.
+        assert!(refused(&admin, &["--link"]).contains("You are ben here already"));
+
+        provider.refuse();
+        assert!(refused(&server.nobody(), &[]).contains("Example didn't let you sign in: You are not assigned"));
+        admin.succeed(&["admin", "user", "disable", "ben"]);
+        provider.is("4", "ben", &[]);
+        assert!(refused(&server.nobody(), &[]).contains("turned off"));
+        assert_eq!(record(&admin, &["--action", "user.link"]), ["ben user.link ben"]);
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_browser_elsewhere_shows_a_code() {
+        let provider = Provider::start();
+        let server = Server::start_for(&provider, &["--oidc-add-people"]);
+        provider.is("1", "ana", &[]);
+        // Runs the command, takes the browser where it says, and gives it a code.
+        let sign_in = |person: &Person, other_code: Option<&str>| {
+            let mut command = person.command(&["login", &server.address(), "--name", "test", "--no-browser"]);
+            let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+            let mut lines = BufReader::new(child.stderr.take().unwrap()).lines().map(Result::unwrap);
+            let address = lines.find(|line| line.trim().starts_with("http")).unwrap();
+            let page = Command::new("curl").args(["--silent", "--location", address.trim()]).output().unwrap();
+            let page = text(&page.stdout);
+            let code = page.split("<strong><code>").nth(1).unwrap().split('<').next().unwrap().to_owned();
+            writeln!(child.stdin.take().unwrap(), "{}", other_code.unwrap_or(&code)).unwrap();
+            let rest: Vec<_> = lines.collect();
+            (child.wait().unwrap().success(), rest.join("\n"), code)
+        };
+        let (is_in, _, code) = sign_in(&server.nobody(), None);
+        assert!(is_in);
+        // Used already.
+        assert!(sign_in(&server.nobody(), Some(&code)).1.contains("The code is wrong"));
+        // Good, but for another command, as it would be for someone who was talked into passing it on.
+        let (_, _, unused) = sign_in(&server.nobody(), Some("other"));
+        assert!(sign_in(&server.nobody(), Some(&unused)).1.contains("The code is wrong"));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn who_leaves_the_company_is_out() {
+        let provider = Provider::start();
+        let mut server = Server::start_for(&provider, &["--oidc-add-people", "--oidc-admins", "ops"]);
+        let admin = server.admin();
+        admin.succeed(&["admin", "team", "add", "core", "--group", "developers"]);
+        admin.succeed(&["admin", "team", "add", "guests"]);
+        let about = |name: &str| {
+            let people = admin.json(&["admin", "user", "list", "--json"]);
+            let person = people.as_array().unwrap().iter().find(|person| person["name"] == name).unwrap().clone();
+            (person["is_admin"] == true, person["team"].as_str().unwrap_or("-").to_owned())
+        };
+        let ana = server.nobody();
+        provider.is("1", "ana", &["developers", "staff"]);
+        signed_in(&ana, &[]);
+        assert_eq!(about("ana"), (false, "core".into()));
+
+        // The provider is asked after an hour.
+        let later = |server: &mut Server, time: &str| {
+            server.change(&format!("update sessions set checked = now() - interval '{time}' where checked is not null"));
+            server.start_again();
+        };
+        provider.is("1", "ana", &["ops"]);
+        later(&mut server, "2 hours");
+        wait_until("the groups are followed", || about("ana") == (true, "-".into()));
+        ana.succeed(&["admin", "user", "team", "ana", "guests"]);
+        // It gave another token to ask with. Teams without a group are for administrators to say.
+        provider.is("1", "ana", &[]);
+        later(&mut server, "2 hours");
+        wait_until("the groups are followed again", || about("ana") == (false, "guests".into()));
+
+        // Without the provider, people go on for a day.
+        provider.is_down(true);
+        later(&mut server, "20 hours");
+        thread::sleep(Duration::from_secs(1));
+        ana.succeed(&["list"]);
+        later(&mut server, "25 hours");
+        assert!(ana.fail(&["list"]).contains("your session has ended"));
+
+        provider.is_down(false);
+        signed_in(&ana, &[]);
+        provider.dismiss("1");
+        later(&mut server, "2 hours");
+        wait_until("the session has ended", || !ana.command(&["list"]).output().unwrap().status.success());
+        assert!(record(&admin, &["--action", "user.sign-out"]).contains(&"- user.sign-out ana".to_owned()));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn passwords_can_be_for_a_few() {
+        let provider = Provider::start();
+        let mut server = Server::start_for(&provider, &[]);
+        let admin = server.admin();
+        let ben = server.person(&admin, "ben");
+        server.options.extend(["--passwords-for", "admin"].map(str::to_owned));
+        server.start_again();
+        admin.succeed(&["list"]);
+        assert!(ben.fail(&["list"]).contains("not signed in"));
+        assert!(text(&ben.sign_in("ben", PASSWORD).stderr).contains("Most people sign in with Example"));
+
+        // Only who was added gets in, with the code.
+        provider.is("1", "someone", &[]);
+        assert!(refused(&server.nobody(), &[]).contains("You have no account here"));
+        let added = admin.succeed(&["admin", "user", "add", "cleo"]);
+        assert!(added.contains("--link"));
+        assert!(!added.contains("password"));
+        let cleo = server.nobody();
+        assert!(text(&cleo.with_input(&["login", &server.address(), "--code", &code(&added)], PASSWORD).stderr).contains("--link"));
+        assert_eq!(signed_in(&cleo, &["--link", "--code", &code(&added)]), "cleo");
+        assert!(refused(&server.nobody(), &["--link", "--code", &code(&added)]).contains("was used already"));
+        assert_eq!(signed_in(&server.nobody(), &[]), "cleo");
     }
 }
 

@@ -59,6 +59,34 @@ spec:
             - name: HANGAR_REGISTRIES
               value: /registries/.dockerconfigjson
             {{- end }}
+            {{- with .Values.oidc }}
+            {{- if .issuer }}
+            - name: HANGAR_OIDC_ISSUER
+              value: {{ .issuer | quote }}
+            - name: HANGAR_OIDC_CLIENT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set oidc.secret, with the ID and the secret that the provider gave this server" .secret }}
+                  key: id
+            - name: HANGAR_OIDC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secret }}
+                  key: secret
+            - name: HANGAR_OIDC_NAME
+              value: {{ .name | quote }}
+            - name: HANGAR_OIDC_SCOPES
+              value: {{ join " " .scopes | quote }}
+            - name: HANGAR_OIDC_ADD_PEOPLE
+              value: {{ .addPeople | quote }}
+            - name: HANGAR_OIDC_GROUPS
+              value: {{ .groups | quote }}
+            - name: HANGAR_OIDC_ADMINS
+              value: {{ .admins | quote }}
+            {{- end }}
+            {{- end }}
+            - name: HANGAR_PASSWORDS_FOR
+              value: {{ join "," .Values.passwordsFor | quote }}
             {{- if .Values.ingress.enabled }}
             - name: HANGAR_PROXY
               value: "true"
