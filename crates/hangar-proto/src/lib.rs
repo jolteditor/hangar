@@ -110,6 +110,8 @@ pub enum Request {
     Environments,
     /// Answers with the environments, and again each time that something about them changes, until the connection ends.
     WatchEnvironments,
+    /// Answers every second or so with what the bay and its environments use, until the connection ends.
+    WatchUsage,
     CreateEnvironment {
         name: String,
         folder: String,
@@ -158,6 +160,17 @@ pub struct EnvironmentInfo {
     pub limits: Limits,
 }
 
+/// What something uses of the computer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Usage {
+    /// How many processors' time it took of late: 1.5 is one and a half.
+    pub processors: f64,
+    /// In bytes, without what is only kept of files in case they are read again.
+    pub memory: u64,
+    /// In bytes. For an environment, this is what removing it would free. None until it is added up, which can take a while.
+    pub disk: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentStatus {
@@ -204,6 +217,10 @@ pub enum Reply {
     },
     Terminals(Vec<TerminalInfo>),
     Environments(Vec<EnvironmentInfo>),
+    Usage {
+        bay: Usage,
+        environments: Vec<(EnvironmentInfo, Usage)>,
+    },
     /// Not the answer yet: what is being done, for the person who waits.
     Progress(String),
     Done,

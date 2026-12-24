@@ -27,6 +27,8 @@ mod program;
 mod serve;
 #[cfg(target_os = "linux")]
 mod terminal;
+#[cfg(target_os = "linux")]
+mod usage;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {

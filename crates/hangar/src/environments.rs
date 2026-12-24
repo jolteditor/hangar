@@ -7,7 +7,7 @@ use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use hangar_bay::{Bays, Size, Status, Type};
+use hangar_bay::{Bays, Follow, Size, Status, Type};
 use hangar_proto::{Change, EnvironmentInfo, EnvironmentStatus, Limits, Reply, Request, Run};
 use serde::Serialize;
 
@@ -154,8 +154,11 @@ pub fn run(command: Command) -> Result<ExitCode> {
             change(&bays, &place, Request::CreateEnvironment { name, folder })?;
         }
         Command::List { watch: true, .. } => {
-            watch(&bays, true, |found| {
-                Ok(found.into_iter().flat_map(|bay| listed(bay.settings.name, bay.environments)).collect::<Vec<_>>())
+            watch(&bays, Follow::Environments, |found| {
+                Ok(found
+                    .into_iter()
+                    .flat_map(|bay| listed(bay.settings.name, bay.environments.into_iter().map(|(environment, _)| environment).collect()))
+                    .collect::<Vec<_>>())
             })?;
         }
         Command::List { json, .. } => list(&bays, json)?,

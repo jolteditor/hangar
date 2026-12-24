@@ -17,7 +17,7 @@ use nix::sys::signal::Signal as SystemSignal;
 
 use crate::enter::Launch;
 use crate::program::{self, exit_code, read_output};
-use crate::{environment, machine, terminal};
+use crate::{environment, machine, terminal, usage};
 
 /// How long a program has to end by itself once the connection is gone.
 const TIME_TO_END: Duration = Duration::from_secs(5);
@@ -58,6 +58,7 @@ pub fn serve() -> Result<()> {
         Request::WatchEnvironments => {
             environment::watch(input.into_inner(), |environments| reply(&output, Reply::Environments(environments)))
         }
+        Request::WatchUsage => usage::watch(input.into_inner(), |bay, environments| reply(&output, Reply::Usage { bay, environments })),
         Request::CreateEnvironment { name, folder } => {
             environment::create(&name, &folder, &mut progress(&output))?;
             reply(&output, Reply::Done)

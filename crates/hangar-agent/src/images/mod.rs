@@ -13,6 +13,7 @@ mod service;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,6 +78,22 @@ fn ask(request: &str) -> Result<()> {
         "ok" => Ok(()),
         error => bail!("The store of Docker's images: {error}"),
     }
+}
+
+/// The files and folders that only one environment uses, by the environment's name.
+pub fn of_one_environment() -> Result<HashMap<String, Vec<PathBuf>>> {
+    let folder = Path::new(FOLDER);
+    let mut found = layers::of_one_environment(&folder.join("unpacked"))?;
+    for part in ["environments", "unfinished"] {
+        for environment in fs::read_dir(folder.join("downloads").join(part))? {
+            let environment = environment?;
+            let files = fs::read_dir(environment.path())?.flatten();
+            // Those of others have further links. See `downloads`.
+            let own = files.filter(|file| part == "unfinished" || file.metadata().is_ok_and(|file| file.nlink() == 2));
+            found.entry(environment.file_name().to_string_lossy().into_owned()).or_default().extend(own.map(|file| file.path()));
+        }
+    }
+    Ok(found)
 }
 
 /// What serves each environment.

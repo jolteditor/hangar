@@ -44,7 +44,7 @@ use crate::program::Group;
 const KEPT: &str = "/var/lib/hangar/environments";
 
 /// Where the bay's data is mounted, until it shuts down.
-const DATA: &str = "/var/lib/hangar";
+pub const DATA: &str = "/var/lib/hangar";
 
 const RUNNING: &str = "/run/hangar/environments";
 const OWN: &str = "/run/hangar/environment";
@@ -367,7 +367,7 @@ fn docker(name: &str) -> String {
     format!("hangar-docker-{}", in_units(name))
 }
 
-fn group_of_slice(name: &str) -> PathBuf {
+pub fn group_of_slice(name: &str) -> PathBuf {
     Path::new("/sys/fs/cgroup/hangar.slice/hangar-env.slice").join(slice(name))
 }
 
@@ -375,7 +375,7 @@ fn programs(name: &str) -> PathBuf {
     group_of_slice(name).join(holder(name)).join("programs")
 }
 
-fn kept(name: &str) -> PathBuf {
+pub fn kept(name: &str) -> PathBuf {
     Path::new(KEPT).join(name)
 }
 

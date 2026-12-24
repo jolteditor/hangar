@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use vm::Machines;
 pub use vm::machine;
-pub use watch::Found;
+pub use watch::{Follow, Found};
 
 /// What a bay is made of.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -39,6 +39,7 @@ hangar forward api 3000             # its port 3000, on this computer
 hangar list
 hangar limit api --memory 8G --cpus 4
 hangar freeze api                   # also: thaw, stop, start, remove, terminals, close
+hangar stats                        # what bays and environments use
 
 hangar bay create work --type vm    # or container, which has to be said; --from ubuntu or rocky
 hangar bay list                     # also: start, stop, resize, rebuild, remove
@@ -247,12 +248,14 @@ is to offer environments as places to work in. That is Jolt's work.
 Whether a coding agent works or waits for an answer, cloning repositories, and showing a desktop are for the
 editor, which can run a helper of its own in the environment.
 
-**Built.** Such a program runs the `hangar` command, and needs three things of it:
+**Built.** Such a program runs the `hangar` command, and needs these things of it:
 
 - `hangar list --json`, and `--json` on every command that reports something. Its format is stable.
 - `hangar list --json --watch`, which keeps running and writes the whole list again, on a line of its own, after
   each change, so that nobody has to ask again and again. `hangar bay list` can do so too. Neither starts a bay, and
   both end once nobody reads them.
+- `hangar stats --json`, with `--watch` too, for what bays and environments use. It is a command of its own as that
+  changes all the time, and `list` tells only of what someone did.
 - `hangar run ENV -- PROGRAM`, which passes standard input, output and the exit code through untouched
   and adds nothing of its own. An editor can start its own remote helper this way, and do files, git and
   language servers through it.
@@ -300,7 +303,7 @@ Each step ends with something usable:
 4. **Following changes.** Built. `hangar list --watch`.
 5. **Changing a VM's size.** Built. `hangar bay resize`.
 6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
-7. **Resource use.** What each bay and environment takes of processors, memory and disk.
+7. **Resource use.** Built. `hangar stats`: what each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Some of the computer's folders in a bay.
 9. **Windows.**
 

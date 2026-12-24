@@ -393,6 +393,30 @@ fn delete(folder: PathBuf) {
     }
 }
 
+/// The folders of the layers that only one environment uses, by the environment's name. It reads what the service keeps.
+pub fn of_one_environment(folder: &Path) -> Result<HashMap<String, Vec<PathBuf>>> {
+    let mut users: HashMap<u64, HashSet<String>> = HashMap::new();
+    for environment in fs::read_dir(folder.join("snapshots"))? {
+        let environment = environment?;
+        for file in fs::read_dir(environment.path())? {
+            // It may be removed just now, or be written.
+            let Some(snapshot) = fs::read(file?.path()).ok().and_then(|text| serde_json::from_slice::<Snapshot>(&text).ok()) else {
+                continue;
+            };
+            if let Some(layer) = snapshot.layer {
+                users.entry(layer).or_default().insert(environment.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut found: HashMap<_, Vec<_>> = HashMap::new();
+    for (layer, users) in users {
+        if users.len() == 1 {
+            found.entry(users.into_iter().next().unwrap_or_default()).or_default().push(folder.join("layers").join(layer.to_string()));
+        }
+    }
+    Ok(found)
+}
+
 fn now() -> std::time::Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }

@@ -57,6 +57,7 @@ for_both_types! {
     a_vm_can_have_another_size
     a_rebuilt_bay_has_a_new_system_and_its_data
     a_bay_keeps_its_system_if_there_is_no_new_one
+    stats_tell_what_is_used
 }
 
 /// A bay that is removed at the end of the test.
@@ -898,4 +899,43 @@ fn a_bay_keeps_its_system_if_there_is_no_new_one(bay_type: &'static str) {
         fails(&image, "The bay keeps the system that it had");
         assert!(Command::new("docker").args(["image", "rm", &image]).status().unwrap().success());
     }
+}
+
+fn stats_tell_what_is_used(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    for name in ["one", "two"] {
+        made.change(&["create", name]);
+        // Both have it, so removing one of them would free nothing of it.
+        made.read_in(name, "docker pull -q busybox:1.37");
+    }
+    made.read_in("one", "docker run --name writer busybox:1.37 dd if=/dev/urandom of=/big bs=1M count=50");
+    let work = "$x = 'x'; $x x= 200_000_000; print qq(ready\\n); $| = 1; print qq(\\n); 1 while 1";
+    let mut working = made.environments(&["run", "one", "--", "perl", "-e", work]).stdout(Stdio::piped()).spawn().unwrap();
+    BufReader::new(working.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
+
+    let stats = || -> serde_json::Value {
+        let output = made.environments(&["stats", "--json"]).output().unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let bays: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        bays[0].clone()
+    };
+    let megabytes = |usage: &serde_json::Value, of: &str| usage[of].as_u64().unwrap() >> 20;
+    let bay = stats();
+    let [one, two] = [0, 1].map(|index| &bay["environments"][index]["usage"]);
+    let processors = |usage: &serde_json::Value| usage["processors"].as_f64().unwrap();
+    assert!((0.5..1.5).contains(&processors(one)) && processors(two) < 0.3 && processors(&bay["usage"]) > processors(one) * 0.9, "{bay}");
+    let (of_one, of_two) = (megabytes(one, "memory"), megabytes(two, "memory"));
+    assert!((190..700).contains(&of_one) && of_two < 150 && megabytes(&bay["usage"], "memory") > of_one, "{bay}");
+    assert!((50..60).contains(&megabytes(one, "disk")) && megabytes(two, "disk") < 3, "{bay}");
+    assert!((300..2000).contains(&megabytes(&bay["usage"], "disk")), "{bay}");
+
+    // It goes on telling, until the bay stops.
+    let telling = Watch::start(made.environments(&["stats", "--json", "--watch"]));
+    assert!(telling.next().contains(r#""usage":{"#));
+    assert_ne!(telling.next(), telling.next());
+    made.succeed(&["stop", &made.name]);
+    wait_until("the end of the numbers", || telling.next().contains(r#""usage":null"#));
+    let bay = stats();
+    assert!(bay["status"] == "stopped" && bay["usage"].is_null() && bay["environments"][1]["usage"].is_null(), "{bay}");
+    working.wait().unwrap();
 }

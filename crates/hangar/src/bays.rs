@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use hangar_bay::{Bays, Connection, Found, Settings, Size, Status, Type};
+use hangar_bay::{Bays, Connection, Follow, Found, Settings, Size, Status, Type};
 use hangar_proto::{Reply, Request, Run, TerminalInfo};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde::Serialize;
@@ -148,7 +148,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
             bays.create(&name, bay_type, &from, Size { memory, processors: cpus }, &mut progress)?;
         }
         Command::List { watch: true, .. } => {
-            watch(&bays, false, |found| found.into_iter().map(|bay| listed(bay.settings, bay.status)).collect::<Result<Vec<_>>>())?;
+            watch(&bays, Follow::Bays, |found| found.into_iter().map(|bay| listed(bay.settings, bay.status)).collect::<Result<Vec<_>>>())?;
         }
         Command::List { json, .. } => list(bays.list()?, json)?,
         Command::Resize { name, memory, cpus } => {
@@ -240,10 +240,10 @@ fn listed(Settings { name, bay_type, template, created, size, .. }: Settings, st
 }
 
 /// Writes what `list` makes of the bays, and again each time that it is something else, until nobody reads it.
-pub fn watch<T: Serialize>(bays: &Bays, with_environments: bool, list: impl Fn(Vec<Found>) -> Result<T>) -> Result<()> {
+pub fn watch<T: Serialize>(bays: &Bays, follow: Follow, list: impl Fn(Vec<Found>) -> Result<T>) -> Result<()> {
     let mut output = std::io::stdout().lock();
     let mut last = String::new();
-    bays.watch(with_environments, |found| {
+    bays.watch(follow, |found| {
         let line = serde_json::to_string(&list(found)?)? + "\n";
         if line != last {
             match output.write_all(line.as_bytes()).and_then(|()| output.flush()) {
