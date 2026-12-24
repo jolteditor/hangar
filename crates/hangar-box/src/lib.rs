@@ -145,7 +145,7 @@ impl Boxes {
         }
         let names: Vec<_> = self.all()?.into_iter().map(|settings| settings.name).collect();
         match names.as_slice() {
-            [] => bail!("There is no box yet. Make one with: hangar box create NAME"),
+            [] => bail!("There is no box yet. Make one with: hangar box create NAME --type container"),
             [name] => Ok(name.clone()),
             _ => bail!("Say which box: {}", names.join(", ")),
         }

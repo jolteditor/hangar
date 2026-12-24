@@ -26,7 +26,7 @@ cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # Hangar's part
 cargo build
 alias hangar="$PWD/target/debug/hangar"
 
-hangar box create work                    # a Linux system for environments: Ubuntu, or --from rocky
+hangar box create work --type container   # a Linux system for environments: Ubuntu, or --from rocky
 hangar create api --dir src/api           # an environment in it, for this folder in the box
 hangar shell api                          # a terminal, which outlives its window
 hangar run api -- docker run -d -p 3000:80 nginx

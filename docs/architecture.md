@@ -39,7 +39,7 @@ hangar list
 hangar limit api --memory 8G --cpus 4
 hangar freeze api                   # also: thaw, stop, start, remove, terminals, close
 
-hangar box create work --from ubuntu --type vm
+hangar box create work --type vm    # or container, which has to be said; --from ubuntu or rocky
 hangar box list                     # also: start, stop, rebuild, remove
 hangar box shell work               # a terminal in the box itself; also: run, terminals, close
 
@@ -51,7 +51,8 @@ one that is frozen. **Built:** all but `rebuild`, VMs and `--host`.
 
 ## Boxes
 
-**Decided:** a box is a VM-like Linux system holding many environments. The person chooses its type.
+**Decided:** a box is a VM-like Linux system holding many environments. The person chooses its type
+when making it. There is no default, and Hangar never takes the other type by itself.
 
 | | VM (libkrun 2) | Container |
 |---|---|---|
@@ -63,8 +64,6 @@ one that is frozen. **Built:** all but `rebuild`, VMs and `--host`.
 
 **Proposed:**
 
-- The VM is the default. Hangar never falls back to a container by itself: it says why and asks.
-- The type is set when the box is made.
 - A box doesn't see the host's files, except folders shared with it.
 
 **Built:** the person's user in the box has their name and user ID, and `sudo` without a password.
@@ -241,7 +240,7 @@ Each step ends with something usable:
 
 1. **A box and a shell.** Built.
 2. **Environments.** Built.
-3. **VM boxes.** libkrun on a Mac, then Linux. They become the default.
+3. **VM boxes.** libkrun on a Mac, then Linux.
 4. **Other computers.** `--host`, and installing Hangar there.
 5. **Windows.**
 

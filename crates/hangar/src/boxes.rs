@@ -20,7 +20,8 @@ pub enum Command {
         /// What to make it from: `ubuntu`, `rocky`, or an OCI image with systemd
         #[arg(long, default_value = "ubuntu", value_name = "TEMPLATE")]
         from: String,
-        #[arg(long = "type", value_enum, default_value_t = BoxType::Container)]
+        /// What it is, which can't be changed later
+        #[arg(long = "type", value_enum)]
         box_type: BoxType,
     },
     /// List the boxes

@@ -206,14 +206,14 @@ fn change_to(boxes: &Boxes, named: Named, change_to: Change) -> Result<()> {
 
 fn offer_box(boxes: &Boxes) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        bail!("There is no box yet, which holds environments. Make one with: hangar box create {FIRST_BOX}");
+        bail!("There is no box yet, which holds environments. Make one with: hangar box create {FIRST_BOX} --type container");
     }
-    eprint!("There is no box yet, which holds environments. Make one with Ubuntu? [Y/n] ");
+    eprint!("There is no box yet, which holds environments. Make one with Ubuntu, as a container? [Y/n] ");
     std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     if !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes") {
-        bail!("To choose for yourself, use: hangar box create");
+        bail!("To choose for yourself, use: hangar box create --help");
     }
     boxes.create(FIRST_BOX, Type::Container, "ubuntu", &mut progress)
 }

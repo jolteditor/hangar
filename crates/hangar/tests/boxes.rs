@@ -36,7 +36,7 @@ impl TestBox {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let made = Self { name, home: TempDir::new().unwrap(), program: env!("CARGO_BIN_EXE_hangar").into() };
-        let output = made.hangar(&["create", &made.name, "--from", template]).output().unwrap();
+        let output = made.hangar(&["create", &made.name, "--type", "container", "--from", template]).output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
         made
     }
@@ -404,7 +404,7 @@ fn an_image_that_cannot_start_is_refused() {
         Command::new(env!("CARGO_BIN_EXE_hangar")).env("HANGAR_HOME", home.path()).arg("box").args(arguments).output().unwrap()
     };
     let name = format!("test-{}-refused", std::process::id());
-    let output = hangar(&["create", &name, "--from", "ubuntu:26.04"]);
+    let output = hangar(&["create", &name, "--type", "container", "--from", "ubuntu:26.04"]);
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("it has no "), "{}", text(&output.stderr));
     assert_eq!(text(&hangar(&["list", "--json"]).stdout).trim(), "[]");
@@ -612,6 +612,6 @@ fn mistakes_are_explained() {
     assert!(error(&["run", "--", "true"], home.path()).contains("hangar box create"));
     assert!(error(&["start", "none"], home.path()).contains("no box named none"));
     assert!(error(&["start", "../none"], home.path()).contains("A box's name"));
-    assert!(error(&["create", "Capital"], home.path()).contains("A box's name"));
-    assert!(error(&["create", "work"], home.path()).contains("Docker isn't installed"));
+    assert!(error(&["create", "Capital", "--type", "container"], home.path()).contains("A box's name"));
+    assert!(error(&["create", "work", "--type", "container"], home.path()).contains("Docker isn't installed"));
 }
