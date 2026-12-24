@@ -16,12 +16,12 @@ command, and editors do too. It is for companies, and as much for a small team o
 - **The bay, its environments, the agent and its protocol stay as they are.**
 - **VM bays are the usual type**, in Kubernetes as well. They run in a pod without any privileges, which has been tried.
 - **Accounts are Hangar's own, or the company's** (OIDC), or both.
-- **It can be small:** one machine, without a database to run, a domain name or a sign-in provider.
+- **It can be small:** a Compose file with the server and its Postgres, and one machine for bays, which can be the same.
 
 ```
  hangar, editor ──HTTPS──▶ hangar-server ◀──HTTPS── host: a machine ── bay, bay, bay
                             │   │        ◀──HTTPS── host: a pod ────── bay
-          company's sign-in ┘   └ database
+          company's sign-in ┘   └ Postgres
 ```
 
 ## Using it
@@ -46,8 +46,8 @@ Until there is a web interface, administrators use the command as well: `hangar 
 
 ### The server
 
-One program, and the only one that uses the database. That is a file of its own (SQLite), so there is nothing else to install. All
-that uses it is behind one module, for Postgres to be added when several servers are to run at once. The server has:
+One program, and the only one that uses the database. **Decided:** that is Postgres, for everyone. There is a Compose file with both,
+and a Helm chart for Kubernetes. Whoever runs a server instead of using `ssh` can run that. The server has:
 
 - **An API** over HTTPS, `/api/v1`, for the command now and a web interface later. Unlike the agent's protocol, it is
   versioned, and may only gain things, as people update when they like.
@@ -168,10 +168,9 @@ What both kinds share:
 
 ## Certificates
 
-The command sends passwords and sessions, so it uses HTTPS. The certificate is the administrator's own, or that of a proxy before the
-server, such as Caddy. For a server without a domain name, as in a home lab, it makes its own at the first start. The command then
-shows its fingerprint at the first `hangar login`, to compare with what the server printed, and remembers it, as `ssh` does. The token
-for a host has the fingerprint in it.
+The command sends passwords and sessions, so it uses HTTPS. The certificate is for the administrator to provide: as files, or by a proxy
+before the server, such as Caddy. The command and hosts trust what their system trusts, so a company or a home lab can use an
+authority of its own. Without HTTPS, `hangar login` refuses unless told otherwise, as for a network that is encrypted already.
 
 ## What larger set-ups need besides
 
@@ -195,7 +194,7 @@ for a host has the fingerprint in it.
 | Reaching bays | Through the server | **WireGuard** as in Coder, or **iroh**: direct and quicker, but they need UDP, and a relay for where that is blocked. Can be added for speed |
 | | | **`kubectl exec`**: only for Kubernetes, and all goes through its API server |
 | | | **SSH to the server**: needs keys or certificates, and an SSH port. Not needed when `hangar` signs in itself |
-| Database | SQLite, later Postgres as well | **Postgres only**: one kind of database to look after, but one more program to run for everyone. A second server is of little use at first, as bays and terminals outlive a restart of the only one |
+| Database | Postgres | **SQLite** for small set-ups: one program less for them, but two databases to write and test for, and a move to the other when a set-up grows |
 | Own accounts | In the server | **A provider that comes with it**, such as Keycloak or Dex: all sign-ins would work alike, but it is a second server to run and secure |
 | Pods or VMs from the cloud's own API | Neither | v1 found one cloud VM per environment slow and wasteful. Kubernetes can add nodes itself |
 
@@ -208,12 +207,12 @@ Kubernetes has had by default since 1.33.
 
 Each step ends with something usable:
 
-1. **One machine.** The server with Hangar's own accounts, `hangar login`, and VM bays on a host beside it, confined and kept apart. This
+1. **One machine.** The server and its Compose file, Hangar's own accounts, `hangar login`, and VM bays on a host beside it, confined and kept apart. This
    is what a home lab or a small team needs.
 2. **Kubernetes.** VM bays in pods and a Helm chart, then container bays in user namespaces. Tried on each of the three clouds.
 3. **Companies.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
 4. **Several machines.** Placement and backups.
-5. **Later.** The web interface, on the same API. A second factor and passkeys, several servers at once with Postgres, web pages of a bay
+5. **Later.** The web interface, on the same API. A second factor and passkeys, several servers at once, web pages of a bay
    in the browser, SCIM, direct connections, sharing a bay.
 
 **Decided:** Kubernetes comes before several machines.
