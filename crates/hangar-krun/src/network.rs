@@ -1,6 +1,8 @@
 //! The machine's network: `gvproxy`, which makes the machine's connections with this computer's own.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -17,6 +19,7 @@ pub const HARDWARE_ADDRESS: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
 
 const CONFIGURATION: &str = "network.yaml";
 const LOG: &str = "network.log";
+const TOKEN: &str = "network.token";
 
 const TIME_TO_START: Duration = Duration::from_secs(10);
 
@@ -40,11 +43,27 @@ pub fn start(program: &Path, folder: &Path) -> Result<()> {
 "
     );
     fs::write(CONFIGURATION, configuration)?;
+    // The gateway takes requests from the machine, such as to open ports on this computer. It needs a token for that, which nobody
+    // is told.
+    let _ = fs::remove_file(TOKEN);
+    let mut token = [0; 32];
+    File::open("/dev/urandom")?.read_exact(&mut token)?;
+    let token: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
+    File::options().write(true).create_new(true).mode(0o600).open(TOKEN)?.write_all(token.as_bytes())?;
     let mut shell = Command::new("/bin/sh")
         // The shell's input ends with this process.
         .args(["-c", r#""$@" & read -r _; kill $! 2> /dev/null"#, "sh"])
         .arg(program)
-        .args(["-config", CONFIGURATION, "-listen-vfkit", &format!("unixgram://{}/{SOCKET}", folder.display()), "-log-file", LOG])
+        .args([
+            "-config",
+            CONFIGURATION,
+            "-listen-vfkit",
+            &format!("unixgram://{}/{SOCKET}", folder.display()),
+            "-log-file",
+            LOG,
+            "-api-token-file",
+            TOKEN,
+        ])
         .stdin(Stdio::piped())
         .spawn()
         .context("Couldn't run /bin/sh")?;

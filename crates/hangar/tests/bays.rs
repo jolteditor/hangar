@@ -367,6 +367,11 @@ fn a_bay_is_a_whole_system(bay_type: &'static str) {
         let user = made.read("id -un");
         assert_eq!(made.read("pwd"), format!("/home/{user}"));
         assert_eq!(made.read("stat -c %U ~"), user);
+        if bay_type == "vm" {
+            // The router of its network could open ports on this computer, but not for a bay.
+            let ask = "exec 3<> /dev/tcp/192.168.127.1/80; printf 'GET /services/forwarder/all HTTP/1.0\\r\\n\\r\\n' >&3; head -1 <&3";
+            assert!(made.read(ask).contains("401"), "{template}");
+        }
     }
 }
 
