@@ -101,8 +101,8 @@ What they still share:
 
 - **Ports:** `hangar forward` listens on the computer's `localhost`, so a port is one person's at a time, and anyone on
   the computer can connect to it.
-- **Memory and processors:** a VM takes up to half of the memory unless `--memory` says otherwise, and a container has
-  no limit. Several busy bays can use up what there is.
+- **Memory, processors and disk:** a VM takes up to half of the memory unless `--memory` says otherwise, and as much disk as it wants
+  unless `--disk` does. A container has no limit. Several busy bays can use up what there is.
 - **Watching files:** Linux lets all container bays together have 128 watchers unless
   `fs.inotify.max_user_instances` is raised, which is enough for about 16. VMs have their own.
 - **Docker:** whoever may use it is as good as `root`, and can get into everyone's container bays. People who are to be
@@ -298,8 +298,8 @@ a Hangar of its own inside could be of another version than the one that has the
 
 ## A shared server
 
-A server that people sign in to, for companies, teams and home labs. It gives them bays on its machines, which is **built**, or in
-Kubernetes, where each bay is to be a pod. The bay, the agent and the protocol are the same; the server is another way to reach
+A server that people sign in to, for companies, teams and home labs. It gives them bays on its machines, or in
+Kubernetes, where each bay is a pod. Both are **built**. The bay, the agent and the protocol are the same; the server is another way to reach
 them. [`server.md`](server.md) has the design.
 
 ## Crates
@@ -313,7 +313,7 @@ them. [`server.md`](server.md) has the design.
 | `hangar-krun` | The process that runs a VM bay, with libkrun |
 | `hangar-link` | How the command and hosts reach a server |
 | `hangar-server` | The server: accounts, whose bay is where, and passing on connections |
-| `hangar-host` | Runs a server's bays on a machine, each confined |
+| `hangar-host` | Runs a server's bays on a machine, each confined, and the one bay of a pod |
 | `hangar` | The command |
 
 ## libkrun
@@ -342,7 +342,7 @@ Each step ends with something usable:
 6. **Rebuilding a bay.** Built. `hangar bay rebuild`: a new system with the same data.
 7. **Resource use.** Built. `hangar stats`: what each bay and environment takes of processors, memory and disk.
 8. **Shared folders.** Built. `hangar bay share`: some of the computer's folders in a bay.
-9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first is built.
+9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first two are built.
 10. **Windows.**
 
 Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused

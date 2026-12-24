@@ -1,7 +1,7 @@
 # A shared server
 
-The first of its [steps](#order-of-work) is **built**: a server for VM bays on plain machines. Everything else is **proposed**, except
-what is marked as **decided**. This adds to [the architecture](architecture.md), whose words it uses.
+The first two of its [steps](#order-of-work) are **built**: a server for bays on plain machines, and in a Kubernetes cluster. Everything
+else is **proposed**, except what is marked as **decided**. This adds to [the architecture](architecture.md), whose words it uses.
 
 People sign in to a server, and get bays on its machines or in a Kubernetes cluster. They use them with the same `hangar`
 command, and editors do too. It is for companies, and as much for a small team or a home lab.
@@ -12,9 +12,10 @@ command, and editors do too. It is for companies, and as much for a small team o
 
 - **`hangar-server`** knows who people are, what they may do, and where each bay is. It passes connections on.
 - **Each bay has a host process of its own**, which dials out to the server. On a plain machine, a service makes room for them. In
-  Kubernetes, a pod is to run the same process. The server sees no difference, besides who makes it.
+  Kubernetes, a pod runs the same process. The server sees no difference, besides that it makes the pod itself.
 - **The bay, its environments, the agent and its protocol stay as they are.**
-- **Its bays are VMs**, in Kubernetes as well. They run in a pod without any privileges, which has been tried.
+- **Its bays are VMs**, in Kubernetes as well, where they run in a pod without any privileges. A cluster can also have container bays, for
+  nodes without `/dev/kvm`.
 - **Accounts are Hangar's own, or the company's** (OIDC), or both.
 - **It can be small:** a Compose file with the server and its Postgres, and one machine for bays, which can be the same.
 
@@ -66,6 +67,8 @@ Until there is a web interface, administrators use the command as well: `hangar 
 4. [`deploy/hangar-host.service`](../deploy/hangar-host.service) goes to `/etc/systemd/system`, and is enabled there.
 5. **People:** `hangar admin user add NAME` prints a code to pass on, with which its owner signs in.
 
+In a Kubernetes cluster, [a chart](#setting-up-a-cluster) does all of this but the last step.
+
 To try Hangar on a computer without all that, `hangar-host run --unconfined --data FOLDER` runs bays as whoever starts it, on a Mac too.
 They end with it.
 
@@ -74,7 +77,7 @@ They end with it.
 ### The server
 
 **Built.** One program, and the only one that uses the database. **Decided:** that is Postgres, for everyone. There is a Compose file with both,
-and there is to be a Helm chart for Kubernetes. Whoever runs a server instead of using `ssh` can run that. The server has:
+and a Helm chart for Kubernetes. Whoever runs a server instead of using `ssh` can run that. The server has:
 
 - **An API** over HTTPS, `/api/v1`, for the command now and a web interface later. Unlike the agent's protocol, it is
   versioned, and may only gain things, as people update when they like.
@@ -107,7 +110,8 @@ command and hosts don't use a proxy that `HTTPS_PROXY` names.
 a unit of its own. Then it has no part in it. Bays go on when it ends or is replaced, and take a new version when they next stop.
 
 - **Placement:** the machine with the most memory that isn't promised to a bay. The bay stays there, as its disks do.
-- **Size:** 4 GB of memory and 4 processors unless the person says otherwise, and at most half of the machine's memory.
+- **Size:** 4 GB of memory, 4 processors and 100 GB of disk unless the person says otherwise, and at most half of the machine's memory and
+  disk. A bay takes only what it uses of its memory and disk, so the machine can promise more than it has.
 - **Confinement:** libkrun says that a VM's process is to be confined by the system, as a guest that breaks out has what the
   process has. So it has a user without privileges that only this bay has, and besides:
   - It sees its own folder and the templates, no other bay's, and no home. It can change only its own.
@@ -123,8 +127,9 @@ a unit of its own. Then it has no part in it. Bays go on when it ends or is repl
 
 ## Kubernetes
 
-**Proposed.** The server makes, for each bay, a **StatefulSet** of one pod and a **volume**. Stopping a bay sets it to none, and keeps the
-volume. It needs a role in one namespace, and no resource types of its own, so no rights over the cluster.
+**Built.** The server makes, for each bay, a **StatefulSet** of one pod, a **volume** and a secret with the bay's token. Stopping a bay
+sets the pods to none, and keeps the volume. The server needs a role in one namespace, and no resource types of its own, so no rights
+over the cluster.
 
 | | VM bay | Container bay |
 |---|---|---|
@@ -132,23 +137,65 @@ volume. It needs a role in one namespace, and no resource types of its own, so n
 | Pod Security Standard | `restricted`, the strictest | `privileged`, by name: it adds capabilities, though they count only in the pod |
 | Shares the node's kernel | No | Yes |
 | Needs on nodes | `/dev/kvm`, handed out by a device plugin | Kubernetes 1.33, containerd 2.1 with `cgroup_writable` for a runtime class |
-| Needs in Hangar | Nothing | Two small changes in the agent |
-| **Tried** (k3s 1.37, arm64) | Yes, Docker included | Yes, Docker included, with those two changes |
+| In the chart | `bays.types: [vm]`, as it is by default | `bays.types: [container]`, or both |
 
-The pod runs `hangar-host` for its bay, as a plain machine does. The token is the pod's own from Kubernetes, which the server can
-verify, so there is none to hand out.
+- **The pod** runs `hangar-host` for its bay, as a plain machine does. For a container, there is no Docker that it could ask, so it makes
+  that itself, within the pod: with namespaces, a control group with the bay's limits, and folders on the volume as its system and
+  data. If the node ignored `hostUsers`, the pod would be the node's `root`. It checks that first, and then runs nothing.
+- **Hosts connect to a port of their own,** which offers nothing for people. The server makes its certificate itself, and gives it to pods.
+- **Templates** are prepared by one pod for each type, and bays get them through the server. Bays never get one from another bay: who has
+  broken out of theirs could change what others start from. If that pod isn't there, a bay prepares its own.
+- **Stopping:** a bay that was shut down from inside keeps its pod for 5 minutes, as it starts sooner with one.
+- **When a pod doesn't start,** the person who waits is told why, in the words of Kubernetes: that no node has room, or an image is missing.
 
 What follows from a pod per bay:
 
-- **Moving:** a pod can't move while it runs. When a node is drained or updated, its bays stop properly and start elsewhere,
-  in seconds, with their files but without what ran in them. People have to be told before.
-- **New versions** of what is in the pod come with the bay's next start. The agent needs none, as today.
+- **Moving:** a pod can't move while it runs. When a node is drained or updated, its bays stop properly, and start elsewhere when they are
+  next used, in seconds, with their files but without what ran in them. People have to be told before.
+- **New versions** of what is in the pod come with the bay's next start, and so does another size. An upgrade of the chart ends no bay.
 - **Memory:** a pod that reserves all that it may use is wasteful, as bays mostly wait. Reserving little and allowing much
-  fits more on a node, but when it is full, Kubernetes ends pods. The administrator chooses the ratio.
+  fits more on a node, but when it is full, Kubernetes ends pods. The administrator chooses the ratio, with `bays.requestedMemory`.
 - **Volumes:** a node can have only so many: by default 16 on Google's and Microsoft's clouds and 39 on Amazon's, unless the
   driver says otherwise. That, rather than memory, may limit bays per node. They are also bound to one zone.
-- **Network:** a bay in a pod could reach the cluster's API and the node. A network policy that allows only the internet, and
-  what the administrator adds, stopped that. The server installs one.
+- **Disk:** a volume has the size that the person asks for, and can grow if its storage class allows that. A VM is kept to a bit less, as
+  a full volume would harm its files. A container is kept only to what the storage class enforces, which one of folders on nodes doesn't.
+- **Network:** a bay in a pod could reach the cluster's API and other pods. The chart has a policy that allows only the internet, the
+  port for hosts and DNS, and what the administrator adds. Not every cluster enforces policies, so each pod checks that the API can't be
+  reached before its bay starts. `networkPolicy.check` turns that off.
+
+### Setting up a cluster
+
+1. `PUSH=1 deploy/build.sh REGISTRY VERSION` builds the two images and pushes them to your registry.
+2. **Values** for [`deploy/chart`](../deploy/chart), whose [`values.yaml`](../deploy/chart/values.yaml) explains all of them. The least is:
+
+   ```yaml
+   address: https://hangar.example.com
+   images:
+     server: REGISTRY/server:VERSION
+     bay: REGISTRY/bay:VERSION
+   database:
+     secret: hangar-database     # its key `address` has the Postgres address; or own.enabled: true
+   ingress:
+     enabled: true
+     tlsSecret: hangar-certificate
+   ```
+
+3. `helm install hangar deploy/chart --namespace hangar --create-namespace --values values.yaml`. What it writes says how the first
+   administrator signs in, and how to have the cluster insist on the namespace's standard.
+4. **For VM bays,** nodes need `/dev/kvm`. The chart brings a small plugin that hands it out. If not everyone may use the device on nodes,
+   `kvm.groups` needs its group there.
+5. **For container bays,** nodes need a runtime class whose control groups can be written to. In the configuration of containerd 2.1:
+
+   ```toml
+   [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.bay]
+     runtime_type = "io.containerd.runc.v2"
+     cgroup_writable = true
+   [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.bay.options]
+     SystemdCgroup = true
+   ```
+
+   A `RuntimeClass` with the handler `bay` makes it known, and `bays.containerClass` names that. Many managed clusters don't let that be
+   changed on their nodes. The storage has to support mounts with other user IDs, as the kernel's usual file systems do.
 
 ### Where VM bays can run
 
@@ -252,7 +299,8 @@ Each step ends with something usable:
 
 1. **One machine. Built.** The server and its Compose file, Hangar's own accounts, `hangar login`, and VM bays on a host beside it, confined and kept apart. This
    is what a home lab or a small team needs.
-2. **Kubernetes.** VM bays in pods and a Helm chart, then container bays in user namespaces. Tried on each of the three clouds.
+2. **Kubernetes. Built.** VM bays in pods, container bays in user namespaces, and a Helm chart. It is still to be tried on each of the
+   three clouds.
 3. **Companies.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
 4. **Several machines.** Several can join already, and a new bay goes to the one with the most room. Moving bays and backups are missing.
 5. **Later.** The web interface, on the same API. A second factor and passkeys, several servers at once, web pages of a bay
@@ -269,9 +317,14 @@ In December 2026, on Kubernetes 1.37 (k3s) in an arm64 Linux VM, so slower than 
 - **A VM bay** in a pod under the `restricted` standard, with Hangar as it is: Ubuntu with systemd, an environment, `docker run`.
   Starting the pod and the bay took 4.5 s, of which the pod took 0.6 s.
 - **Replacing the pod** on the same volume kept the bay's files and installed system.
-- **A container bay** with `hostUsers: false`, not privileged: systemd, two environments with networks of their own, and `docker run`,
-  also of an image with other users. The agent's two obstacles were `/sys`, which can be mounted there only read-only, and lowering a
-  program's out-of-memory score. Whether limits and freezing work there is still to be checked.
+- **A container bay** with `hostUsers: false`, not privileged: Ubuntu and Rocky Linux with systemd, environments with networks, limits
+  and freezing, and `docker run`.
+- **When a container bay's memory runs out,** the kernel ended its systemd too, and so the bay. All in a pod starts with the same score
+  for that, which can only be raised, so what people run now has a higher one.
+- **Times:** the first bay took 12 to 16 s as a container and about 2 minutes as a VM, of which most was the template. A stopped bay with a
+  new pod took 3 s as a container and 4 to 6 s as a VM. A command took about 0.1 s.
+- **Restarting the server** and upgrading the chart ended nothing in bays. A bay whose pod was deleted, as when a node is drained, came back
+  with its files at its next use.
 - **Cost:** a pod whose bay had little to do took 1% of one processor, and about 620 MB of memory after use, mostly what its VM of 2 GB
   kept of files.
 

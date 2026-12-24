@@ -13,8 +13,8 @@ while your files, tools and caches stay shared.
 Hangar is a command-line tool without an editor or a UI of its own. Editors can use its environments as
 places to work in, as [Jolt](https://github.com/jolteditor/jolt) is meant to.
 
-For a team or a home lab, there is also a server that people sign in to, with bays on its machines. See
-[`docs/server.md`](docs/server.md) for how to set it up, and what is still missing.
+For a team or a home lab, there is also a server that people sign in to, with bays on its machines or in a Kubernetes
+cluster. See [`docs/server.md`](docs/server.md) for how to set it up, and what is still missing.
 
 See [`docs/architecture.md`](docs/architecture.md) for the design and what is still open.
 
