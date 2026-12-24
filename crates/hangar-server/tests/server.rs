@@ -3,7 +3,7 @@
 //!
 //! ```sh
 //! cargo build && cargo test -p hangar-server -- --ignored    # or only `people::` or `bays::`
-//! cargo test -p hangar-server --config 'target."cfg(unix)".runner="sudo -E"' -- --ignored confined::    # Linux only
+//! cargo test -p hangar-server --config 'target."cfg(unix)".runner="sudo"' -- --ignored confined::    # Linux only
 //! ```
 
 use std::fs::{self, File};

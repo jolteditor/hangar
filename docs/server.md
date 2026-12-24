@@ -281,6 +281,8 @@ In December 2026, on Kubernetes 1.37 (k3s) in an arm64 Linux VM, so slower than 
   private networks. The internet and DNS worked. Killing the service left the bay and its programs running. Removing a bay left nothing.
 - **The bay's network router** (`gvproxy`) takes requests from the bay, such as to open a port on the machine, unless it is told to ask for
   a token. Bays don't have it.
+- **Through the server,** a command in a VM bay took 19 ms, and 12 ms without it, with all on one Mac and without encryption. Output came
+  at 780 MB/s instead of 1130 MB/s.
 
 ## Sources
 
