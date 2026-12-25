@@ -176,27 +176,33 @@ pub async fn check(tx: &mut Transaction, owner: i64, bay: &str, old: Option<Size
     compare(&format!("The team {name}"), "its", limits, used, old, new)
 }
 
+/// So many bytes as people say them: `48`, or `1.5`.
+pub fn gigabytes(bytes: u64) -> String {
+    let text = format!("{:.2}", bytes as f64 / f64::from(1 << 30));
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 fn compare(who: &str, whose: &str, limits: Row, used: Row, old: Option<Size>, new: Size) -> Result<()> {
-    let size = |size: Size| [size.memory >> 20, size.processors.into(), size.disk.unwrap_or_default() >> 30];
+    let size = |size: Size| [size.memory, size.processors.into(), size.disk.unwrap_or_default()];
     let is_over =
         |limit: Option<i64>, used: Option<i64>, new: u64| limit.filter(|limit| used.unwrap_or_default() as u64 + new > *limit as u64);
     if old.is_none()
         && let Some(limit) = is_over(limits.bays, used.bays, 1)
     {
-        refuse!(FORBIDDEN, "{who} can have {limit} bays, and {} there already", if limit == 1 { "that one is" } else { "those are" });
+        let many = if limit == 1 { "1 bay, and that one is".into() } else { format!("{limit} bays, and those are") };
+        refuse!(FORBIDDEN, "{who} can have {many} there already");
     }
-    let megabytes = |bytes: Option<i64>| bytes.map(|bytes| bytes >> 20);
-    let gigabytes = |bytes: Option<i64>| bytes.map(|bytes| bytes >> 30);
+    let number: fn(u64) -> String = |number| number.to_string();
     let all = [
-        (megabytes(limits.memory), megabytes(used.memory), "MB of memory"),
-        (limits.processors, used.processors, "processors"),
-        (gigabytes(limits.disk), gigabytes(used.disk), "GB of disk"),
+        (limits.memory, used.memory, "GB of memory", gigabytes as fn(u64) -> String),
+        (limits.processors, used.processors, "processors", number),
+        (limits.disk, used.disk, "GB of disk", gigabytes),
     ];
     let old = old.map_or([0; 3], size);
-    for (((limit, used, what), old), new) in all.into_iter().zip(old).zip(size(new)) {
+    for (((limit, used, what, text), old), new) in all.into_iter().zip(old).zip(size(new)) {
         // One that gets smaller is no worse than before.
         if let Some(limit) = is_over(limit, used, new).filter(|_| new > old) {
-            let used = used.unwrap_or_default();
+            let [limit, used, new] = [limit as u64, used.unwrap_or_default() as u64, new].map(text);
             refuse!(
                 FORBIDDEN,
                 "{who} can have {limit} {what} in all of {whose} bays. The others have {used}, and this one would have {new}"

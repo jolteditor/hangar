@@ -466,7 +466,7 @@ export function BayName({ owner, name, status }: { owner?: string; name: string;
   )
 }
 
-/** Who did it. Without a person, it was the server itself, unless it came from somewhere. */
+/** Who did it. Without a person, it was the server itself, unless it came from somewhere, such as a host with its code. */
 export function Who({ entry }: { entry: Entry }) {
-  return entry.who ?? <span className="mute">{entry.address ? 'Unknown' : 'Server'}</span>
+  return entry.who ?? <span className="mute">{!entry.address ? 'Server' : entry.action === 'host.join' ? 'Host' : 'Unknown'}</span>
 }

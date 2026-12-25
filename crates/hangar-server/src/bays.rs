@@ -22,7 +22,7 @@ use crate::cluster::{Cluster, Settings, State, Wanted};
 use crate::db::{Db, Transaction};
 use crate::error::{Result, refuse};
 use crate::hub::{Peer, Peers, join};
-use crate::limits;
+use crate::limits::{self, gigabytes};
 use crate::people::Caller;
 use crate::record::{Actor, note};
 use crate::secrets;
@@ -308,16 +308,22 @@ impl Bays {
         Ok(())
     }
 
-    /// Keeps what the bay uses.
-    pub fn uses(&self, id: &str, used: Used) {
+    /// Keeps what the bay uses. That is a change only once something is known of it that wasn't before.
+    pub fn uses(&self, id: &str, owner: i64, used: Used) {
         let at = Instant::now();
         let mut all = self.used.lock().unwrap();
-        let processors = all.get(id).and_then(|before| {
+        let before = all.get(id);
+        let was_known = before.is_some_and(|before| before.processors.is_some());
+        let processors = before.and_then(|before| {
             let taken = used.processor_time - before.used.processor_time;
             // It counts from the bay's start, so it was started in between if there is less.
             (taken >= 0.0).then(|| taken / (at - before.at).as_secs_f64())
         });
         all.insert(id.to_owned(), Measured { at, used, processors });
+        drop(all);
+        if !was_known || processors.is_none() {
+            self.changed(owner);
+        }
     }
 
     /// All bays, with what those that run use.
@@ -1036,10 +1042,10 @@ fn size(wanted: NewSize, most: Size) -> Result<Size> {
     let memory = wanted.memory.unwrap_or(USUAL_SIZE.memory.min(most.memory / 2));
     let processors = wanted.processors.unwrap_or(USUAL_SIZE.processors.min(most.processors));
     if memory > most.memory {
-        refuse!(BAD_REQUEST, "A bay can have only {} MB of memory there", most.memory >> 20);
+        refuse!(BAD_REQUEST, "A bay can have only {} GB of memory there", gigabytes(most.memory));
     }
     if memory < LEAST_MEMORY {
-        refuse!(BAD_REQUEST, "A bay needs at least {} MB of memory", LEAST_MEMORY >> 20);
+        refuse!(BAD_REQUEST, "A bay needs at least {} GB of memory", gigabytes(LEAST_MEMORY));
     }
     if processors == 0 || processors > most.processors {
         refuse!(BAD_REQUEST, "A bay can have 1 to {} processors there", most.processors);
@@ -1055,8 +1061,8 @@ fn size(wanted: NewSize, most: Size) -> Result<Size> {
 }
 
 fn describe(size: Size) -> String {
-    let disk = size.disk.map(|disk| format!(", {} GB of disk", disk >> 30)).unwrap_or_default();
-    format!("{} MB of memory, {} processors{disk}", size.memory >> 20, size.processors)
+    let disk = size.disk.map(|disk| format!(", {} GB of disk", gigabytes(disk))).unwrap_or_default();
+    format!("{} GB of memory, {} processors{disk}", gigabytes(size.memory), size.processors)
 }
 
 /// A bay's name is its host name too.

@@ -173,11 +173,16 @@ impl Server {
         self.log().split("--code ").nth(1).map(|rest| rest.split_whitespace().next().unwrap().to_owned())
     }
 
+    /// The same, of a server that nobody has signed in to.
+    fn code(&self) -> String {
+        wait_until("the server told its code", || self.first_code().is_some());
+        self.first_code().unwrap()
+    }
+
     /// The first administrator.
     fn admin(&self) -> Person {
         let person = self.nobody();
-        wait_until("the server told its code", || self.first_code().is_some());
-        person.redeem(&self.first_code().unwrap(), PASSWORD);
+        person.redeem(&self.code(), PASSWORD);
         person
     }
 
@@ -490,10 +495,10 @@ mod people {
     #[ignore = "needs Docker"]
     fn the_first_administrator_needs_the_servers_code() {
         let mut server = Server::start();
-        let first = server.first_code().unwrap();
+        let first = server.code();
         // It wasn't used, so there is another.
         server.start_again();
-        let code = server.first_code().unwrap();
+        let code = server.code();
         let person = server.nobody();
         let login = |code: &str, password: &str| {
             let output = person.with_input(&["login", &server.address(), "--name", "test", "--code", code], password);
@@ -665,7 +670,7 @@ mod people {
         let person = one.admin();
         let output = person.with_input(&["login", &two.address(), "--name", "test", "--code", "x"], PASSWORD);
         assert!(text(&output.stderr).contains("Another server is called test already"));
-        let output = person.with_input(&["login", &two.address(), "--name", "two", "--code", &two.first_code().unwrap()], PASSWORD);
+        let output = person.with_input(&["login", &two.address(), "--name", "two", "--code", &two.code()], PASSWORD);
         assert!(output.status.success(), "{}", text(&output.stderr));
         person.succeed(&["admin", "user", "add", "only-on-two"]);
 
@@ -726,10 +731,9 @@ mod people {
         command.args(["--listen", &format!("127.0.0.1:{}", server.port), "--database", &server.database]);
         command.args(["--certificate", &path("certificate.pem"), "--key", &path("key.pem")]);
         server.child = command.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
-        wait_until("the server tells a code", || server.first_code().is_some());
 
         let person = server.nobody();
-        let code = server.first_code().unwrap();
+        let code = server.code();
         let login = |trusted: Option<&str>| {
             let mut command = person.command(&["login", &format!("https://localhost:{}", server.port), "--code", &code]);
             command.stdin(Stdio::piped()).stderr(Stdio::piped());
@@ -1309,14 +1313,11 @@ mod bays {
 
         limit(&["--bays", "1", "--memory", "3G"]);
         create(&ana, "work");
-        assert!(refused(&ana, &new).contains("You can have 1 bays"));
+        assert!(refused(&ana, &new).contains("You can have 1 bay, and that one is there already"));
         limit(&["--user", "ana", "--bays", "5"]);
         let said = refused(&ana, &new);
-        assert!(
-            said.contains("You can have 3072 MB of memory in all of your bays. The others have 2048, and this one would have 2048"),
-            "{said}"
-        );
-        assert!(ana.fail(&["bay", "resize", "work", "--memory", "4G"]).contains("this one would have 4096"));
+        assert!(said.contains("You can have 3 GB of memory in all of your bays. The others have 2, and this one would have 2"), "{said}");
+        assert!(ana.fail(&["bay", "resize", "work", "--memory", "4G"]).contains("this one would have 4"));
         assert_eq!(ana.json(&["bay", "list", "--json"])[0]["size"]["memory"], 2u64 << 30);
 
         // A team has its limits together.

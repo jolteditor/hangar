@@ -38,6 +38,8 @@ pub const LOCK: &str = "host.lock";
 /// How often it is looked whether anything works in the bay, and how much of a processor's time that takes at least. A bay
 /// with an idle database takes a quarter of it.
 const TIME_TO_MEASURE: Duration = Duration::from_secs(30);
+/// The same while it isn't known yet what a bay uses that has just started. The use of processors is known after two times.
+const TIME_TO_BEGIN: Duration = Duration::from_secs(3);
 const LITTLE: f64 = 0.01;
 
 /// The person's user in a bay has this ID, as the first one of a system does.
@@ -244,8 +246,9 @@ impl Host {
             bay.map_or(Ok(None), |bay| self.bays.used(&bay.name))
         };
         let mut before: Option<(Instant, f64)> = None;
+        let mut times = 0;
         loop {
-            thread::sleep(TIME_TO_MEASURE);
+            thread::sleep(if times < 2 { TIME_TO_BEGIN } else { TIME_TO_MEASURE });
             let used = used().unwrap_or_else(|error| {
                 log::warn!("Couldn't ask the bay what it uses: {error:#}");
                 None
@@ -260,6 +263,7 @@ impl Host {
                 .zip(taken)
                 .is_some_and(|((before_at, before), taken)| (0.0..LITTLE).contains(&((taken - before) / (at - before_at).as_secs_f64())));
             before = taken.map(|taken| (at, taken));
+            times = if taken.is_some() { times + 1 } else { 0 };
             let is_new = {
                 let mut used = self.used.lock().unwrap();
                 if used.connections > 0 || !is_quiet {

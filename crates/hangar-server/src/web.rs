@@ -626,7 +626,7 @@ async fn bay_connection(State(app): Shared, headers: HeaderMap, socket: WebSocke
         let told = async |message| {
             match message {
                 FromHost::Bay(report) => app.bays.reported(&id, owner, &report).await?,
-                FromHost::Used(used) => app.bays.uses(&id, used),
+                FromHost::Used(used) => app.bays.uses(&id, owner, used),
                 FromHost::Machine(_) | FromHost::Answer { .. } => {}
             }
             Ok(())
