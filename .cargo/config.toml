@@ -4,3 +4,7 @@ linker = "rust-lld"
 
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
+
+# libkrun comes from a Git repository. Cargo's own Git can't sign in where the settings of Git have GitHub be reached with SSH.
+[net]
+git-fetch-with-cli = true

@@ -9,11 +9,13 @@ COPY . .
 RUN rustup target add "$(uname -m)-unknown-linux-musl"
 
 FROM build AS build-server
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/source/target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/source/target \
     cargo build --release --locked --package hangar-server && cp target/release/hangar-server /
 
 FROM build AS build-bay
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/source/target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/source/target \
     mkdir /hangar \
     && cargo build --release --locked --package hangar-host --package hangar-krun \
     && cargo build --release --locked --package hangar-agent --target "$(uname -m)-unknown-linux-musl" \

@@ -320,17 +320,24 @@ them. [`server.md`](server.md) has the design.
 
 ## libkrun
 
-**Built:** VM bays use upstream's libkrun, 2.0 or newer, as a crate from crates.io, not a fork. v1 had a fork with 49 changes. Those
-that a bay needs are in 2.0.0: huge pages, pausing, faster device notifications, and fixes for a network that
-died under fast downloads and for one slow reader that held up all connections. The rest:
+**Built:** VM bays use [our fork of libkrun](https://github.com/csnewman/libkrun), its branch `hangar`: upstream's 2.0 with changes that
+wait to be merged there. `Cargo.toml` has the commit. Once a release of upstream has what a bay needs, that can take its place.
 
-| Not in 2.0.0 | For Hangar |
+A disk has a queue for each processor of the VM, up to four. Measured on 2026-12-25 against libkrun 2.0.0, on a Mac and on arm64 Linux:
+
+- With 4 KiB requests from 8 threads, 16 at once from each, reads are 3.8 times as fast on the Mac and 7 times on Linux, and writes
+  2.3 and 2.1 times. Eight queues are slower than four.
+- With 32 at once from one thread, reads are a third slower on Linux, as a queue works on one at a time.
+- Everyday work is as fast as before: loading a Docker image, a build of Go's standard library, Postgres. Reading many files takes
+  about a sixth less time.
+- io_uring stays off. It's for disks that aren't in the computer's cache, and has Postgres be about 6% slower with those that are.
+
+| Also in the fork | For Hangar |
 |---|---|
 | Suspending to disk | Left out |
 | Growing a VM's memory (virtio-mem) | Not needed: free memory goes back to the host |
-| Parallel disk writes, more queues, io_uring | To be measured. If it matters, upstream first |
 | PCI on arm64 Linux, more for the GPU | Not needed |
-| A longer queue for new connections, 5 now | The command tries again. 150 at once all got through |
+| A longer queue for new connections | The command tries again. 150 at once all got through with 5 |
 
 ## Order of work
 

@@ -281,6 +281,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bincode"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
+dependencies = [
+ "bincode_derive",
+ "serde",
+ "unty",
+]
+
+[[package]]
+name = "bincode_derive"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
+dependencies = [
+ "virtue",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1592,6 +1612,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1742,8 +1773,7 @@ dependencies = [
 [[package]]
 name = "krun-arch"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "028730913096264831c20da918eef6c5bee1ca1c15165c003874990b63b5051d"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "acpi_tables",
  "krun-arch-gen",
@@ -1764,14 +1794,12 @@ dependencies = [
 [[package]]
 name = "krun-arch-gen"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3e570c09b08b9c52f6664aecbb632c18357a1ed135c3c930fdd566e49d7bbc9"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 
 [[package]]
 name = "krun-cpuid"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a11be817890d3ee9d55d8075bd47c7a764579e1082f4ae52d28cb560962d9a8"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -1781,13 +1809,14 @@ dependencies = [
 [[package]]
 name = "krun-devices"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f0bcd02aa52868f8ce9869aab519ff0e266c41fa98fde65cf1c2d7cbf96e12b"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
+ "bincode",
  "bitflags 1.3.2",
  "caps",
  "crossbeam-channel",
  "imago",
+ "io-uring",
  "krun-arch",
  "krun-hvf",
  "krun-polly",
@@ -1811,8 +1840,7 @@ dependencies = [
 [[package]]
 name = "krun-hvf"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dffe298fa3578bee640908543f0562aab0d999b487cea8f2d8a97c80d7e9c92"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "crossbeam-channel",
  "krun-arch",
@@ -1823,8 +1851,7 @@ dependencies = [
 [[package]]
 name = "krun-kernel"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3f1a9e3c2a81bec9fe56900f4c04c35403c9d3a62e56379bbc7556355cfa23a"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "krun-utils",
  "vm-memory",
@@ -1833,8 +1860,7 @@ dependencies = [
 [[package]]
 name = "krun-polly"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2942e92a9b3c03066a35c6f336e092f16c7a5f692fd7acfc80f7f7c5125c09c1"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "krun-utils",
  "libc",
@@ -1843,8 +1869,7 @@ dependencies = [
 [[package]]
 name = "krun-smbios"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ffa053e4332693b26d75e514b44005710101510a300888a23cb6a7feca0960f"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "vm-memory",
 ]
@@ -1852,8 +1877,7 @@ dependencies = [
 [[package]]
 name = "krun-utils"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45769f18126374dd87cdf44d58671137ac633fe2decd10ebc70079ffd249d2e"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "bitflags 1.3.2",
  "crossbeam-channel",
@@ -1868,8 +1892,7 @@ dependencies = [
 [[package]]
 name = "krun-whp"
 version = "0.1.0-2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d64c173e2db690b9caf0f19ba29f828108852c134356a218c996666f943b96f7"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
  "log",
  "windows-sys 0.61.2",
@@ -1911,9 +1934,9 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "libkrun"
 version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72611543e73f67133e26535633d7468d988271ee3b740cacc3fc0b2ca2618a7e"
+source = "git+https://github.com/csnewman/libkrun?rev=a99a55a119574ef3956ea9d43b031609ffb9d899#a99a55a119574ef3956ea9d43b031609ffb9d899"
 dependencies = [
+ "bincode",
  "bitflags 2.13.2",
  "bzip2",
  "crossbeam-channel",
@@ -1935,6 +1958,8 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "once_cell",
+ "serde",
+ "serde_json",
  "thiserror",
  "vm-memory",
  "vmm-sys-util",
@@ -4012,6 +4037,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "unty"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
+
+[[package]]
 name = "ureq"
 version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4095,6 +4126,12 @@ name = "virtio-bindings"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "091f1f09cfbf2a78563b562e7a949465cce1aef63b6065645188d995162f8868"
+
+[[package]]
+name = "virtue"
+version = "0.0.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vm-fdt"

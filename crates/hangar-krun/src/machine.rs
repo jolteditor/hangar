@@ -23,6 +23,10 @@ const KERNEL: KernelFormat = if cfg!(target_arch = "x86_64") { KernelFormat::Elf
 /// How many files a program may have open. macOS doesn't take a higher number.
 const MAX_FILES: u64 = if cfg!(target_os = "macos") { 10240 } else { u64::MAX };
 
+/// How many of a disk's requests this process works on at once, one for each processor of the machine up to this. With more, a disk
+/// is slower.
+const MAX_DISK_QUEUES: usize = 4;
+
 /// How long the machine doesn't ask again what a shared folder has, in milliseconds. What is changed here shows only then, so it
 /// is less than starting a program takes. With no such time, `git add` takes five times as long, and with more it's hardly quicker.
 const SHARED_CACHE: u32 = 20;
@@ -58,7 +62,7 @@ pub fn run() -> Result<Infallible> {
         // What the machine has written survives a crash of it or of this process. When the computer loses power, the last
         // seconds may be lost, as for any program on it.
         device.set_sync_mode(SyncMode::Relaxed);
-        device.set_parallel_reads(true);
+        device.set_num_queues(usize::from(machine.processors).min(MAX_DISK_QUEUES));
         devices.add(device);
     }
 
