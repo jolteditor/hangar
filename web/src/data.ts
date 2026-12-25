@@ -21,6 +21,8 @@ import type {
 const TIME_TO_ASK = 15_000
 
 const ME = ['me']
+/** This is the same for everyone. */
+const WAYS = '/sign-in'
 
 export const client = new QueryClient({
   queryCache: new QueryCache({
@@ -37,10 +39,13 @@ export const client = new QueryClient({
 /** Has the pages be for this person from now on, or for nobody. What others knew is forgotten. */
 function become(person: Person | null) {
   client.setQueryData(ME, person)
-  client.removeQueries({ predicate: ({ queryKey }) => queryKey[0] !== ME[0] })
+  client.removeQueries({ predicate: ({ queryKey }) => queryKey[0] !== ME[0] && queryKey[0] !== WAYS })
 }
 
-export const signedOut = () => become(null)
+export function signedOut() {
+  // Several requests may find out at the same time that the session has ended.
+  if (client.getQueryData(ME) !== null) become(null)
+}
 export const signedIn = (person: Person) => become(person)
 
 /** Asks for everything again that is shown, and is done when that is known. */
@@ -70,7 +75,7 @@ function useAnswer<T>(path: string, options: { enabled?: boolean; every?: number
   })
 }
 
-export const useWays = () => useAnswer<Ways>('/sign-in')
+export const useWays = () => useAnswer<Ways>(WAYS)
 export const useAbout = () => useAnswer<About>('/server').data
 /** Everyone's bays for administrators, and otherwise the person's own. */
 export const useBays = (isAdmin: boolean) => useAnswer<OwnedBay[]>(isAdmin ? '/all-bays' : '/own-bays', { every: TIME_TO_ASK })

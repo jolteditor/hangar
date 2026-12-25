@@ -1,4 +1,4 @@
-import { button, dialog, expect, panel, row, test } from './kit.ts'
+import { button, dialog, expect, panel, PASSWORD, row, test } from './kit.ts'
 
 test('someone uses their own bay', async ({ as }) => {
   const page = await as('priya', '/bays')
@@ -37,6 +37,21 @@ test('a bay is rebuilt, and what fails is told until it is dismissed', async ({ 
   await expect(notice).toContainText('Rebuilding docs failed')
   await expect(notice).toContainText('There is no system in registry.example.com/broken:1')
   await button(page, 'Dismiss').click()
+  await expect(notice).toHaveCount(0)
+
+  // It isn't for the next person either.
+  await button(page, 'Rebuild…').click()
+  await page.getByLabel('Template').selectOption('Other image…')
+  await page.getByLabel('Image').fill('registry.example.com/broken:1')
+  await page.getByLabel('Back up first').uncheck()
+  await button(page, 'Rebuild').click()
+  await expect(notice).toBeVisible()
+  await button(page, 'ana').click()
+  await button(page, 'Sign out').click()
+  await page.getByLabel('Name').fill('ana')
+  await page.getByLabel('Password').fill(PASSWORD)
+  await button(page, 'Sign in').click()
+  await expect(panel(page, 'Stopped ana/docs')).toBeVisible()
   await expect(notice).toHaveCount(0)
 
   await button(page, 'Rebuild…').click()

@@ -88,6 +88,11 @@ export function dismiss(id: number) {
   set(all.filter((work) => work.id !== id))
 }
 
+/** Shows none of it any more, as it is not for whoever signs in next. */
+export function forget() {
+  set([])
+}
+
 export function useWork(): Work[] {
   return useSyncExternalStore(
     (changed) => {

@@ -128,6 +128,7 @@ server says so in place of its pages, and is otherwise the same.
   doesn't send for other sites. It can't open connections to bays. The server refuses what a page of another site asks for, and has
   browsers load nothing from elsewhere and show its pages in no other page. With HTTPS, the cookie has the prefix `__Host-`.
 - **Behind a proxy,** `--proxy` has to be set, as for the command, and `--address` be what people type.
+- **Browsers** have to be from 2024 or later. It has been tried only with Chrome so far.
 - **It is written with React** in [`web`](../web). The types of the API come from those in Rust, and a test keeps them the same.
 
 To work on it, `cargo run -p hangar-server --example sample` starts a server with people, hosts and bays that are only pretended, for which

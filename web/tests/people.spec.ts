@@ -133,6 +133,7 @@ test('a password is changed, and all sessions end when their person says so', as
   await button(page, 'Sign out everywhere…').click()
   await button(page, 'Sign out').click()
   await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+  await expect(page.getByLabel('Name')).toBeVisible()
   // The others notice by themselves.
-  await expect(other.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+  await expect(other.getByLabel('Name')).toBeVisible()
 })
