@@ -25,7 +25,7 @@ flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 jiff = "0.2"
-libkrun = { git = "https://github.com/csnewman/libkrun", rev = "1c234bc77a84d28cdc8245ac8397a0354d5f4d62", features = ["blk", "net"] }
+libkrun = { git = "https://github.com/csnewman/libkrun", rev = "623d2eea108d485e8739c8269d82fd9b70a15937", features = ["blk", "net"] }
 log = "0.4"
 lz4_flex = "0.14"
 nix = "0.32"
