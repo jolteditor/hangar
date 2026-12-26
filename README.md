@@ -1,69 +1,71 @@
 # Hangar
 
-A hangar for your coding agents: isolated environments on your own machine, or on one you use over
-SSH.
+Hangar gives each coding agent its own environment, on your machine or a remote one.
 
-> **Status:** early. Environments work on this computer, in bays that are VMs or containers. VMs have been tried
-> on a Mac with Apple silicon and on arm64 Linux, but not yet on x86-64. There are no builds to install yet.
+> **Status:** early and under active development. Expect missing features and breaking changes. Tested
+> on Apple silicon and arm64 Linux, not yet on x86-64.
 
-Several agents working at once get in each other's way: they fight over ports, containers and
-databases. Hangar gives each piece of work an environment with its own network and its own Docker,
-while your files, tools and caches stay shared.
+## Features
 
-Hangar is a command-line tool without an editor or a terminal of its own. Editors can use its environments as
-places to work in, as [Jolt](https://github.com/jolteditor/jolt) is meant to.
+- **Isolated environments:** each has its own ports, processes and Docker.
+- **Shared files:** code, tools, sign-ins and caches are stored once, for all environments.
+- **VMs or containers:** a lightweight VM through [libkrun](https://github.com/containers/libkrun),
+  or a Docker container.
+- **Persistent terminals:** close the window and come back later.
+- **Snapshots:** restore, copy or suspend a VM.
+- **Servers:** shared machines or Kubernetes for a team, with accounts and a web interface. See
+  [`docs/server.md`](docs/server.md).
 
-For a team or a home lab, there is also a server that people sign in to, with bays on its machines or in a Kubernetes
-cluster, and a web interface to manage them. See [`docs/server.md`](docs/server.md) for how to set it up, and what is still missing.
+Hangar is a command-line tool. [Jolt](https://github.com/jolteditor/jolt) will use it from the editor.
 
-See [`docs/architecture.md`](docs/architecture.md) for the design and what is still open.
+## Bays and environments
 
-## Trying it
+A **bay** is a Linux system. An **environment** is a workspace inside it. Use one bay, with an
+environment for each task.
 
-It needs a recent stable Rust toolchain, and Docker, such as OrbStack or Docker Desktop on a Mac. VMs use Docker only
-to build their kernel, which takes some minutes once. On a computer with an Intel or AMD processor, replace `aarch64`
-with `x86_64`.
+| Change | Applies to |
+|---|---|
+| Files, `apt install`, `systemctl` services | The whole bay |
+| Ports, processes, Docker, `/tmp` | One environment |
+
+You have `sudo` in both. Environments prevent accidents and aren't a security boundary. For that, use
+separate VM bays.
+
+## Usage
 
 ```sh
-rustup target add aarch64-unknown-linux-musl
-cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # Hangar's part inside a bay
-cargo build
-kernel/build.sh                                                  # the kernel of VMs
-alias hangar="$PWD/target/debug/hangar"
-
-hangar bay create work --type vm          # a Linux system for environments, or --type container
-hangar create api --dir src/api           # an environment in it, for this folder in the bay
-hangar shell api                          # a terminal, which outlives its window
+hangar bay create work --type vm      # or --type container; --share ~/src for a folder of yours
+hangar create api --dir ~/src/api     # an environment that starts in this folder of the bay
+hangar shell api                      # open a terminal
 hangar run api -- docker run -d -p 3000:80 nginx
-hangar forward api 3000                   # http://localhost:3000, until interrupted
-hangar cp notes.txt api:                  # a file of this computer into that folder; `hangar cp api:notes.txt .` for back
-hangar list
-hangar remove api                         # with its containers; the bay's files stay
-hangar bay share work ~/Downloads         # a folder of this computer in the bay too, from its next start on
-hangar snapshot create work               # a VM's files as they are now, for `hangar snapshot restore`
-hangar bay suspend work                   # puts a VM aside with all that runs in it, until it is used again
-hangar bay clean work                     # deletes Docker's build caches, to free disk space
-hangar bay remove work                    # with all files in it
+hangar forward api 3000               # its port 3000, on localhost
+hangar cp notes.txt api:              # copy a file in
+hangar bay shell work                 # a terminal in the bay, outside any environment
 ```
 
-## Building
+`hangar --help` lists all commands.
+
+## Installation
+
+TODO
+
+## Building and running
+
+Hangar needs a recent stable Rust toolchain and Docker. On Intel and AMD, replace `aarch64` with
+`x86_64`.
 
 ```sh
-cargo test                           # runs the tests that need nothing else
-cargo test -p hangar -- --ignored    # runs those with real bays; or only container:: or vm::
-cargo test -p hangar-server -- --ignored    # runs those of the server, which start a Postgres in Docker
-cargo fmt                            # formats the code; run before every commit
+rustup target add aarch64-unknown-linux-musl                     # once
+cargo build -p hangar-agent --target aarch64-unknown-linux-musl  # the part that runs in a bay
+kernel/build.sh                                                  # once, for VMs: takes some minutes
+cargo build
+target/debug/hangar --help
 ```
 
-The server's web interface is in `web`, and needs Node.js 22 or later. A server that is built after it has it:
+## Contributing
 
-```sh
-cd web
-npm ci
-npm run build                        # and then `cargo build` for a server with these pages
-npm run check                        # checks the types, and runs the tests that need nothing else
-npm test                             # runs those with Google Chrome and a sample server, which needs Docker
-```
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the tests and the web interface, and
+[`docs/architecture.md`](docs/architecture.md) for the design.
 
 ## License
 
