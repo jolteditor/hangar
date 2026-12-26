@@ -90,7 +90,7 @@ pub fn forward(mut connection: Connection, environment: String, listeners: Vec<(
 }
 
 /// The name of the terminal that was started, if it is one. None if the connection is lost.
-fn wait_for_start(connection: &mut Connection) -> Result<Option<Option<String>>> {
+pub fn wait_for_start(connection: &mut Connection) -> Result<Option<Option<String>>> {
     loop {
         match Message::read(&mut connection.reader)? {
             Some(Message::Reply(Reply::Progress(text))) => progress(&text),

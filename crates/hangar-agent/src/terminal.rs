@@ -30,7 +30,7 @@ use nix::unistd::tcgetpgrp;
 use serde::{Deserialize, Serialize};
 use vt100::{Callbacks, Parser, Screen};
 
-use crate::enter::Launch;
+use crate::enter::{Launch, Task};
 use crate::environment;
 use crate::program::{self, SLICE, exit_code, notify_ready, read_output, resize, spawn_in_terminal, unit_name};
 use crate::serve::progress;
@@ -108,8 +108,8 @@ fn find_or_start(request: &mut Terminal, output: &Mutex<File>) -> Result<UnixStr
             numbers.find(|name| socket(&sockets, name).is_ok_and(|socket| !socket.exists())).context("No name is free")?
         }
     };
-    let (command, folder, variables) = (vec![], request.folder.clone(), request.variables.clone());
-    let launch = Launch { environment: request.environment.clone(), command, folder, variables, terminal: true };
+    let (task, folder, variables) = (Task::Shell, request.folder.clone(), request.variables.clone());
+    let launch = Launch { environment: request.environment.clone(), task, folder, variables, terminal: true };
     let socket = socket(&sockets, &name)?;
     let hold = Hold { name: name.clone(), socket: socket.clone(), launch, size: request.size };
     let slice = environment.map_or(SLICE.to_owned(), environment::slice);

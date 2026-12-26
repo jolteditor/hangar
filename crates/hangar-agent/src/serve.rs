@@ -12,10 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::{Links, Message, Reply, Request, Run, Signal};
+use hangar_proto::{Links, Message, Reply, Request, Run, Signal, Size};
 use nix::sys::signal::Signal as SystemSignal;
 
-use crate::enter::Launch;
+use crate::enter::{Launch, Task};
 use crate::program::{self, exit_code, read_output};
 use crate::{environment, machine, terminal, usage};
 
@@ -46,7 +46,16 @@ pub fn serve() -> Result<()> {
             reply(&output, Reply::Done)?;
             machine::power_off_system()
         }
-        Request::Run(run) => serve_program(run, input, &output),
+        Request::Run(run) => {
+            let terminal = run.size.is_some();
+            let Run { environment, command, folder, variables, size } = run;
+            serve_program(Launch { environment, task: Task::Program(command), folder, variables, terminal }, size, input, &output)
+        }
+        Request::Copy { environment, files } => {
+            let task = Task::Copy(files);
+            let launch = Launch { environment: Some(environment), task, folder: None, variables: vec![], terminal: false };
+            serve_program(launch, None, input, &output)
+        }
         Request::Terminal(request) => terminal::attach(request, input, &output),
         Request::Terminals { environment } => reply(&output, Reply::Terminals(terminal::list(environment.as_deref())?)),
         Request::CloseTerminal { environment, name } => {
@@ -134,12 +143,11 @@ pub fn progress(output: &Mutex<File>) -> impl FnMut(&str) -> Result<()> {
     |text| reply(output, Reply::Progress(text.to_owned()))
 }
 
-fn serve_program(run: Run, input: BufReader<Stdin>, output: &Output) -> Result<()> {
-    if let Some(environment) = &run.environment {
+/// In a terminal if it has a size.
+fn serve_program(launch: Launch, size: Option<Size>, input: BufReader<Stdin>, output: &Output) -> Result<()> {
+    if let Some(environment) = &launch.environment {
         environment::start(environment, &mut progress(output))?;
     }
-    let Run { environment, command, folder, variables, size } = run;
-    let launch = Launch { environment, command, folder, variables, terminal: size.is_some() };
     let (mut command, group) = program::command(&launch)?;
 
     let (mut child, to_program, from_program, terminal);

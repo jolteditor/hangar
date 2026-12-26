@@ -9,7 +9,7 @@
 //! - `hold` holds a terminal, so that it outlives connections.
 //! - `environment` holds an environment, and `docker` runs its Docker.
 //! - `images` keeps Docker's images, for all environments.
-//! - `enter` turns into the program to run, as the person's user.
+//! - `enter` turns into the program to run, as the person's user, or copies files.
 
 #[cfg(target_os = "linux")]
 mod boot;
@@ -19,6 +19,8 @@ mod contain;
 mod enter;
 #[cfg(target_os = "linux")]
 mod environment;
+#[cfg(target_os = "linux")]
+mod files;
 #[cfg(target_os = "linux")]
 mod images;
 #[cfg(target_os = "linux")]

@@ -1202,6 +1202,11 @@ mod bays {
         assert_eq!(ana.names(&["list", "--json"]), ["api"]);
         let stats = ana.json(&["stats", "--json"]);
         assert!(stats[0]["usage"]["memory"].as_u64().unwrap() > 0 && stats[0]["environments"][0]["name"] == "api", "{stats}");
+        let (file, copy) = (ana.home.path().join("file"), ana.home.path().join("copy"));
+        fs::write(&file, &many).unwrap();
+        ana.succeed(&["cp", file.to_str().unwrap(), "api:/tmp"]);
+        ana.succeed(&["cp", "api:/tmp/file", copy.to_str().unwrap()]);
+        assert!(fs::read(&copy).unwrap() == many.as_bytes());
         assert!(ana.fail(&["bay", "share", "work", "/usr/share"]).contains("can't share folders of this computer"));
         ana.succeed(&["run", "api", "--", "docker", "pull", "-q", "busybox:1.37"]);
         assert!(ana.succeed(&["bay", "clean", "--images"]).starts_with("Freed "));

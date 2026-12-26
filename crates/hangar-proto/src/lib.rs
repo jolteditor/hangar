@@ -137,6 +137,12 @@ pub enum Request {
     PowerOff,
     /// Runs a program, which ends with the connection.
     Run(Run),
+    /// Copies files as the person's user. What does it is served as a program of [`Request::Run`], with an archive of the files as
+    /// its output or its input.
+    Copy {
+        environment: String,
+        files: Files,
+    },
     /// Attaches to a terminal, which is started if there is none of that name.
     Terminal(Terminal),
     /// Lists the terminals of an environment, or of the bay itself.
@@ -224,6 +230,20 @@ pub struct Run {
     pub variables: Vec<(String, String)>,
     /// Runs it in a terminal of this size, rather than with separate streams.
     pub size: Option<Size>,
+}
+
+/// Files to copy out of an environment, or into it. Their paths are as [`Run::folder`].
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Files {
+    Out {
+        paths: Vec<String>,
+        /// Whether folders may be among them.
+        folders: bool,
+    },
+    /// Before the archive, the input has a line of JSON, as there may be many names: what each is called there if `to` is a
+    /// folder, or null for one whose content goes right into it.
+    In { to: String },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

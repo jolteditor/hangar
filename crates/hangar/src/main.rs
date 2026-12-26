@@ -4,6 +4,7 @@ mod admin;
 mod backups;
 mod bays;
 mod browser;
+mod copy;
 mod environments;
 mod location;
 mod servers;
@@ -44,6 +45,8 @@ enum Command {
     Backup(backups::Command),
     #[command(flatten)]
     Environments(environments::Command),
+    /// Copy files into an environment, out of one, or from one to another
+    Cp(copy::Options),
     /// Show what bays and environments use
     Stats(stats::Options),
     /// Sign in to a server, for bays that are on its machines
@@ -78,6 +81,7 @@ fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
     match command {
         Command::Bay(command) => return bays::run(command, &servers::location(server)?),
         Command::Environments(command) => return environments::run(command, &servers::location(server)?),
+        Command::Cp(options) => return copy::run(options, &servers::location(server)?),
         Command::Template(command) => templates::run(command, &servers::location(server)?)?,
         Command::Snapshot(command) => snapshots::run(command, &servers::location(server)?)?,
         Command::Backup(command) => backups::run(command, &servers::location(server)?)?,

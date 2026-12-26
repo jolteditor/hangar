@@ -1095,6 +1095,7 @@ dependencies = [
  "clap",
  "getrandom 0.4.4",
  "hangar-bay",
+ "hangar-files",
  "hangar-link",
  "hangar-proto",
  "hangar-types",
@@ -1113,6 +1114,7 @@ name = "hangar-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hangar-files",
  "hangar-proto",
  "nix 0.32.0",
  "prost",
@@ -1149,6 +1151,15 @@ dependencies = [
  "tar",
  "tempfile",
  "ureq",
+]
+
+[[package]]
+name = "hangar-files"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tar",
+ "tempfile",
 ]
 
 [[package]]

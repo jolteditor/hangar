@@ -9,6 +9,7 @@ publish.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
+hangar-files.workspace = true
 hangar-proto.workspace = true
 nix = { workspace = true, features = ["fs", "hostname", "inotify", "ioctl", "mount", "poll", "process", "reboot", "sched", "signal", "socket", "term", "time", "user"] }
 prost.workspace = true

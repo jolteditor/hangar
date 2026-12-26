@@ -36,6 +36,7 @@ hangar create api --dir src/api           # an environment in it, for this folde
 hangar shell api                          # a terminal, which outlives its window
 hangar run api -- docker run -d -p 3000:80 nginx
 hangar forward api 3000                   # http://localhost:3000, until interrupted
+hangar cp notes.txt api:                  # a file of this computer into that folder; `hangar cp api:notes.txt .` for back
 hangar list
 hangar remove api                         # with its containers; the bay's files stay
 hangar bay share work ~/Downloads         # a folder of this computer in the bay too, from its next start on

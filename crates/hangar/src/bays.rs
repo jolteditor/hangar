@@ -3,7 +3,7 @@
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::ops::ControlFlow;
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
@@ -282,8 +282,9 @@ pub fn plain(text: &str) -> String {
 /// the bay has the person's home there.
 pub fn folder(folder: String) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    match Path::new(&folder).strip_prefix(&home) {
-        Ok(rest) if !home.is_empty() => format!("~/{}", rest.display()),
+    let home = home.trim_end_matches('/');
+    match folder.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
         _ => folder,
     }
 }

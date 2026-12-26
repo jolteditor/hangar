@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result};
+use hangar_proto::Files;
 use nix::libc;
 use nix::unistd::{self, User};
 use serde::{Deserialize, Serialize};
 
 use crate::boot::USER_FILE;
-use crate::environment;
+use crate::{environment, files};
 
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -24,12 +25,21 @@ pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 pub struct Launch {
     /// The environment that it is started in, which it is told.
     pub environment: Option<String>,
-    /// The program and its arguments, or none for the user's shell.
-    pub command: Vec<String>,
+    pub task: Task,
     pub folder: Option<String>,
     pub variables: Vec<(String, String)>,
     /// Whether it runs in a terminal.
     pub terminal: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum Task {
+    /// The user's shell.
+    Shell,
+    /// The program and its arguments.
+    Program(Vec<String>),
+    /// This process does it itself, without the user's startup files.
+    Copy(Files),
 }
 
 /// Never returns: the process becomes the program.
@@ -50,17 +60,20 @@ pub fn enter(launch: &Launch) -> Result<Infallible> {
         Some(environment) => PathBuf::from(environment::folder(environment)?),
         None => user.dir.clone(),
     };
+    if let Task::Copy(files) = &launch.task {
+        std::process::exit(if files::copy(files, |path| environment::resolve(path, &base, &user.dir))? { 0 } else { 1 });
+    }
     let folder = environment::resolve(launch.folder.as_deref().unwrap_or_default(), &base, &user.dir);
     std::env::set_current_dir(&folder).with_context(|| format!("Couldn't open the folder {}", folder.display()))?;
 
     let shell = if user.shell.as_os_str().is_empty() { PathBuf::from("/bin/sh") } else { user.shell.clone() };
-    let mut command = if launch.command.is_empty() {
+    let mut command = if let Task::Program(command) = &launch.task {
+        through_shell(&shell, command, launch.terminal)?
+    } else {
         let mut command = Command::new(&shell);
         // A name that starts with `-` makes a login shell of it.
         command.arg0(format!("-{}", file_name(&shell)));
         command
-    } else {
-        through_shell(&shell, launch)?
     };
     command.env_clear().envs(variables(&user, &shell, launch));
     Err(command.exec()).with_context(|| format!("Couldn't start {}", shell.display()))
@@ -68,10 +81,10 @@ pub fn enter(launch: &Launch) -> Result<Infallible> {
 
 /// The program, started by a login shell, as many tools add themselves to the `PATH` in its startup
 /// files. What those files print would mix with the program's output, so they get streams of their own.
-fn through_shell(shell: &Path, launch: &Launch) -> Result<Command> {
+fn through_shell(shell: &Path, program: &[String], in_terminal: bool) -> Result<Command> {
     let is_posix = matches!(file_name(shell).as_str(), "sh" | "bash" | "dash" | "ksh" | "zsh");
     let mut command = Command::new(if is_posix { shell } else { Path::new("/bin/sh") });
-    let script = if launch.terminal {
+    let script = if in_terminal {
         r#"exec "$@""#
     } else {
         // SAFETY: nothing uses descriptors 3 and 4 yet, and the standard streams are only replaced.
@@ -84,7 +97,7 @@ fn through_shell(shell: &Path, launch: &Launch) -> Result<Command> {
         }
         r#"exec "$@" <&3 >&4 3<&- 4>&-"#
     };
-    command.args(["-l", "-c", script, "hangar"]).args(&launch.command);
+    command.args(["-l", "-c", script, "hangar"]).args(program);
     Ok(command)
 }
 

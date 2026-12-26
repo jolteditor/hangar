@@ -46,6 +46,7 @@ for_both_types! {
     files_stay_when_a_bay_stops_and_go_when_it_is_removed
     programs_run_as_if_they_were_here
     a_program_ends_with_its_command
+    files_are_copied_in_and_out
     a_terminal_outlives_its_connections
     an_update_ends_nothing
     an_image_that_cannot_start_is_refused
@@ -446,6 +447,98 @@ fn programs_run_as_if_they_were_here(bay_type: &'static str) {
     writer.join().unwrap();
     assert!(output.stdout.starts_with(b"yes\n"));
     assert!(output.stdout[4..] == sent, "the bytes differ");
+}
+
+fn files_are_copied_in_and_out(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    made.change(&["create", "api", "--dir", "~/api"]);
+    made.change(&["create", "web"]);
+    let here = tempfile::tempdir().unwrap();
+    let copy = |arguments: &[&str]| made.environments(&[&["cp"], arguments].concat()).current_dir(here.path()).output().unwrap();
+    let succeed = |arguments: &[&str]| {
+        let output = copy(arguments);
+        assert!(output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(), "{arguments:?}: {}", text(&output.stderr));
+    };
+    let fail = |arguments: &[&str]| {
+        let output = copy(arguments);
+        assert_eq!(output.status.code(), Some(125), "{arguments:?}");
+        text(&output.stderr)
+    };
+    // More than any buffer on the way holds, and more names than an argument of a program may have.
+    let bytes: Vec<u8> = (0..20_000_000u32).map(|number| (number % 251) as u8).collect();
+    fs::create_dir_all(here.path().join("src/deep")).unwrap();
+    fs::write(here.path().join("src/deep/big"), &bytes).unwrap();
+    symlink("deep/big", here.path().join("src/link")).unwrap();
+    fs::write(here.path().join("a note"), "note").unwrap();
+    let many: Vec<_> = (0..5000).map(|number| format!("many/a-file-with-a-long-name-{number}")).collect();
+    fs::create_dir(here.path().join("many")).unwrap();
+    many.iter().for_each(|path| fs::write(here.path().join(path), path).unwrap());
+
+    // In, where a path starts in the environment's folder, and the person's home here is the one there.
+    succeed(&["a note", "api:"]);
+    succeed(&["a note", "api:~/home note"]);
+    succeed(&["a note", &format!("api:{}/other", std::env::var("HOME").unwrap())]);
+    assert_eq!(made.read("cat ~/api/'a note' ~/'home note' ~/other; test -O ~/other && test -O ~/api/'a note'"), "notenotenote");
+    succeed(&["-r", "src", "a note", "api:/tmp"]);
+    assert_eq!(
+        made.read_in("api", "readlink /tmp/src/link; stat -c %s /tmp/src/link/ 2>&1 /tmp/src/deep/big | tail -1"),
+        "deep/big\n20000000"
+    );
+    made.read_in("api", "mkdir many");
+    let mut arguments: Vec<_> = many.iter().map(String::as_str).collect();
+    arguments.push("api:many");
+    succeed(&arguments);
+    assert_eq!(made.read_in("api", "ls many | wc -l; cat many/*-4999"), "5000\nmany/a-file-with-a-long-name-4999");
+
+    // Out, with what may be run, and from one environment's `/tmp` to that of another.
+    made.read_in("api", "chmod 700 /tmp/src/deep; printf '#!/bin/sh' > script; chmod 755 script");
+    succeed(&["-r", "api:/tmp/src", "api:script", "."]);
+    assert_eq!(fs::metadata(here.path().join("script")).unwrap().mode() & 0o777, 0o755);
+    succeed(&["-r", "api:/tmp/src", "web:/tmp/moved"]);
+    succeed(&["-r", "web:/tmp/moved/", "back"]);
+    assert!(fs::read(here.path().join("back/link")).unwrap() == bytes, "the bytes differ");
+    succeed(&["-r", "api:", "."]);
+    assert_eq!(fs::read_dir(here.path().join("api/many")).unwrap().count(), 5000);
+    fs::create_dir(here.path().join("all")).unwrap();
+    succeed(&["-r", "api:.", "all"]);
+    assert!(here.path().join("all/script").is_file());
+
+    // A stopped environment is started.
+    made.change(&["stop", "web"]);
+    let output = copy(&["a note", "web:"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
+    // What goes wrong is told once, whichever side finds it.
+    assert_eq!(fail(&["none", "api:"]), "hangar: There is no none\n");
+    assert_eq!(fail(&["src", "api:"]), "hangar: src is a folder. Add -r to copy it with all that is in it\n");
+    assert_eq!(fail(&["api:/none", "."]), "hangar: There is no /none\n");
+    assert_eq!(fail(&["api:/tmp", "."]), "hangar: /tmp is a folder. Add -r to copy it with all that is in it\n");
+    assert_eq!(fail(&["a note", "api:/none/note"]), "hangar: There is no folder /none\n");
+    assert_eq!(fail(&["api:script", "none/script"]), "hangar: There is no folder none\n");
+    assert!(fail(&["-r", "src", "api:/etc"]).starts_with("hangar: Couldn't make the folder /etc/src: Permission denied"));
+    assert_eq!(fail(&["a note", "none:"]), "hangar: There is no environment named none\n");
+    assert_eq!(fail(&["a note", "other"]), "hangar: Say which environment to copy to or from, as in NAME:PATH\n");
+    assert_eq!(fail(&["a note", "api:script", "web:"]), "hangar: Copy from one environment at a time, or from this computer\n");
+    made.read_in("api", "mkdir part; echo secret > part/secret; sudo chown root part/secret; sudo chmod 600 part/secret; touch part/open");
+    assert!(fail(&["-r", "api:part", "."]).starts_with("hangar: Couldn't read "));
+    assert_eq!(fs::read_dir(here.path().join("part")).unwrap().count(), 1);
+
+    // Nothing half copied is left, on either side, and what was there stays.
+    made.read_in("api", "mkdir slow; echo old > slow/huge; truncate -s 100G huge");
+    File::create(here.path().join("huge")).unwrap().set_len(100 << 30).unwrap();
+    fs::create_dir(here.path().join("slow")).unwrap();
+    let slow = here.path().join("slow");
+    for (from, to) in [("huge", "api:slow"), ("api:huge", "slow")] {
+        let mut copying = made.environments(&["cp", from, to]).current_dir(here.path()).spawn().unwrap();
+        let has_begun =
+            || if to == "slow" { slow.read_dir().unwrap().count() > 0 } else { made.read_in("api", "ls -A slow | wc -l") == "2" };
+        wait_until("the copying's start", has_begun);
+        // SAFETY: the process is this test's own.
+        unsafe { libc::kill(copying.id() as i32, libc::SIGINT) };
+        assert_eq!(copying.wait().unwrap().code(), Some(130));
+    }
+    wait_until("the end of what was half copied", || made.read_in("api", "ls -A slow; cat slow/huge") == "huge\nold");
+    assert_eq!(slow.read_dir().unwrap().count(), 0);
 }
 
 fn a_program_ends_with_its_command(bay_type: &'static str) {

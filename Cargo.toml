@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 hangar-bay = { path = "crates/hangar-bay" }
+hangar-files = { path = "crates/hangar-files" }
 hangar-link = { path = "crates/hangar-link" }
 hangar-proto = { path = "crates/hangar-proto" }
 hangar-types = { path = "crates/hangar-types" }

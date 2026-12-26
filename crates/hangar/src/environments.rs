@@ -109,7 +109,7 @@ pub enum Command {
 pub struct Place {
     /// The bay, which may be left out if there is only one
     #[arg(long = "bay", env = "HANGAR_BAY", value_name = "BAY")]
-    bay_name: Option<String>,
+    pub bay_name: Option<String>,
 }
 
 #[derive(Args)]

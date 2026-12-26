@@ -37,6 +37,7 @@ hangar create api --dir ~/src/api   # an environment; offers to make a bay if th
 hangar shell api                    # a terminal in it, which outlives the connection
 hangar run api -- npm test
 hangar forward api 3000             # its port 3000, on this computer
+hangar cp notes.txt api:            # a file into it; with -r also folders, and `api:PATH` first for out of it
 hangar list
 hangar limit api --memory 8G --cpus 4
 hangar freeze api                   # also: thaw, stop, start, remove, terminals, close
@@ -92,6 +93,23 @@ when making it. There is no default, and Hangar never takes the other type by it
   [What has been tried](#what-has-been-tried).
 - A folder that isn't there keeps the bay from starting, with a message that says so. Otherwise programs would write to
   an empty folder in the bay instead.
+
+### Copying files
+
+**Built.** `hangar cp` copies files into an environment, out of one, or from one to another, without a shared folder. It works the same
+with a bay on a server, which can't share folders of the person's computer.
+
+- **Paths:** `api:PATH` is in the environment `api`. As for `hangar run`, it starts in the environment's folder, or in the home with `~/`.
+  `./a:b` is a file here with such a name.
+- **As with `cp`,** a copy goes into a folder that is there and gets the given name otherwise, folders need `-r`, and copies are new files:
+  they are the person's, and have the time of the copying. They can be run if they could be before. A link in a folder stays a link.
+  In a folder that is there, a copy of `api:` or `api:~` is called `api`.
+- **How:** the files go through the same connection as a program's input and output, as a tar archive. The agent reads or writes it as
+  the person's user, so the bay needs no `tar`, and what the shell prints when it starts doesn't matter.
+- **A file is replaced** once the whole new one has arrived. An interrupted copy leaves the files that were done, and no part of one.
+- **What can't be read** is told and left out, and the command then fails at the end. Sockets and the like are left out too.
+- **A bay isn't trusted** with where files go on the computer: it can't give a copy another name than the one that was asked for, nor have
+  files written through a link that it sent before.
 
 ### Several people on one computer
 
@@ -367,6 +385,7 @@ them. [`server.md`](server.md) has the design.
 | `hangar-bay` | Bays on this host: settings, storage, templates, and the two kinds |
 | `hangar-agent` | Runs in a bay and holds its environments. Linux only |
 | `hangar-krun` | The process that runs a VM bay, with libkrun |
+| `hangar-files` | Copying files, on either side |
 | `hangar-link` | How the command and hosts reach a server |
 | `hangar-server` | The server: accounts, whose bay is where, and passing on connections |
 | `hangar-host` | Runs a server's bays on a machine, each confined, and the one bay of a pod |
@@ -437,6 +456,7 @@ In December 2026, by hand, on a Mac (M3 Pro), with containers under OrbStack:
   The second environment had the image after 1.1 s. When both pulled at once, both downloaded it, and one copy
   was kept.
 - **`hangar forward`** carried 285 MB/s each way over 20 connections, and opened 300 in 0.06 s.
+- **`hangar cp`** with a VM took 1.8 s for 1 GB either way, and for 20,000 small files 1.7 s in and 2.6 s out.
 - **VM bays**, on a Mac: the first took 12 s to make, its template included. Later ones start in 0.5 s and stop in 0.6 s, and a
   command takes 0.03 s. A bay that does nothing took 0.5% of one processor and 100 to 200 MB of memory. After
   work on 170,000 files, 1.7 GB were back to about 0.5 GB within 10 s. Of 1.7 GB of files that were read once, nearly half
