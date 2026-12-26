@@ -7,6 +7,8 @@ mod disk;
 pub mod machine;
 mod programs;
 pub use programs::download as download_programs;
+mod snapshots;
+pub use snapshots::Taken;
 mod template;
 
 use std::fs::{self, File};

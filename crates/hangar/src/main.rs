@@ -8,6 +8,7 @@ mod environments;
 mod location;
 mod servers;
 mod session;
+mod snapshots;
 mod stats;
 mod templates;
 
@@ -35,6 +36,9 @@ enum Command {
     /// See what bays can be made from
     #[command(subcommand)]
     Template(templates::Command),
+    /// Manage snapshots of bays, which they can go back to
+    #[command(subcommand)]
+    Snapshot(snapshots::Command),
     /// Manage backups of bays that are on a server
     #[command(subcommand)]
     Backup(backups::Command),
@@ -75,6 +79,7 @@ fn run(command: Command, server: Option<&str>) -> Result<ExitCode> {
         Command::Bay(command) => return bays::run(command, &servers::location(server)?),
         Command::Environments(command) => return environments::run(command, &servers::location(server)?),
         Command::Template(command) => templates::run(command, &servers::location(server)?)?,
+        Command::Snapshot(command) => snapshots::run(command, &servers::location(server)?)?,
         Command::Backup(command) => backups::run(command, &servers::location(server)?)?,
         Command::Stats(options) => return stats::run(options, &servers::location(server)?),
         Command::Login(options) => servers::login(options)?,

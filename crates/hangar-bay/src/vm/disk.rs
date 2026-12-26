@@ -138,6 +138,90 @@ pub fn clone(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// How many bytes only this file has, and none that shares them after [`clone`].
+#[cfg(target_os = "macos")]
+pub fn own_size(path: &Path) -> io::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// `ATTR_CMNEXT_PRIVATESIZE`, which is asked for in place of an attribute of forks with `FSOPT_ATTR_CMN_EXTENDED`.
+    const PRIVATE_SIZE: u32 = 8;
+    const EXTENDED: u32 = 0x20;
+
+    #[repr(C, packed(4))]
+    struct Answer {
+        length: u32,
+        size: i64,
+    }
+
+    // SAFETY: all zeros is none of the attributes.
+    let mut wanted: libc::attrlist = unsafe { std::mem::zeroed() };
+    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    wanted.forkattr = PRIVATE_SIZE;
+    let mut answer = Answer { length: 0, size: 0 };
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the path ends with a zero, and the system is told how large the answer may be.
+    let result =
+        unsafe { libc::getattrlist(path.as_ptr(), (&raw mut wanted).cast(), (&raw mut answer).cast(), size_of::<Answer>(), EXTENDED) };
+    if result == 0 { Ok(answer.size.max(0) as u64) } else { Err(io::Error::last_os_error()) }
+}
+
+/// How many bytes only this file has, and none that shares them after [`clone`].
+#[cfg(target_os = "linux")]
+pub fn own_size(path: &Path) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+
+    const LAST: u32 = 1;
+    const SHARED: u32 = 0x2000;
+    /// How many parts are asked for at once.
+    const PARTS: usize = 256;
+
+    /// `struct fiemap_extent`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Part {
+        start: u64,
+        place: u64,
+        length: u64,
+        unused: [u64; 2],
+        flags: u32,
+        also_unused: [u32; 3],
+    }
+
+    /// `struct fiemap`.
+    #[repr(C)]
+    struct Parts {
+        start: u64,
+        length: u64,
+        flags: u32,
+        found: u32,
+        room: u32,
+        unused: u32,
+        parts: [Part; PARTS],
+    }
+
+    /// `FS_IOC_FIEMAP`.
+    const FIND: u32 = 0xc020_660b;
+
+    let file = File::open(path)?;
+    let mut size = 0;
+    let mut start = 0;
+    loop {
+        let room = PARTS as u32;
+        let mut parts = Parts { start, length: u64::MAX - start, flags: 0, found: 0, room, unused: 0, parts: [Part::default(); PARTS] };
+        // SAFETY: the descriptor is open, and the system is told how much room there is.
+        if unsafe { libc::ioctl(file.as_raw_fd(), FIND as _, &raw mut parts) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let found = &parts.parts[..parts.found.min(room) as usize];
+        size += found.iter().filter(|part| part.flags & SHARED == 0).map(|part| part.length).sum::<u64>();
+        match found.last() {
+            Some(last) if last.flags & LAST == 0 => start = last.start + last.length,
+            _ => return Ok(size),
+        }
+    }
+}
+
 /// The next place from `position` on that has data, or none. None too if there is none.
 fn seek(file: &File, position: u64, kind: libc::c_int) -> io::Result<Option<u64>> {
     use std::os::fd::AsRawFd;

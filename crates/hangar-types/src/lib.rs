@@ -84,6 +84,20 @@ pub struct Shared {
     pub read_only: bool,
 }
 
+/// A VM's files as they were at one moment, which it can go back to. It is deleted with the bay.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Snapshot {
+    /// The bay's name.
+    pub bay: String,
+    pub name: String,
+    /// When it was made, in seconds since 1970.
+    pub created: u64,
+    /// What the bay's system was made from.
+    pub template: String,
+    /// How much deleting it would free, in bytes. It grows with what the bay changes. None if the file system can't tell.
+    pub size: Option<u64>,
+}
+
 /// A place in a bay with its own network, Docker and programs.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

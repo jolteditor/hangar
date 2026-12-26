@@ -39,6 +39,7 @@ hangar forward api 3000                   # http://localhost:3000, until interru
 hangar list
 hangar remove api                         # with its containers; the bay's files stay
 hangar bay share work ~/Downloads         # a folder of this computer in the bay too, from its next start on
+hangar snapshot create work               # a VM's files as they are now, for `hangar snapshot restore`
 hangar bay remove work                    # with all files in it
 ```
 

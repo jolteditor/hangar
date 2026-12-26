@@ -10,6 +10,7 @@ mod pod;
 mod process;
 mod registry;
 mod shared;
+mod snapshots;
 mod template;
 mod templates;
 mod vm;
@@ -392,7 +393,7 @@ impl Bays {
                 Type::Container if self.has_docker => container::architecture()?,
                 _ => std::env::consts::ARCH.to_owned(),
             },
-            created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            created: now()?,
             user: user.map_or_else(person, Ok)?,
             size,
             shared,
@@ -452,7 +453,7 @@ impl Bays {
         let _ = self.sync(name);
         let copy = if keep_running { runner.copy(&settings)? } else { None };
         if is_running && copy.is_none() {
-            bail!("The file system that the bay {name} is on can't copy a bay that runs, as XFS and Btrfs can. Stop the bay first");
+            bail!(cant_copy_running(name));
         }
         let environments = self.remembered(name)?;
         // Nothing starts the bay while its own files are read.
@@ -757,6 +758,15 @@ fn told(bay: &str, EnvironmentInfo { name, folder, status, created, limits }: En
     Environment { bay: bay.to_owned(), name, folder, status, created, limits }
 }
 
+fn cant_copy_running(name: &str) -> String {
+    format!("The file system that the bay {name} is on can't copy a bay that runs, as XFS and Btrfs can. Stop the bay first")
+}
+
+/// In seconds since 1970.
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
 fn new_id() -> String {
     // A new hasher starts with random numbers.
     format!("{:08x}", RandomState::new().hash_one(()) as u32)
@@ -769,9 +779,13 @@ fn short_hash(bytes: impl AsRef<[u8]>) -> String {
 
 /// A bay's name is its host name too.
 fn check_name(name: &str) -> Result<()> {
+    check_name_of("bay", name)
+}
+
+fn check_name_of(what: &str, name: &str) -> Result<()> {
     let is_plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
     if name.is_empty() || name.len() > 40 || name.starts_with('-') || name.ends_with('-') || !name.bytes().all(is_plain) {
-        bail!("A bay's name has up to 40 small letters, digits and '-', and doesn't start or end with '-'");
+        bail!("A {what}'s name has up to 40 small letters, digits and '-', and doesn't start or end with '-'");
     }
     Ok(())
 }

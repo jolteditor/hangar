@@ -43,8 +43,9 @@ hangar freeze api                   # also: thaw, stop, start, remove, terminals
 hangar stats                        # what bays and environments use
 
 hangar bay create work --type vm    # or container, which has to be said; --from ubuntu or rocky
-hangar bay list                     # also: start, stop, resize, rebuild, remove
+hangar bay list                     # also: start, stop, resize, rebuild, copy, remove
 hangar bay shell work               # a terminal in the bay itself; also: run, terminals, close
+hangar snapshot create work         # a VM's files as they are now, to go back to; also: list, restore, remove
 ```
 
 Someone with one bay never has to name it. A command that needs a bay or an environment starts it, and thaws
@@ -129,6 +130,29 @@ bay, and starts it with the new one. If that can't be made or doesn't start, the
 is another than before.
 
 Nothing a person installs may end up in Hangar's part. That was v1's mistake.
+
+### Snapshots and copies
+
+**Built,** for VMs. A snapshot is a copy of both disks at one moment, kept in the bay's folder:
+
+```sh
+hangar snapshot create work before-upgrade           # or without a name, for the next number
+hangar snapshot restore work before-upgrade          # asks first, as what was changed since is lost
+hangar snapshot restore work before-upgrade --as old # another bay instead, beside the first
+hangar bay copy work work2                           # another bay like this one now
+```
+
+- **It takes no time, and the bay goes on running,** where the file system can copy files at once: APFS, Btrfs and XFS. The copies share
+  what the bay doesn't change, and `hangar snapshot list` says how much deleting each would free.
+- **On others, such as ext4,** the bay has to be stopped, and each snapshot takes as much space as the bay.
+- **Of a bay that runs,** a snapshot has the files as if the power had failed just then, after all that programs wrote was put on the disks.
+  Programs that were running aren't in it.
+- **Restoring** brings back the system too, so it undoes `hangar bay rebuild` and `apt upgrade`. The bay keeps its size and shared folders
+  as they are now, and starts again if it ran.
+- **Snapshots are deleted with the bay.** They are on the same disk, so they are no backup. A bay on a server has [backups](server.md#backups).
+- **A copy** has the environments with their Dockers, and shares the same folders. It starts when it is first used.
+
+A container's files are in Docker's volumes, which can only be copied file by file, so containers have neither.
 
 ### Templates
 

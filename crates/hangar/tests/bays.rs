@@ -60,6 +60,8 @@ for_both_types! {
     a_bay_keeps_its_system_if_there_is_no_new_one
     stats_tell_what_is_used
     folders_are_shared
+    a_vm_goes_back_to_its_snapshots
+    a_vm_can_be_copied
 }
 
 /// A bay that is removed at the end of the test.
@@ -218,6 +220,15 @@ fn has_files(bay_type: &str, home: &TempDir, name: &str) -> bool {
 impl Drop for TestBay {
     fn drop(&mut self) {
         let _ = self.hangar(&["remove", &self.name, "--yes"]).output();
+    }
+}
+
+/// Another bay in the same home, which is removed too.
+struct OtherBay<'a>(&'a TestBay, &'a str);
+
+impl Drop for OtherBay<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.hangar(&["remove", self.1, "--yes"]).output();
     }
 }
 
@@ -940,6 +951,134 @@ fn a_bay_keeps_its_system_if_there_is_no_new_one(bay_type: &'static str) {
         fails(&image, "The bay keeps the system that it had");
         assert!(Command::new("docker").args(["image", "rm", &image]).status().unwrap().success());
     }
+}
+
+/// Makes a snapshot of the bay, which goes on running if the file system can copy files at once. Tells its name, and whether it did go on.
+fn take_snapshot(made: &TestBay, name: &[&str]) -> (String, bool) {
+    let take = || made.environments(&[&["snapshot", "create", &made.name], name].concat()).output().unwrap();
+    let output = take();
+    if output.status.success() {
+        return (text(&output.stdout).trim_end().to_owned(), true);
+    }
+    assert!(text(&output.stderr).contains("Stop the bay first"), "{}", text(&output.stderr));
+    made.succeed(&["stop", &made.name]);
+    let output = take();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    (text(&output.stdout).trim_end().to_owned(), false)
+}
+
+fn a_vm_goes_back_to_its_snapshots(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    let fails = |arguments: &[&str], why: &str| {
+        let output = made.environments(&[&["snapshot"], arguments].concat()).output().unwrap();
+        assert!(!output.status.success() && text(&output.stderr).contains(why), "{arguments:?}: {}", text(&output.stderr));
+    };
+    if bay_type == "container" {
+        return fails(&["create", &made.name], "Only a VM can be copied");
+    }
+    let snapshots = || {
+        let list = text(&made.environments(&["snapshot", "list", "--json"]).output().unwrap().stdout);
+        serde_json::from_str::<Vec<serde_json::Value>>(&list).unwrap()
+    };
+    let names = || snapshots().iter().map(|snapshot| snapshot["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert!(names().is_empty());
+
+    made.change(&["create", "one"]);
+    made.read("echo first > ~/file; sudo touch /etc/first");
+    made.read("echo runs > /tmp/runs");
+    let (name, went_on) = take_snapshot(&made, &[]);
+    assert_eq!(name, "1");
+    assert_eq!(made.run("cat /tmp/runs").status.success(), went_on);
+
+    made.read("echo second > ~/file; sudo rm /etc/first; sudo touch /etc/second; sync");
+    made.change(&["create", "two"]);
+    assert_eq!(take_snapshot(&made, &["before-more"]).0, "");
+    assert_eq!(take_snapshot(&made, &[]).0, "2");
+    assert_eq!(names(), ["1", "before-more", "2"]);
+    fails(&["create", &made.name, "before-more"], "already has a snapshot");
+    fails(&["create", &made.name, "../more"], "A snapshot's name");
+
+    // Not without being told so.
+    fails(&["restore", &made.name, "1"], "--yes");
+    fails(&["restore", &made.name, "3", "--yes"], "no snapshot named 3");
+    assert_eq!(made.read("cat ~/file"), "second");
+    made.change(&["snapshot", "restore", &made.name, "1", "--yes"]);
+    assert_eq!(made.status(), "running");
+    assert_eq!(made.read("cat ~/file; ls /etc/first; ls /etc/second /tmp/runs 2> /dev/null || true"), "first\n/etc/first");
+    assert_eq!(made.list(), ["one stopped"]);
+    assert_eq!(made.systems(), 1);
+
+    // It can go forth again, and to a snapshot more than once. One that is stopped stays so.
+    made.read("rm ~/file");
+    made.succeed(&["stop", &made.name]);
+    made.change(&["snapshot", "restore", &made.name, "before-more", "--yes"]);
+    assert_eq!(made.status(), "stopped");
+    assert_eq!(made.list(), ["one stopped", "two stopped"]);
+    assert_eq!(made.read("cat ~/file; ls /etc/second"), "second\n/etc/second");
+    made.change(&["snapshot", "restore", &made.name, "1", "--yes"]);
+    assert_eq!(made.read("cat ~/file"), "first");
+
+    // A new system doesn't take them away, and they have the earlier one.
+    made.succeed(&["rebuild", &made.name, "--from", "rocky", "--yes"]);
+    made.change(&["snapshot", "restore", &made.name, "1", "--yes"]);
+    assert_eq!(made.read(". /etc/os-release; echo $ID; ls /etc/first"), "ubuntu\n/etc/first");
+    assert!(made.succeed(&["list", "--json"]).contains(r#""template":"ubuntu""#));
+
+    // Only what the bay has changed since takes space, if the files are shared.
+    made.change(&["snapshot", "remove", &made.name, "2", "--yes"]);
+    made.change(&["snapshot", "remove", &made.name, "before-more", "--yes"]);
+    assert_eq!(names(), ["1"]);
+    let size = snapshots()[0]["size"].as_u64().unwrap() >> 20;
+    assert_eq!(size < 300, went_on, "{size} MiB");
+    fails(&["remove", &made.name, "2", "--yes"], "no snapshot named 2");
+}
+
+fn a_vm_can_be_copied(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    let name = format!("{}-copy", made.name);
+    if bay_type == "container" {
+        let output = made.hangar(&["copy", &made.name, &name]).output().unwrap();
+        return assert!(text(&output.stderr).contains("Only a VM can be copied"));
+    }
+    made.change(&["create", "one", "--dir", "work"]);
+    made.read_in(
+        "one",
+        "docker pull -q busybox:1.37; docker volume create kept; docker run --rm -v kept:/kept busybox:1.37 touch /kept/file",
+    );
+    made.read("echo same > ~/file; sudo touch /etc/changed");
+    let (_, can_copy_running) = take_snapshot(&made, &["early"]);
+    made.read("echo changed > ~/file");
+    if !can_copy_running {
+        made.succeed(&["stop", &made.name]);
+    }
+    let copy = OtherBay(&made, &name);
+    made.succeed(&["copy", &made.name, &name]);
+    let in_copy = |script: &str| {
+        let output = made.hangar(&["run", &name, "--", "bash", "-c", script]).output().unwrap();
+        assert!(output.status.success(), "{script}: {}", text(&output.stderr));
+        text(&output.stdout).trim_end().to_owned()
+    };
+    assert_eq!(in_copy("cat ~/file; ls /etc/changed; hostname"), format!("changed\n/etc/changed\n{name}"));
+
+    // Neither changes the other, and both run at once.
+    in_copy("echo of-copy > ~/file");
+    assert_eq!(made.read("cat ~/file; hostname"), format!("changed\n{}", made.name));
+    let in_one =
+        ["run", "one", "--bay", &name, "--", "bash", "-c", "pwd; docker run --rm --pull never -v kept:/kept busybox:1.37 ls /kept"];
+    let output = made.environments(&in_one).output().unwrap();
+    assert!(text(&output.stdout).ends_with("/work\nfile\n"), "{}{}", text(&output.stdout), text(&output.stderr));
+
+    let output = made.hangar(&["copy", &made.name, &name]).output().unwrap();
+    assert!(text(&output.stderr).contains("already a bay"), "{}", text(&output.stderr));
+    made.succeed(&["remove", &name, "--yes"]);
+    assert!(!has_files(bay_type, &made.home, &name));
+
+    // Also of what it was.
+    made.change(&["snapshot", "restore", &made.name, "early", "--as", &name]);
+    assert_eq!(in_copy("cat ~/file"), "same");
+    assert_eq!(made.read("cat ~/file"), "changed");
+    drop(copy);
+    assert!(!has_files(bay_type, &made.home, &name));
 }
 
 fn stats_tell_what_is_used(bay_type: &'static str) {

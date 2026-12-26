@@ -92,11 +92,19 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Make another bay that is like this one now, its home included. It starts when it is used
+    ///
+    /// For one that is like a snapshot, see `hangar snapshot restore --as`.
+    Copy {
+        name: String,
+        /// What to call the new one
+        new: String,
+    },
     /// Start a bay. Other commands do so too, when they need it
     Start { name: String },
     /// Stop a bay and all that runs in it
     Stop { name: String },
-    /// Delete a bay and all files in it, its home included
+    /// Delete a bay and all files in it, its home included, and its snapshots
     Remove {
         name: String,
         /// Don't ask
@@ -186,12 +194,20 @@ pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
             }
             location.rebuild(&name, from)?;
         }
+        Command::Copy { name, new } => match location {
+            Location::Here(bays) => bays.copy(&name, None, &new, &mut progress)?,
+            Location::Server(_) => bail!("On a server, make a backup, and a new bay of it: hangar backup restore ID --as {new}"),
+        },
         Command::Start { name } => location.start(&name)?,
         Command::Stop { name } => location.stop(&name)?,
         Command::Remove { name, yes } => {
             let name = location.find(Some(&name))?;
             if !yes {
-                confirm(&format!("the bay and all files in it, its home included{}", location.described()), &name)?;
+                let snapshots = match location {
+                    Location::Here(bays) if !bays.snapshots(Some(&name))?.is_empty() => ", and its snapshots",
+                    _ => "",
+                };
+                confirm(&format!("the bay and all files in it, its home included{snapshots}{}", location.described()), &name)?;
             }
             location.remove(&name)?;
         }
