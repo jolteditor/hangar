@@ -4,6 +4,8 @@
 //! A program of its own, as macOS lets only one that is signed for it use the hypervisor.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod control;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod machine;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod network;

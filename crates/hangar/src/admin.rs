@@ -397,6 +397,7 @@ fn bays(command: Bay, remote: &Remote) -> Result<()> {
                     BayStatus::Running => "running",
                     BayStatus::Stopped => "stopped",
                     BayStatus::Unavailable => "unavailable",
+                    BayStatus::Suspended => "suspended",
                 };
                 let memory = owned.bay.size.map_or_else(|| "-".into(), |size| format!("{}M", size.memory >> 20));
                 let name = format!("{}/{}", owned.owner, owned.bay.name);

@@ -1,6 +1,6 @@
 /** Bays: everyone's for administrators, and otherwise the person's own. */
 import { useMemo, useState } from 'react'
-import { backUp, begin, CreateBay, DeleteBay, FirstBay, MoveBays, RebuildBay, ResizeBay, stop } from '../bays.tsx'
+import { backUp, begin, CreateBay, DeleteBay, FirstBay, MoveBays, RebuildBay, ResizeBay, stop, suspend } from '../bays.tsx'
 import { useAbout, useBackups, useBays, useEntries, useEnvironments, useHosts, useOwnLimits, useTeams } from '../data.ts'
 import {
   action,
@@ -337,12 +337,18 @@ function BayPanel({ bay, me, closes }: { bay: OwnedBay; me: Person; closes: stri
   return (
     <Panel title={<BayName owner={me.is_admin ? bay.owner : undefined} name={bay.name} status={bay.status} />} className="side" closes={closes}>
       <div className="actions">
-        {bay.status === 'stopped' && isOwn ? (
+        {isOwn && (bay.status === 'stopped' || bay.status === 'suspended') && (
           <Button disabled={isBusy} onClick={run(begin)}>
-            Start
+            {bay.status === 'suspended' ? 'Resume' : 'Start'}
           </Button>
-        ) : (
-          <Button disabled={isBusy || !isRunning(bay)} onClick={run(stop)}>
+        )}
+        {isOwn && bay.can_be_suspended && isRunning(bay) && (
+          <Button disabled={isBusy} onClick={run(suspend)}>
+            Suspend
+          </Button>
+        )}
+        {!(isOwn && bay.status === 'stopped') && (
+          <Button disabled={isBusy || bay.status === 'stopped'} onClick={run(stop)}>
             Stop
           </Button>
         )}

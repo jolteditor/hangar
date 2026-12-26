@@ -1,10 +1,12 @@
 use std::convert::Infallible;
 use std::fs::{self, File};
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::thread;
 
 use anyhow::{Context as _, Result};
-use hangar_bay::machine::{AGENT, CONSOLE, DESCRIPTION, Machine, START, become_process, short_path};
+use hangar_bay::machine::{AGENT, CONSOLE, CONTROL, DESCRIPTION, Machine, START, SUSPENDED, become_process, delete, set_aside, short_path};
 use hangar_proto::{AGENT_PORT, shared_tag};
 use krun::{
     BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat, FreePageReportingMode, FsDevice, KernelFormat,
@@ -12,7 +14,7 @@ use krun::{
 };
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 
-use crate::network;
+use crate::{control, network};
 
 /// Its number among the ends of vsock connections. The host is 2.
 const MACHINE_ID: u64 = 3;
@@ -43,7 +45,7 @@ pub fn run() -> Result<Infallible> {
     setrlimit(Resource::RLIMIT_NOFILE, most.min(MAX_FILES), most)?;
 
     let machine: Machine = serde_json::from_slice(&fs::read(DESCRIPTION)?)?;
-    for socket in [AGENT, network::SOCKET] {
+    for socket in [AGENT, CONTROL, network::SOCKET] {
         // An earlier machine's.
         let _ = fs::remove_file(socket);
     }
@@ -98,5 +100,15 @@ pub fn run() -> Result<Infallible> {
     if cfg!(target_arch = "x86_64") {
         vmm.acpi(true)?;
     }
-    match vmm.build().context("Couldn't make the virtual machine")?.run_and_exit()? {}
+    let is_suspended = Path::new(SUSPENDED).exists();
+    if is_suspended {
+        vmm.restore(Path::new(SUSPENDED))?;
+    }
+    let vmm = vmm.build().context("Couldn't make the virtual machine")?;
+    if is_suspended {
+        let memory = set_aside(Path::new("."))?;
+        thread::spawn(move || delete(&memory));
+    }
+    control::serve(UnixListener::bind(folder.join(CONTROL))?, vmm.handle()?, machine.disks);
+    match vmm.run_and_exit()? {}
 }

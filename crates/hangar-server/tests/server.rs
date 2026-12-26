@@ -985,6 +985,9 @@ mod browsers {
 
         assert!(browser.ask("POST", "/bays/watch/backup", Some(Value::Null)).text.trim().ends_with("\"done\""));
         assert_eq!(browser.ask("GET", "/backups", None).json()[0]["bay"], "watch");
+        assert_eq!(bay["can_be_suspended"], true);
+        assert!(browser.ask("POST", "/bays/watch/suspend", Some(Value::Null)).text.trim().ends_with("\"done\""));
+        assert_eq!(browser.ask("GET", "/own-bays", None).json()[0]["status"], "suspended");
         assert!(browser.ask("POST", "/bays/watch/stop", Some(Value::Null)).text.trim().ends_with("\"done\""));
         let stopped = browser.ask("GET", "/own-bays", None).json()[0]["used"].clone();
         assert_eq!(stopped, json!({"processors": null, "memory": null, "disk": 7_u64 << 30}));
@@ -996,7 +999,7 @@ mod browsers {
             let entries = record(&admin, &["--about", "ana/watch", "--action", action]);
             entries.iter().map(|entry| entry.split(' ').nth(1).unwrap().to_owned()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(found("bay.*"), "bay.create bay.backup bay.stop bay.remove");
+        assert_eq!(found("bay.*"), "bay.create bay.backup bay.suspend bay.stop bay.remove");
         assert_eq!(found("bay.stop, bay.create"), "bay.create bay.stop");
         assert_eq!(found("bay"), "");
     }
@@ -1585,7 +1588,7 @@ mod bays {
 
     #[test]
     #[ignore = "needs a kernel, and to be allowed virtual machines"]
-    fn bays_that_nobody_uses_are_stopped() {
+    fn bays_that_nobody_uses_are_suspended() {
         let server = Server::start();
         let admin = server.admin();
         let _host = Host::join(&server, &admin, "box");
@@ -1600,6 +1603,7 @@ mod bays {
         // Nobody is connected to it, as when an agent goes on by itself.
         let work = "sudo systemd-run --quiet sh -c 'while :; do timeout 0.1 sh -c \"while :; do :; done\"; sleep 1; done'";
         admin.succeed(&["bay", "run", "working", "--", "sh", "-c", work]);
+        admin.succeed(&["bay", "run", "unused", "--", "sudo", "systemd-run", "--quiet", "--unit", "idle", "sleep", "1000"]);
         admin.succeed(&["admin", "limit", "set", "--unused", "1m"]);
         let running = || {
             let bays = admin.json(&["bay", "list", "--json"]);
@@ -1611,13 +1615,18 @@ mod bays {
             thread::sleep(Duration::from_secs(1));
         }
         assert_eq!(running(), ["connected", "working"]);
-        assert_eq!(record(&admin, &["--action", "bay.stop"]), ["- bay.stop admin/unused"]);
+        assert_eq!(record(&admin, &["--action", "bay.suspend, bay.stop"]), ["- bay.suspend admin/unused"]);
         thread::sleep(PATIENCE);
         assert_eq!(running(), ["connected", "working"]);
         connected.kill().unwrap();
         connected.wait().unwrap();
-        // It starts again when it is needed.
-        admin.succeed(&["bay", "run", "unused", "--", "true"]);
+        // It goes on when it is needed, with what ran in it.
+        assert_eq!(admin.succeed(&["bay", "run", "unused", "--", "systemctl", "is-active", "idle"]), "active\n");
+
+        // Also when someone says so.
+        admin.succeed(&["bay", "suspend", "unused"]);
+        assert!(!running().contains(&"unused".to_owned()));
+        assert_eq!(admin.succeed(&["bay", "run", "unused", "--", "systemctl", "is-active", "idle"]), "active\n");
     }
 
     #[test]

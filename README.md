@@ -40,6 +40,7 @@ hangar list
 hangar remove api                         # with its containers; the bay's files stay
 hangar bay share work ~/Downloads         # a folder of this computer in the bay too, from its next start on
 hangar snapshot create work               # a VM's files as they are now, for `hangar snapshot restore`
+hangar bay suspend work                   # puts a VM aside with all that runs in it, until it is used again
 hangar bay remove work                    # with all files in it
 ```
 

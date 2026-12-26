@@ -38,7 +38,7 @@ export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
   )
 }
 
-const STATES = { running: 'Running', stopped: 'Stopped', unavailable: 'Not reachable', frozen: 'Frozen' }
+const STATES = { running: 'Running', stopped: 'Stopped', suspended: 'Suspended', unavailable: 'Not reachable', frozen: 'Frozen' }
 
 export function State({ of }: { of: BayStatus | EnvironmentStatus }) {
   return (

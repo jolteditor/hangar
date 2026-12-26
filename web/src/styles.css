@@ -148,6 +148,9 @@ strong {
   fill: var(--run);
   stroke: var(--run);
 }
+.state.suspended circle {
+  stroke: var(--run);
+}
 .state.unavailable circle {
   stroke: var(--warn);
 }

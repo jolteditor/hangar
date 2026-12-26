@@ -237,7 +237,7 @@ trait Runner: Send + Sync {
     /// Makes the system that the settings name, beside another that the bay may have.
     fn make_system(&self, settings: &Settings, files: Files, progress: Progress) -> Result<()>;
     fn remove_system(&self, settings: &Settings) -> Result<()>;
-    /// Starts a bay that doesn't run.
+    /// Starts a bay that doesn't run, or has one go on that is suspended.
     fn boot(&self, settings: &Settings) -> Result<Connection>;
     /// None if the bay doesn't run. One that is shutting down doesn't answer any more, and is waited for.
     fn connect(&self, settings: &Settings) -> Result<Option<Connection>>;
@@ -249,6 +249,20 @@ trait Runner: Send + Sync {
     /// The ID of the process that runs the bay.
     fn process(&self, _: &Settings) -> Option<i32> {
         None
+    }
+
+    /// Writes a bay's memory to the disk and ends its process. What runs in it goes on at the next [`Runner::boot`].
+    fn suspend(&self, _: &Settings) -> Result<()> {
+        bail!("Only a VM can be suspended")
+    }
+
+    fn is_suspended(&self, _: &Settings) -> bool {
+        false
+    }
+
+    /// Has a bay that is suspended be one that was stopped, as if its power had been cut.
+    fn forget(&self, _: &Settings) -> Result<()> {
+        Ok(())
     }
 
     /// Opens a connection to the bay, on which nothing has been said.
@@ -455,7 +469,7 @@ impl Bays {
         if is_running && copy.is_none() {
             bail!(cant_copy_running(name));
         }
-        let environments = self.remembered(name)?;
+        let environments = self.remembered(&settings)?;
         // Nothing starts the bay while its own files are read.
         let _turn = copy.is_none().then_some(turn);
 
@@ -585,7 +599,11 @@ impl Bays {
             (Type::Container, None) if self.has_docker => return Status::Unavailable,
             _ => self.runner(settings.bay_type).process(settings).is_some(),
         };
-        if is_running { Status::Running } else { Status::Stopped }
+        match is_running {
+            true => Status::Running,
+            false if self.runner(settings.bay_type).is_suspended(settings) => Status::Suspended,
+            false => Status::Stopped,
+        }
     }
 
     /// The bay with this name, or the only one if none is given.
@@ -614,11 +632,33 @@ impl Bays {
     }
 
     pub fn stop(&self, name: &str) -> Result<()> {
-        self.stop_now(&self.settings(name)?)
+        let settings = self.settings(name)?;
+        // Otherwise it can be done while another command waits for the bay to start.
+        let _turn = if self.runner(settings.bay_type).is_suspended(&settings) { Some(self.turn(name)?) } else { None };
+        self.stop_now(&settings)
     }
 
+    /// One that is suspended goes on for this, so that what runs in it can end by itself.
     fn stop_now(&self, settings: &Settings) -> Result<()> {
-        self.runner(settings.bay_type).stop(settings)
+        let runner = self.runner(settings.bay_type);
+        if runner.is_suspended(settings) && runner.boot(settings).is_err() {
+            runner.forget(settings)?;
+        }
+        runner.stop(settings)
+    }
+
+    /// Puts a VM aside with all that runs in it, until it is used again. Nothing is done if it doesn't run.
+    pub fn suspend(&self, name: &str) -> Result<()> {
+        self.settings(name)?;
+        let _turn = self.turn(name)?;
+        let settings = self.settings(name)?;
+        let runner = self.runner(settings.bay_type);
+        if settings.bay_type == Type::Vm && runner.process(&settings).is_none() {
+            return Ok(());
+        }
+        // They are told while it is suspended.
+        let _ = self.environments_now(name, Status::Running);
+        runner.suspend(&settings)
     }
 
     /// Removes the bay and all files in it.
@@ -668,8 +708,10 @@ impl Bays {
         if let Some(connection) = self.connect_running(settings)? {
             return Ok(connection);
         }
-        progress(&format!("Starting the bay {}", settings.name));
-        self.runner(settings.bay_type).boot(settings)
+        let runner = self.runner(settings.bay_type);
+        let what = if runner.is_suspended(settings) { "Resuming" } else { "Starting" };
+        progress(&format!("{what} the bay {}", settings.name));
+        runner.boot(settings)
     }
 
     /// The bay's environments. A bay that is stopped isn't started for it: they are those that it last had.
@@ -697,7 +739,7 @@ impl Bays {
             self.remember(name, &environments)?;
             return Ok(environments);
         }
-        self.remembered(name)
+        self.remembered(&self.settings(name)?)
     }
 
     fn remember(&self, name: &str, environments: &[EnvironmentInfo]) -> Result<()> {
@@ -707,14 +749,19 @@ impl Bays {
         Ok(fs::rename(new, self.environments.join(format!("{name}.json")))?)
     }
 
-    /// The environments that the bay last had, as they are while it is stopped.
-    fn remembered(&self, name: &str) -> Result<Vec<EnvironmentInfo>> {
-        let mut environments: Vec<EnvironmentInfo> = match fs::read(self.environments.join(format!("{name}.json"))) {
+    /// The environments that the bay last had, as they are while it doesn't run.
+    fn remembered(&self, settings: &Settings) -> Result<Vec<EnvironmentInfo>> {
+        let mut environments: Vec<EnvironmentInfo> = match fs::read(self.environments.join(format!("{}.json", settings.name))) {
             Err(error) if error.kind() == ErrorKind::NotFound => vec![],
             text => serde_json::from_slice(&text?)?,
         };
+        let is_suspended = self.runner(settings.bay_type).is_suspended(settings);
         for environment in &mut environments {
-            environment.status = EnvironmentStatus::Stopped;
+            environment.status = match environment.status {
+                EnvironmentStatus::Stopped => EnvironmentStatus::Stopped,
+                _ if is_suspended => EnvironmentStatus::Frozen,
+                _ => EnvironmentStatus::Stopped,
+            };
         }
         Ok(environments)
     }

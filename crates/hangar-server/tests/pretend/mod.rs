@@ -180,7 +180,12 @@ async fn bay(address: String, token: String, architecture: String, looks: Looks)
                 processor_time = 0.0;
                 set_running(&mut bay, true);
             }
-            BayTask::Stop | BayTask::StopUnused { .. } => set_running(&mut bay, false),
+            BayTask::Stop => set_running(&mut bay, false),
+            BayTask::Suspend | BayTask::StopUnused { .. } => {
+                if let Some(bay) = &mut bay {
+                    bay.status = BayStatus::Suspended;
+                }
+            }
             BayTask::Sync | BayTask::Report => {}
             BayTask::Connect { .. } => event = Event::Failed("There is nothing to connect to in a pretended bay".into()),
         }

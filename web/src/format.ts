@@ -78,6 +78,8 @@ export function typeOf(bay: Pick<OwnedBay, 'type' | 'architecture'>): string {
 }
 
 export const isRunning = (bay: OwnedBay) => bay.status === 'running'
+/** Programs are in it, which end if it is stopped. */
+export const hasPrograms = (bay: OwnedBay) => isRunning(bay) || bay.status === 'suspended'
 export const fullName = (bay: Pick<OwnedBay, 'owner' | 'name'>) => `${bay.owner}/${bay.name}`
 
 const add = (amounts: (number | null | undefined)[]) => amounts.reduce<number>((sum, amount) => sum + (amount ?? 0), 0)
@@ -135,6 +137,7 @@ const ACTIONS: Record<string, string> = {
   'bay.restore': 'Restored a bay',
   'bay.start': 'Started a bay',
   'bay.stop': 'Stopped a bay',
+  'bay.suspend': 'Suspended a bay',
   'host.add': 'Added a host',
   'host.close': 'Closed a host',
   'host.join': 'Connected a host',
@@ -173,7 +176,7 @@ const LIMITS: Record<string, [string, (amount: number) => string]> = {
   memory: ['Memory', size],
   processors: ['Processors', String],
   disk: ['Disk', size],
-  unused: ['Stop unused bays after', duration],
+  unused: ['Suspend unused bays after', duration],
 }
 
 /** What the audit log says besides. For limits, that is `memory: 68719476736, bays: none`. */

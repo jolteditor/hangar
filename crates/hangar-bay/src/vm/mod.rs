@@ -16,10 +16,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use hangar_proto::{Boot, Start};
+use hangar_proto::{Boot, Request, Start};
 use nix::unistd::{Pid, getuid};
 
 use crate::agent::Agent;
@@ -58,6 +58,19 @@ impl Machines {
 
     fn folder(&self, settings: &Settings) -> PathBuf {
         self.folder.join(&settings.name)
+    }
+
+    /// Has a bay go on that is suspended.
+    fn go_on(&self, settings: &Settings, agent: &Agent) -> Result<Connection> {
+        let folder = self.folder(settings);
+        let connect = || {
+            self.resume(&folder)?;
+            process::wait_for_connection(settings, &folder, agent)?.with_context(|| process::problem(&folder))
+        };
+        let gone = || format!("The bay {0} can't go on. To give up what ran in it, and keep its files: hangar bay stop {0}", settings.name);
+        let time = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        connect().with_context(gone)?.ask(Request::Resumed { time: time() }, &mut |_| ())?;
+        process::wait_for_connection(settings, &folder, agent)?.with_context(|| process::problem(&folder)).with_context(gone)
     }
 
     fn source<'a>(&self, settings: &Settings, files: Files<'a>, progress: Progress) -> Result<Source<'a>> {
@@ -100,6 +113,9 @@ impl Runner for Machines {
     fn boot(&self, settings: &Settings) -> Result<Connection> {
         let agent = Agent::find(&settings.architecture)?;
         let folder = self.folder(settings);
+        if self.is_suspended(settings) {
+            return self.go_on(settings, &agent);
+        }
         let disks = [system(settings), machine::DATA.to_owned()];
         if let Some(missing) = disks.iter().map(|disk| folder.join(disk)).find(|disk| !disk.exists()) {
             bail!("The bay's files are gone: there is no {}", missing.display());
@@ -121,6 +137,24 @@ impl Runner for Machines {
 
     fn stop(&self, settings: &Settings) -> Result<()> {
         process::stop(settings, &self.folder(settings))
+    }
+
+    fn suspend(&self, settings: &Settings) -> Result<()> {
+        if let Some(connection) = self.connect(settings)? {
+            connection.ask(Request::Suspend, &mut |_| ())?;
+        }
+        machine::suspend(&self.folder(settings)).with_context(|| format!("Couldn't suspend the bay {}", settings.name))
+    }
+
+    fn is_suspended(&self, settings: &Settings) -> bool {
+        self.folder(settings).join(machine::SUSPENDED).exists()
+    }
+
+    fn forget(&self, settings: &Settings) -> Result<()> {
+        if self.is_suspended(settings) {
+            process::delete(&machine::set_aside(&self.folder(settings))?)?;
+        }
+        Ok(())
     }
 
     fn remove(&self, settings: &Settings) -> Result<()> {

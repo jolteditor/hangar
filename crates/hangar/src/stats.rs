@@ -68,6 +68,7 @@ fn print(bays: &[BayStats]) {
             Status::Running => "running",
             Status::Stopped => "stopped",
             Status::Unavailable => "unavailable",
+            Status::Suspended => "suspended",
         };
         rows.push(row(bay.name.clone(), status, bay.usage));
         for environment in &bay.environments {

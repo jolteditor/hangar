@@ -193,8 +193,12 @@ impl Row {
     }
 
     fn is_running(&self) -> bool {
-        let bay = self.report.as_ref().and_then(|report| report.bay.as_ref());
-        bay.is_some_and(|bay| bay.status == BayStatus::Running)
+        self.status() == Some(BayStatus::Running)
+    }
+
+    /// As its host said last.
+    fn status(&self) -> Option<BayStatus> {
+        Some(self.report.as_ref()?.bay.as_ref()?.status)
     }
 }
 
@@ -418,7 +422,8 @@ impl Bays {
             disk: measured.and_then(|measured| measured.used.disk),
         };
         let backup = row.backup.map(|time| time as u64);
-        Some(OwnedBay { most: self.most(row.host), owner: row.owner_name, host: row.host_name, backup, used, bay })
+        let can_be_suspended = self.can_suspend(&row);
+        Some(OwnedBay { most: self.most(row.host), owner: row.owner_name, host: row.host_name, backup, used, can_be_suspended, bay })
     }
 
     fn bay(&self, row: &Row) -> Option<Bay> {
@@ -525,7 +530,7 @@ impl Bays {
         }
     }
 
-    /// Stops bays that nobody has used for as long as their owner's limits say, or those of the owner's team or of everyone.
+    /// Suspends or stops bays that nobody has used for as long as their owner's limits say, or those of the owner's team or of everyone.
     pub async fn stop_unused(&self) {
         loop {
             sleep(TIME_TO_LOOK_FOR_UNUSED).await;
@@ -561,11 +566,26 @@ impl Bays {
         let since = row.report.as_ref().and_then(|report| report.unused_since);
         let (Some(host), Some(since)) = (self.connected.get(&row.id).filter(|_| row.is_running()), since) else { return Ok(()) };
         // It may be used again by now.
-        if let Err(error) = host.ask(&BayTask::StopUnused { since })?.done(|_| ()).await {
+        if let Err(error) = host.ask(&BayTask::StopUnused { since, suspend: self.can_suspend(row) })?.done(|_| ()).await {
             log::info!("The bay {} isn't stopped: {}", row.full_name(), error.text());
             return Ok(());
         }
-        self.note(&Actor::default(), "bay.stop", row, "Nobody used it").await
+        // Its host has told by now how the bay is.
+        let is_suspended = self.find(row.owner, &row.name).await?.status() == Some(BayStatus::Suspended);
+        self.note(&Actor::default(), if is_suspended { "bay.suspend" } else { "bay.stop" }, row, "Nobody used it").await
+    }
+
+    /// In a cluster, a bay may go on at another node, which has another processor.
+    fn can_suspend(&self, row: &Row) -> bool {
+        !row.is_container && self.cluster_of(row.host).is_none()
+    }
+
+    pub async fn suspend(&self, by: &Actor, row: &Row) -> Result<()> {
+        if !self.can_suspend(row) {
+            refuse!(BAD_REQUEST, "Bays can't be suspended here, but only stopped");
+        }
+        self.host(row)?.ask(&BayTask::Suspend)?.done(|_| ()).await?;
+        self.note(by, "bay.suspend", row, "").await
     }
 
     /// Ends the pods of bays that have been stopped for a while, as someone may shut a bay down from inside. Also deletes what couldn't be

@@ -328,16 +328,21 @@ hangar admin limit set --user ana --bays 10                          # for one p
 hangar admin team add core
 hangar admin user team ana core
 hangar admin limit set --team core --memory 128G                     # for all in the team together
-hangar admin limit set --unused 8h                                   # when bays are stopped
+hangar admin limit set --unused 8h                                   # when bays are suspended
 hangar admin limit list                                              # with what is used of them
 ```
 
 - **Bays count with all that they may use,** and also while they are stopped. So a bay that was allowed once always starts.
 - **A lower limit** takes nothing away. The person can't get more until they are below it.
-- **Stopping what nobody uses:** a bay is unused when nobody is connected to it, and all in it takes less than 1% of a processor. So an
+- **Suspending what nobody uses:** a bay is unused when nobody is connected to it, and all in it takes less than 1% of a processor. So an
   agent that goes on by itself keeps its bay running, and so does a terminal that someone left open. An idle bay with a database and a
-  web server took 0.24%. Its files stay, and it starts again when it is next used, but terminals and other programs in it have ended.
-  The team's time counts before everyone's, and the person's own before that.
+  web server took 0.24%. It [goes on where it was](architecture.md#suspending) when it is next used. The team's time counts before
+  everyone's, and the person's own before that.
+  - Its memory takes space on the machine's disk meanwhile, which doesn't count towards the disk that a limit allows.
+  - In a cluster, it is stopped instead, so terminals and other programs in it end: the node that it is next on may have another processor.
+    So it is on a machine if suspending fails, as when the disk is full.
+  - People can do so themselves: `hangar bay suspend`, or the button. When a machine shuts down, its bays are stopped, as writing all of
+    their memory could take longer than it waits.
 - **Which types** of bays there are is a setting of the cluster.
 
 ## Templates
@@ -389,7 +394,7 @@ with a checksum, so machines need no access to the storage.
 - **A bay that runs goes on.** Its host copies the disks at one moment, as if the power had failed just then, and sends the copy. That needs
   a file system on the machine that can copy files at once: XFS or Btrfs, and not ext4.
 - **On another file system,** only a bay that is stopped can be backed up, and it can't start until that is over. One that never stops gets no
-  backup by itself, which the server's log says. A limit with `--unused` stops those that nobody uses.
+  backup by itself, which the server's log says. A limit with `--unused` suspends those that nobody uses.
 
 **In a cluster** they are `VolumeSnapshot`s, which most storage of clouds has. It needs the snapshot controller and its kinds of objects, and a
 storage class whose driver makes snapshots. The cluster keeps them, so they are as safe as that makes them. A bay that is restored with
@@ -431,7 +436,7 @@ Each step ends with something usable:
    is what a home lab or a small team needs.
 2. **Kubernetes. Built.** VM bays in pods, container bays in user namespaces, and a Helm chart. It is still to be tried on each of the
    three clouds.
-3. **Companies: built.** OIDC, teams, limits, the record, stopping what nobody uses, own templates.
+3. **Companies: built.** OIDC, teams, limits, the record, suspending what nobody uses, own templates.
 4. **Several machines. Built.** A new bay goes to the one with the most room, bays can be moved, and all are backed up, in a cluster too.
 5. **The web interface. Built.**
 6. **Later.** A second factor and passkeys, several servers at once, web pages of a bay in the browser, SCIM, direct connections, sharing

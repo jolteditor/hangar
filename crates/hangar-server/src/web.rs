@@ -84,6 +84,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/bays/{name}", delete(remove_bay))
         .route("/bays/{name}/start", post(start_bay))
         .route("/bays/{name}/stop", post(stop_bay))
+        .route("/bays/{name}/suspend", post(suspend_bay))
         .route("/bays/{name}/rebuild", post(rebuild_bay))
         .route("/bays/{name}/size", put(resize_bay))
         .route("/bays/{name}/backup", post(back_up_bay))
@@ -404,6 +405,11 @@ async fn start_bay(State(app): Shared, caller: Caller, Path(name): Path<String>)
 async fn stop_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
     let row = app.bays.find(caller.id, &name).await?;
     Ok(follow(move |_| async move { app.bays.stop(&caller.actor(), &row).await }))
+}
+
+async fn suspend_bay(State(app): Shared, caller: Caller, Path(name): Path<String>) -> Result<Response> {
+    let row = app.bays.find(caller.id, &name).await?;
+    Ok(follow(move |_| async move { app.bays.suspend(&caller.actor(), &row).await }))
 }
 
 async fn resize_bay(State(app): Shared, caller: Caller, Path(name): Path<String>, Json(size): Json<NewSize>) -> Result<Json<Bay>> {

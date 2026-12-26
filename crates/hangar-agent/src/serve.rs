@@ -63,6 +63,14 @@ pub fn serve() -> Result<()> {
             nix::unistd::sync();
             reply(&output, Reply::Done)
         }
+        Request::Suspend => {
+            machine::prepare_to_suspend()?;
+            reply(&output, Reply::Done)
+        }
+        Request::Resumed { time } => {
+            machine::set_clock(time)?;
+            reply(&output, Reply::Done)
+        }
         Request::WatchUsage => usage::watch(input.into_inner(), |bay, environments| reply(&output, Reply::Usage { bay, environments })),
         Request::CreateEnvironment { name, folder } => {
             environment::create(&name, &folder, &mut progress(&output))?;

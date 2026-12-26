@@ -16,8 +16,8 @@ const ROWS: { what: What; name: string; hint: string; unit: string; one: number;
   { what: 'disk', name: 'Disk', hint: 'Of all bays together', unit: 'GB', one: GB, written: size },
   {
     what: 'unused',
-    name: 'Stop unused bays after',
-    hint: 'Bays with no connections and little processor use',
+    name: 'Suspend unused bays after',
+    hint: 'Bays with no connections and little processor use. Stopped where they cannot be suspended.',
     unit: 'hours',
     one: 3600,
     written: duration,

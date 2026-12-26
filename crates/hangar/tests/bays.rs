@@ -17,7 +17,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::libc;
 use nix::pty::{Winsize, openpty};
@@ -62,6 +62,8 @@ for_both_types! {
     folders_are_shared
     a_vm_goes_back_to_its_snapshots
     a_vm_can_be_copied
+    a_vm_that_is_suspended_goes_on
+    a_suspended_vm_can_be_given_up
 }
 
 /// A bay that is removed at the end of the test.
@@ -678,8 +680,10 @@ s.ThreadingTCPServer(('127.0.0.1', 4000), Echo).serve_forever()";
                 let mut from = to.try_clone().unwrap();
                 let expected = sent.clone();
                 let writer = thread::spawn(move || {
-                    to.write_all(&sent).unwrap();
+                    let written = to.write_all(&sent);
+                    // Also if that failed, as this would otherwise wait for the rest.
                     to.shutdown(Shutdown::Write).unwrap();
+                    written.unwrap();
                 });
                 let mut got = vec![];
                 from.read_to_end(&mut got).unwrap();
@@ -1079,6 +1083,145 @@ fn a_vm_can_be_copied(bay_type: &'static str) {
     assert_eq!(made.read("cat ~/file"), "changed");
     drop(copy);
     assert!(!has_files(bay_type, &made.home, &name));
+}
+
+/// The machine's file or folder with this name.
+fn of_machine(made: &TestBay, name: &str) -> PathBuf {
+    made.home.path().join("machines").join(&made.name).join(name)
+}
+
+fn a_vm_that_is_suspended_goes_on(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    let suspend = || made.succeed(&["suspend", &made.name]);
+    if bay_type == "container" {
+        let output = made.hangar(&["suspend", &made.name]).output().unwrap();
+        return assert!(text(&output.stderr).contains("Only a VM can be suspended"), "{}", text(&output.stderr));
+    }
+    let folder = tempfile::Builder::new().prefix("shared").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = folder.path();
+    made.succeed(&["stop", &made.name]);
+    made.succeed(&["share", &made.name, folder.to_str().unwrap()]);
+    let home = std::env::var("HOME").unwrap();
+    let in_bay = folder.strip_prefix(&home).map_or(folder.display().to_string(), |rest| format!("$HOME/{}", rest.display()));
+
+    // Memory, a program with a file of the computer open, a terminal, and a container.
+    let count = format!("cd \"{in_bay}\"; exec >> counted; while :; do echo $((n += 1)); sleep 0.1; done");
+    made.read(&format!("sudo systemd-run --quiet --uid $(id -u) --setenv HOME=$HOME --unit counting bash -c '{count}'"));
+    made.read("head -c 100M /dev/urandom > /dev/shm/much; sha256sum /dev/shm/much > ~/sum");
+    for name in ["one", "two"] {
+        made.change(&["create", name]);
+    }
+    made.change(&["freeze", "two"]);
+    made.read_in("one", "docker run -d --init --name web -p 3000:3000 busybox:1.37 sh -c 'echo here > index.html; httpd -f -p 3000'");
+    let mut shell = made.shell("work");
+    shell.expect("$ ");
+    shell.enter("KEPT=yes; echo set-$KEPT");
+    shell.expect("set-yes");
+    shell.lose();
+    let process = made.read("systemctl show --property MainPID --value counting; cat /proc/sys/kernel/random/boot_id");
+    let counted = || -> usize { fs::read_to_string(folder.join("counted")).unwrap().lines().last().unwrap().parse().unwrap() };
+
+    // More than once, as what goes on is another process of the computer each time.
+    for _ in 0..2 {
+        suspend();
+        assert_eq!((made.status(), made.list()), ("suspended".into(), vec!["one frozen".to_owned(), "two frozen".into()]));
+        let before = counted();
+        let size: u64 = fs::read_dir(of_machine(&made, "suspended")).unwrap().map(|file| taken(file.unwrap())).sum();
+        assert!((100..1200).contains(&(size >> 20)), "{} MiB", size >> 20);
+        // Nothing is done to one that is suspended, or by asking about it.
+        suspend();
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!((made.status(), counted()), ("suspended".into(), before));
+
+        assert_eq!(made.read("systemctl show --property MainPID --value counting; cat /proc/sys/kernel/random/boot_id"), process);
+        assert_eq!((made.status(), made.list()), ("running".into(), vec!["one running".to_owned(), "two frozen".into()]));
+        assert!(!of_machine(&made, "suspended").exists());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let there: f64 = made.read("date +%s.%N").parse().unwrap();
+        assert!((there - now).abs() < 2.0, "{there} rather than {now}");
+        wait_until("the program to go on", || counted() > before + 5);
+        made.read("sha256sum --quiet --check ~/sum");
+        assert_eq!(made.read_in("one", "curl -sm 5 localhost:3000"), "here");
+        // Its network leads out again.
+        made.read_in("one", "docker pull -q busybox:1.37");
+    }
+    let numbers = fs::read_to_string(folder.join("counted")).unwrap();
+    assert!(numbers.lines().enumerate().all(|(index, line)| line == (index + 1).to_string()), "{numbers}");
+    let mut shell = made.shell("work");
+    shell.expect("set-yes");
+    shell.enter("echo still-$KEPT");
+    shell.expect("still-yes");
+    shell.lose();
+
+    // By an earlier version of Hangar. It has its size from then on.
+    made.succeed(&["suspend", "--all"]);
+    let mut made = made;
+    made.update();
+    let output = made.hangar(&["resize", &made.name, "--cpus", "2"]).output().unwrap();
+    assert!(output.status.success() && text(&output.stderr).contains("keeps its old size"), "{}", text(&output.stderr));
+    assert_eq!(made.read("nproc; systemctl is-active counting"), "4\nactive");
+
+    // Stopping ends programs by themselves, although they are suspended.
+    let end = "trap \"echo ended > ~/ended; exit\" TERM; while :; do sleep 0.1; done";
+    made.read(&format!("sudo systemd-run --quiet --uid $(id -u) --setenv HOME=$HOME --unit ending bash -c '{end}'"));
+    made.succeed(&["suspend", &made.name]);
+    made.succeed(&["stop", &made.name]);
+    assert_eq!((made.status(), made.list()), ("stopped".into(), vec!["one stopped".to_owned(), "two stopped".into()]));
+    assert_eq!(made.read("cat ~/ended; nproc"), "ended\n2");
+}
+
+fn a_suspended_vm_can_be_given_up(bay_type: &'static str) {
+    if bay_type == "container" {
+        return;
+    }
+    let made = TestBay::create(bay_type, "ubuntu");
+    let runs = || made.run("cat /dev/shm/runs").status.success();
+    let suspend = || made.succeed(&["suspend", &made.name]);
+    made.read("echo first > ~/file; touch /dev/shm/runs");
+
+    // If it can't be, it goes on.
+    fs::write(of_machine(&made, "suspended.new"), "").unwrap();
+    let output = made.hangar(&["suspend", &made.name]).output().unwrap();
+    assert!(!output.status.success() && text(&output.stderr).contains("Couldn't suspend"), "{}", text(&output.stderr));
+    fs::remove_file(of_machine(&made, "suspended.new")).unwrap();
+    assert!(made.status() == "running" && runs());
+
+    // A snapshot and a copy have the files as they are, and it stays suspended.
+    suspend();
+    made.change(&["snapshot", "create", &made.name, "before"]);
+    let name = format!("{}-copy", made.name);
+    let copy = OtherBay(&made, &name);
+    made.succeed(&["copy", &made.name, &name]);
+    let output = made.hangar(&["run", &name, "--", "bash", "-c", "cat ~/file; ls /dev/shm/runs 2> /dev/null || true"]).output().unwrap();
+    assert_eq!(text(&output.stdout), "first\n");
+    drop(copy);
+    assert!(made.status() == "suspended" && runs());
+
+    // Its memory doesn't fit to other files.
+    made.read("echo second > ~/file");
+    suspend();
+    made.change(&["snapshot", "restore", &made.name, "before", "--yes"]);
+    assert_eq!(made.status(), "stopped");
+    assert!(!runs());
+    assert_eq!(made.read("cat ~/file"), "first");
+
+    // One that can't go on says so, until it is given up.
+    made.read("echo third > ~/file; touch /dev/shm/runs");
+    suspend();
+    let memory = of_machine(&made, "suspended/memory.img");
+    File::options().write(true).open(memory).unwrap().set_len(1 << 20).unwrap();
+    let output = made.run("true");
+    let said = text(&output.stderr);
+    assert!(!output.status.success() && said.contains("can't go on") && said.contains(&format!("hangar bay stop {}", made.name)), "{said}");
+    assert_eq!(made.status(), "suspended");
+    made.succeed(&["stop", &made.name]);
+    assert_eq!(made.status(), "stopped");
+    assert!(!runs());
+    assert_eq!(made.read("cat ~/file"), "third");
+
+    suspend();
+    made.succeed(&["remove", &made.name, "--yes"]);
+    assert!(!made.has_files());
 }
 
 fn stats_tell_what_is_used(bay_type: &'static str) {

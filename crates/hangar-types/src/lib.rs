@@ -58,6 +58,8 @@ pub enum BayStatus {
     Stopped,
     /// What runs the bay can't be asked, as when Docker isn't running.
     Unavailable,
+    /// A VM whose memory is on the disk. It goes on where it was once it is used.
+    Suspended,
 }
 
 /// What a VM, or any bay in a cluster, has from its next start on. One that runs may still have another.

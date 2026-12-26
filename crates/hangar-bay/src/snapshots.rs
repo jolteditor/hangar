@@ -53,7 +53,7 @@ impl Bays {
         // An agent that doesn't know of this leaves out what was written in the last seconds.
         let _ = self.sync(&settings.name);
         let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-        Ok(Taken { created, template: settings.template.clone(), environments: self.remembered(&settings.name)? })
+        Ok(Taken { created, template: settings.template.clone(), environments: self.remembered(settings)? })
     }
 
     pub fn remove_snapshot(&self, name: &str, snapshot: &str) -> Result<()> {
@@ -75,6 +75,8 @@ impl Bays {
         self.machines.prepare_return(&new, snapshot)?;
         let was_running = self.runner(old.bay_type).process(&old).is_some();
         let replace = || {
+            // What goes with the files that it has now is of no more use.
+            self.runner(old.bay_type).forget(&old)?;
             self.stop_now(&old)?;
             self.machines.return_data(&new)?;
             self.remember(name, &taken.environments)?;

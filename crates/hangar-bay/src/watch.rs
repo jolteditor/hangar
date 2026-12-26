@@ -86,7 +86,7 @@ impl Bays {
                         Some(Some(last)) if status == Status::Running => said = last.clone(),
                         _ => {
                             is_complete &= status != Status::Running;
-                            said.environments = without_usage(self.remembered(&settings.name)?);
+                            said.environments = without_usage(self.remembered(&settings)?);
                         }
                     }
                 }

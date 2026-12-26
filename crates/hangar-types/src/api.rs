@@ -198,7 +198,8 @@ pub struct BackupRules {
     pub kept_of_deleted: u32,
 }
 
-/// `POST /bays`. Answers with events, as do `POST /bays/{name}/start` and `POST /bays/{name}/stop`, which take nothing.
+/// `POST /bays`. Answers with events, as do `POST /bays/{name}/start`, `POST /bays/{name}/stop` and `POST /bays/{name}/suspend`, which take
+/// nothing.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct NewBay {
@@ -308,7 +309,7 @@ pub struct BayLimits {
     pub processors: Option<u64>,
     /// In bytes.
     pub disk: Option<u64>,
-    /// After how many seconds a bay is stopped to which nobody is connected, and in which nothing works.
+    /// After how many seconds a bay is suspended to which nobody is connected, and in which nothing works. It is stopped if it can't be suspended.
     pub unused: Option<u64>,
 }
 
@@ -499,11 +500,14 @@ pub struct OwnedBay {
     /// The most that it could have where it is. None while its host isn't connected.
     #[serde(default)]
     pub most: Option<Size>,
+    /// Whether it can be put aside with all that runs in it, rather than only be stopped.
+    #[serde(default)]
+    pub can_be_suspended: bool,
     #[serde(flatten)]
     pub bay: Bay,
 }
 
-/// What a bay uses, as it was measured last. None for what isn't known, such as the first two while it is stopped.
+/// What a bay uses, as it was measured last. None for what isn't known, such as the first two while it doesn't run.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct Used {

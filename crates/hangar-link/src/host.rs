@@ -143,9 +143,13 @@ pub enum BayTask {
     Resize(NewSize),
     Start,
     Stop,
-    /// The same if it is still unused since then. Otherwise this fails.
+    /// Writes a VM's memory to the machine's disk, until the bay is used again.
+    Suspend,
+    /// Stops the bay, or suspends it if that can be done, if it is still unused since then. Otherwise this fails.
     StopUnused {
         since: u64,
+        #[serde(default)]
+        suspend: bool,
     },
     /// Dials the server for a connection, and writes all that there is of the bay to it.
     Send {

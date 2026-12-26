@@ -375,11 +375,19 @@ impl Host {
             }
             BayTask::Start => self.bays.start(&self.name()?, progress),
             BayTask::Stop => self.bays.stop(&self.name()?),
-            BayTask::StopUnused { since } => {
+            BayTask::Suspend => self.bays.suspend(&self.name()?),
+            BayTask::StopUnused { since, suspend } => {
                 if self.unused_since() != Some(since) {
                     bail!("The bay is used again");
                 }
-                self.bays.stop(&self.name()?)
+                let name = self.name()?;
+                if suspend {
+                    match self.bays.suspend(&name) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => log::warn!("The bay is stopped instead: {error:#}"),
+                    }
+                }
+                self.bays.stop(&name)
             }
             BayTask::Receive { name, size, .. } => {
                 if only(&self.bays)?.is_some() {

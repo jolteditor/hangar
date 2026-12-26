@@ -104,6 +104,17 @@ pub enum Command {
     Start { name: String },
     /// Stop a bay and all that runs in it
     Stop { name: String },
+    /// Put a VM aside with all that runs in it, until it is used again
+    ///
+    /// Its memory is written to the disk, and is free for other programs. What runs in it goes on where it was, also after this computer
+    /// was restarted, but its connections to elsewhere are gone.
+    Suspend {
+        #[arg(required_unless_present = "all")]
+        name: Option<String>,
+        /// All VMs that run, as before the computer is restarted
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
     /// Delete a bay and all files in it, its home included, and its snapshots
     Remove {
         name: String,
@@ -172,17 +183,17 @@ pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
         }
         Command::List { json, .. } => list(&location.bays()?, json)?,
         Command::Resize { name, memory, cpus, disk } => {
-            if location.resize(&name, Size { memory, processors: cpus, disk })? == Status::Running {
+            if location.resize(&name, Size { memory, processors: cpus, disk })? != Status::Stopped {
                 eprintln!("The bay {name} keeps its old size until it is stopped and started again");
             }
         }
         Command::Share { name, folder, read_only } => {
-            if location.here()?.share(&name, &folder, read_only)? == Status::Running {
+            if location.here()?.share(&name, &folder, read_only)? != Status::Stopped {
                 eprintln!("The bay {name} has the folder once it is stopped and started again");
             }
         }
         Command::Unshare { name, folder } => {
-            if location.here()?.unshare(&name, &folder)? == Status::Running {
+            if location.here()?.unshare(&name, &folder)? != Status::Stopped {
                 eprintln!("The bay {name} has the folder until it is stopped and started again");
             }
         }
@@ -200,6 +211,8 @@ pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
         },
         Command::Start { name } => location.start(&name)?,
         Command::Stop { name } => location.stop(&name)?,
+        Command::Suspend { name: Some(name), .. } => location.suspend(&name)?,
+        Command::Suspend { name: None, .. } => suspend_all(location)?,
         Command::Remove { name, yes } => {
             let name = location.find(Some(&name))?;
             if !yes {
@@ -291,6 +304,24 @@ pub fn watch<T: Serialize>(location: &Location, follow: Follow, list: impl Fn(Ve
     })
 }
 
+fn suspend_all(location: &Location) -> Result<()> {
+    let bays = location.bays()?;
+    let running = bays.iter().filter(|bay| bay.bay_type == Type::Vm && bay.status == Status::Running);
+    let mut failed = vec![];
+    // One after the other, as all write to the same disk.
+    for Bay { name, .. } in running {
+        eprintln!("Suspending the bay {name}");
+        if let Err(error) = location.suspend(name) {
+            eprintln!("{error:#}");
+            failed.push(&**name);
+        }
+    }
+    if !failed.is_empty() {
+        bail!("Not suspended: {}", failed.join(", "));
+    }
+    Ok(())
+}
+
 fn list(bays: &[Bay], json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string(bays)?);
@@ -301,6 +332,7 @@ fn list(bays: &[Bay], json: bool) -> Result<()> {
             Status::Running => "running",
             Status::Stopped => "stopped",
             Status::Unavailable => "unavailable",
+            Status::Suspended => "suspended",
         };
         let bay_type = match bay.bay_type {
             Type::Vm => "vm",

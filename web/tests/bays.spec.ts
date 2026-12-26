@@ -14,6 +14,13 @@ test('someone uses their own bay', async ({ as }) => {
   await button(page, 'Start').click()
   await expect(row(page, 'Running ledger')).toBeVisible()
 
+  await button(page, 'Suspend').click()
+  await expect(row(page, 'Suspended ledger')).toBeVisible()
+  await expect(button(page, 'Suspend')).toHaveCount(0)
+  await expect(button(page, 'Stop')).toBeEnabled()
+  await button(page, 'Resume').click()
+  await expect(row(page, 'Running ledger')).toBeVisible()
+
   await button(page, 'Resize…').click()
   await page.getByLabel('Memory').fill('24')
   await expect(dialog(page, 'Resize ledger')).toContainText('Now 16 GB, up to')

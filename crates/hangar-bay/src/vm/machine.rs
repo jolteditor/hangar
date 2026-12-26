@@ -1,20 +1,23 @@
 //! A virtual machine as `hangar-krun` runs it, in a folder that holds its files.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
+use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 pub use hangar_proto::AGENT;
 use hangar_proto::{Shared, Start};
 use nix::libc;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{Machines, programs};
 use crate::agent::Agent;
-pub use crate::process::{CONSOLE, become_process, short_path};
+pub use crate::process::{CONSOLE, become_process, delete, short_path};
 use crate::{Size, process};
 
 /// What `hangar-krun` is given. The files are in its folder unless they have a longer path.
@@ -37,6 +40,19 @@ pub struct Machine {
 
 /// The description of the machine: a [`Machine`].
 pub const DESCRIPTION: &str = "machine.json";
+
+/// A socket of a running machine, in its folder. It takes [`SUSPEND`], and answers once that is done with nothing, or else with what went wrong.
+pub const CONTROL: &str = "control.sock";
+pub const SUSPEND: &str = "suspend";
+
+/// The folder with the memory of a machine that is suspended, which is there only once it is whole. The machine deletes it when it goes on.
+pub const SUSPENDED: &str = "suspended";
+/// The same while it is being written, and while it is being deleted.
+pub const SUSPENDING: &str = "suspended.new";
+const SET_ASIDE: &str = "suspended.old";
+
+/// The program that suspended the machine, and so knows how to go on with it. Another version may not.
+pub const PROGRAM: &str = "hangar-krun";
 
 /// The disks of a template: a system, and what is kept when a bay gets another system.
 pub const SYSTEM: &str = "system.img";
@@ -73,9 +89,58 @@ impl Machines {
         };
         fs::write(folder.join(DESCRIPTION), serde_json::to_vec_pretty(&machine)?)?;
         write_start(&folder.join(START), start, agent).context("Couldn't write what the machine starts with")?;
+        if let Err(error) = fs::remove_file(folder.join(PROGRAM))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        // Left if the power failed.
+        for memory in [SUSPENDING, SET_ASIDE] {
+            delete(&folder.join(memory))?;
+        }
 
         process::start(Command::new(self.krun()?).arg(folder), folder)
     }
+
+    /// Has a machine that is suspended go on. It is as it was made, whatever has changed since.
+    pub(super) fn resume(&self, folder: &Path) -> Result<()> {
+        // It is written by the version of Hangar that made the machine, whose files may be gone. The kernel is already in the machine's
+        // memory, and is only looked for.
+        let mut machine: Value = serde_json::from_slice(&fs::read(folder.join(DESCRIPTION))?)?;
+        machine["kernel"] = serde_json::to_value(programs::kernel()?)?;
+        machine["network"] = serde_json::to_value(self.gvproxy()?)?;
+        fs::write(folder.join(DESCRIPTION), serde_json::to_vec_pretty(&machine)?)?;
+        process::start(Command::new(folder.join(PROGRAM)).arg(folder), folder)
+    }
+}
+
+/// Has the memory of a suspended machine never be used again, also if the power fails: what is on its disks changes from now on. It can
+/// then be deleted from where this says.
+pub fn set_aside(folder: &Path) -> io::Result<PathBuf> {
+    let old = folder.join(SET_ASIDE);
+    delete(&old)?;
+    fs::rename(folder.join(SUSPENDED), &old)?;
+    File::open(folder)?.sync_all()?;
+    Ok(old)
+}
+
+/// Has a running machine be suspended, and waits until its process has ended.
+pub(super) fn suspend(folder: &Path) -> Result<()> {
+    let socket = process::short_path(folder)?.join(CONTROL);
+    let mut socket = UnixStream::connect(socket).context("It was started by an earlier version of Hangar. Stop it, and start it again")?;
+    writeln!(socket, "{SUSPEND}")?;
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer)?;
+    if !answer.is_empty() {
+        bail!(answer);
+    }
+    while process::process(folder).is_some() {
+        thread::sleep(Duration::from_millis(2));
+    }
+    if !folder.join(SUSPENDED).exists() {
+        bail!("Its process ended: {}", process::problem(folder));
+    }
+    Ok(())
 }
 
 fn kernel_options() -> String {

@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::fs::{self, File, Permissions};
+use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -29,6 +30,12 @@ pub const INIT: &str = "/init";
 const START: &str = "/start.json";
 
 const TIME_TO_GET_CONSOLE: Duration = Duration::from_secs(5);
+
+/// How long it takes until the kernel gives memory back, if it was already waiting to when it was told to be quicker.
+const TIME_TO_BEGIN: Duration = Duration::from_millis(2100);
+/// Longer than the kernel pauses in between.
+const TIME_WITHOUT_MORE: Duration = Duration::from_millis(100);
+const TIME_TO_GIVE_BACK: Duration = Duration::from_secs(5);
 
 /// The block size of the empty file system that Hangar's disks begin with.
 const BLOCK: u64 = 4096;
@@ -163,6 +170,63 @@ pub fn power_off_system() -> Result<()> {
         bail!("The bay can't shut down: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(())
+}
+
+/// Has less in memory, all of which is about to be written to the computer's disk.
+pub fn prepare_to_suspend() -> Result<()> {
+    unistd::sync();
+    // Memory that is free still has what was last in it, until it is given back to the computer. The kernel does that after a while,
+    // and in large pieces only.
+    let delay = Path::new("/sys/module/page_reporting/parameters/page_reporting_delay_ms");
+    let usual_delay = fs::read(delay)?;
+    fs::write(delay, "10")?;
+    // What is kept of files can be read again.
+    let given_back = fs::write("/proc/sys/vm/drop_caches", "3")
+        .and_then(|()| fs::write("/proc/sys/vm/compact_memory", "1"))
+        .and_then(|()| wait_until_given_back());
+    fs::write(delay, usual_delay)?;
+    Ok(given_back?)
+}
+
+/// Returns once the kernel has no more memory to give back, or soon after if programs keep freeing some.
+fn wait_until_given_back() -> io::Result<()> {
+    let start = Instant::now();
+    let (mut given, mut changed) = (interrupts_of_balloon()?, start);
+    let mut patience = TIME_TO_BEGIN;
+    while changed.elapsed() < patience && start.elapsed() < TIME_TO_GIVE_BACK {
+        thread::sleep(Duration::from_millis(10));
+        let now = interrupts_of_balloon()?;
+        if now != given {
+            (given, changed) = (now, Instant::now());
+            patience = TIME_WITHOUT_MORE;
+        }
+    }
+    Ok(())
+}
+
+/// The computer answers each piece of memory that it is given with one.
+fn interrupts_of_balloon() -> io::Result<u64> {
+    let mut names = vec![];
+    for device in fs::read_dir("/sys/bus/virtio/drivers/virtio_balloon")? {
+        names.push(device?.file_name());
+    }
+    let is_balloon = |line: &&str| {
+        // With the name of the queue after that of the device, if each has an interrupt of its own.
+        let name = line.split_whitespace().last().unwrap_or_default();
+        let device = name.split_once('-').map_or(name, |(device, _)| device);
+        device.starts_with("virtio") && names.iter().any(|name| name == device)
+    };
+    let interrupts = fs::read_to_string("/proc/interrupts")?;
+    Ok(interrupts
+        .lines()
+        .filter(is_balloon)
+        .flat_map(|line| line.split_whitespace().skip(1).map_while(|count| count.parse::<u64>().ok()))
+        .sum())
+}
+
+/// In seconds since 1970.
+pub fn set_clock(time: f64) -> Result<()> {
+    clock_settime(ClockId::CLOCK_REALTIME, Duration::try_from_secs_f64(time)?.into()).context("Couldn't set the clock")
 }
 
 /// Never returns: with the connection as its standard streams, the process becomes the agent that is asked for.

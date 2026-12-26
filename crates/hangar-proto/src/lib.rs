@@ -161,6 +161,13 @@ pub enum Request {
     Used,
     /// Has what programs wrote be on the bay's disks, for a copy of them.
     Sync,
+    /// The same, and gives back what memory can be spared, before a VM is suspended.
+    Suspend,
+    /// The VM goes on after it was suspended. Its clock stood still meanwhile.
+    Resumed {
+        /// The time now, in seconds since 1970.
+        time: f64,
+    },
     CreateEnvironment {
         name: String,
         folder: String,

@@ -37,6 +37,7 @@ const bay = (change: Partial<OwnedBay>): OwnedBay => ({
   backup: null,
   used: { processors: null, memory: null, disk: null },
   most: null,
+  can_be_suspended: true,
   ...change,
 })
 
@@ -73,7 +74,7 @@ test('bays take their whole size of a limit, also while they are stopped', () =>
 })
 
 test('the audit log has limits in words', () => {
-  expect(details('user.limit', 'memory: 68719476736, unused: 7200, bays: none')).toBe('Memory: 64 GB, Stop unused bays after: 2 hours, Bays: none')
+  expect(details('user.limit', 'memory: 68719476736, unused: 7200, bays: none')).toBe('Memory: 64 GB, Suspend unused bays after: 2 hours, Bays: none')
   expect(details('bay.move', 'From north-1 to north-2')).toBe('From north-1 to north-2')
   expect(details('host.close', null)).toBe('')
 })

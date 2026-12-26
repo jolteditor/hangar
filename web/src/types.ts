@@ -39,7 +39,7 @@ image: string | null, };
  */
 export type BayType = "vm" | "container";
 
-export type BayStatus = "running" | "stopped" | "unavailable";
+export type BayStatus = "running" | "stopped" | "unavailable" | "suspended";
 
 /**
  * What a VM, or any bay in a cluster, has from its next start on. One that runs may still have another.
@@ -260,7 +260,8 @@ kept: number,
 kept_of_deleted: number, };
 
 /**
- * `POST /bays`. Answers with events, as do `POST /bays/{name}/start` and `POST /bays/{name}/stop`, which take nothing.
+ * `POST /bays`. Answers with events, as do `POST /bays/{name}/start`, `POST /bays/{name}/stop` and `POST /bays/{name}/suspend`, which take
+ * nothing.
  */
 export type NewBay = { name: string, type: BayType, template: string, size: NewSize, };
 
@@ -339,7 +340,7 @@ memory: number | null, processors: number | null,
  */
 disk: number | null, 
 /**
- * After how many seconds a bay is stopped to which nobody is connected, and in which nothing works.
+ * After how many seconds a bay is suspended to which nobody is connected, and in which nothing works. It is stopped if it can't be suspended.
  */
 unused: number | null, };
 
@@ -529,7 +530,11 @@ backup: number | null, used: Used,
 /**
  * The most that it could have where it is. None while its host isn't connected.
  */
-most: Size | null, name: string, type: BayType, 
+most: Size | null, 
+/**
+ * Whether it can be put aside with all that runs in it, rather than only be stopped.
+ */
+can_be_suspended: boolean, name: string, type: BayType, 
 /**
  * What its system was made from: the name of a [`Template`], or an image.
  */
@@ -552,7 +557,7 @@ size: Size | null,
 shared: Array<Shared>, };
 
 /**
- * What a bay uses, as it was measured last. None for what isn't known, such as the first two while it is stopped.
+ * What a bay uses, as it was measured last. None for what isn't known, such as the first two while it doesn't run.
  */
 export type Used = { 
 /**

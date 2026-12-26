@@ -154,6 +154,26 @@ hangar bay copy work work2                           # another bay like this one
 
 A container's files are in Docker's volumes, which can only be copied file by file, so containers have neither.
 
+### Suspending
+
+**Built,** for VMs. `hangar bay suspend work` writes the bay's memory to the disk and ends its process. Whatever uses the bay next has it go
+on where it was: programs, terminals and containers, with files that they have open, also in shared folders.
+
+- **It frees the bay's memory, and outlasts a restart of the computer.** `hangar bay suspend --all` is for just before one. Without it, a
+  restart ends the bays as if their power had failed.
+- **Time and space:** a bay with 700 MB in use took 3 to 4 s to suspend and 0.4 s to go on, on a Mac, and 1.2 GB of the disk meanwhile. What
+  the bay only keeps of files is dropped first.
+- **Connections to elsewhere are lost,** as after a computer's sleep: programs have to connect again. So is a file in a shared folder that was
+  deleted while a program had it open.
+- **It goes on as it was,** with the size, the shared folders and the kernel that it had, and with a copy of the program that ran it, so a
+  new version of Hangar can come in between. On another processor it may not go on. The command then says so, and `hangar bay stop` gives up
+  what ran in it and keeps the files.
+- **`hangar bay stop`** has a suspended bay go on for a moment, so that its programs can end by themselves.
+- **A snapshot or a copy** of a suspended bay has its files only. Restoring an earlier snapshot gives up its memory, which knows other files.
+- **Its memory is in the bay's folder** as it was, with all secrets that programs had in it. Only the person can read it there.
+
+If the power fails while a bay is being suspended or goes on, it is one that was running, never one with an old memory for newer disks.
+
 ### Templates
 
 **Built:**
@@ -358,7 +378,7 @@ A disk has a queue for each processor of the VM, up to four. Measured on 2026-12
 
 | Also in the fork | For Hangar |
 |---|---|
-| Suspending to disk | Left out |
+| Suspending to disk | [Used](#suspending) |
 | Growing a VM's memory (virtio-mem) | Not needed: free memory goes back to the host |
 | PCI on arm64 Linux, more for the GPU | Not needed |
 | A longer queue for new connections | The command tries again. 150 at once all got through with 5 |
@@ -378,7 +398,7 @@ Each step ends with something usable:
 9. **A shared server.** See [`server.md`](server.md), which has steps of its own. The first five are built.
 10. **Windows.**
 
-Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, suspending to disk, saving a bay as a template, keeping unused
+Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, saving a bay as a template, keeping unused
 image layers for a while, removing old versions of Docker.
 
 ## To try early

@@ -1,7 +1,7 @@
 /** What can be done with bays, and the questions before it. */
 import { useState, type ReactNode } from 'react'
 import { useAbout, useBays, useHosts, useOwnLimits, useTemplates } from './data.ts'
-import { architecture, count, fullName, GB, gigabytes, isRunning, room, size, taken, type Room } from './format.ts'
+import { architecture, count, fullName, GB, gigabytes, hasPrograms, isRunning, room, size, taken, type Room } from './format.ts'
 import { Button, Check, Dialog, Failed, Field, Select } from './kit.tsx'
 import { address, go } from './route.tsx'
 import type { BayType, NewBay, OwnedBay, Person } from './types.ts'
@@ -16,8 +16,12 @@ export function stop(bay: OwnedBay, me: Person): Promise<void> {
   return start('Stopping', bay.name, fullName(bay), [{ path: `${pathOf(bay, me)}/stop` }])
 }
 
+export function suspend(bay: OwnedBay, me: Person): Promise<void> {
+  return start('Suspending', bay.name, fullName(bay), [{ path: `${pathOf(bay, me)}/suspend` }])
+}
+
 export function begin(bay: OwnedBay, me: Person): Promise<void> {
-  return start('Starting', bay.name, fullName(bay), [{ path: `${pathOf(bay, me)}/start` }])
+  return start(bay.status === 'suspended' ? 'Resuming' : 'Starting', bay.name, fullName(bay), [{ path: `${pathOf(bay, me)}/start` }])
 }
 
 export function backUp(bay: OwnedBay, me: Person): Promise<void> {
@@ -250,9 +254,9 @@ export function ResizeBay({ bay, me, onClose }: { bay: OwnedBay; me: Person; onC
     <Dialog
       title={`Resize ${bay.name}`}
       onClose={onClose}
-      action={() => save(isRunning(bay) ? restart : [])}
-      submit={isRunning(bay) ? 'Save and restart' : 'Save'}
-      other={isRunning(bay) ? { name: 'Save', action: () => save([]) } : undefined}
+      action={() => save(hasPrograms(bay) ? restart : [])}
+      submit={hasPrograms(bay) ? 'Save and restart' : 'Save'}
+      other={hasPrograms(bay) ? { name: 'Save', action: () => save([]) } : undefined}
     >
       <Sizes
         of={typed}
@@ -265,7 +269,7 @@ export function ResizeBay({ bay, me, onClose }: { bay: OwnedBay; me: Person; onC
         }}
       />
       <p className="mute">
-        {isRunning(bay)
+        {hasPrograms(bay)
           ? 'The new size is used when the bay next starts. Restarting ends the programs running in it.'
           : 'The new size is used when the bay next starts.'}
       </p>
@@ -294,7 +298,7 @@ export function RebuildBay({ bay, me, onClose }: { bay: OwnedBay; me: Person; on
           <strong>Replaced:</strong> the system, with all software and settings outside home folders.
         </p>
       </div>
-      <p className="mute">{isRunning(bay) ? 'The bay restarts. Programs running in it end.' : 'The bay starts afterwards.'}</p>
+      <p className="mute">{hasPrograms(bay) ? 'The bay restarts. Programs running in it end.' : 'The bay starts afterwards.'}</p>
       {about?.backups && (
         <Check checked={backsUp} onChange={(event) => setBacksUp(event.target.checked)}>
           Back up first
@@ -392,7 +396,9 @@ export function MoveBays({ bays, onClose, children, before }: MoveProps) {
         {bays.length === 1
           ? isRunning(from)
             ? 'The bay is stopped while its disk is copied, and starts again afterwards. Programs running in it end.'
-            : 'The bay cannot be used while its disk is copied.'
+            : hasPrograms(from)
+              ? 'Only the disk of the bay is copied. Programs that are suspended in it end.'
+              : 'The bay cannot be used while its disk is copied.'
           : 'Each bay is stopped while its disk is copied, and starts again afterwards if it was running. Programs running in it end.'}
       </p>
     </Dialog>

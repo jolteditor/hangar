@@ -117,6 +117,13 @@ impl Location {
         }
     }
 
+    pub fn suspend(&self, name: &str) -> Result<()> {
+        match self {
+            Self::Here(bays) => bays.suspend(name),
+            Self::Server(remote) => remote.follow(&format!("/bays/{name}/suspend"), &()),
+        }
+    }
+
     pub fn remove(&self, name: &str) -> Result<()> {
         match self {
             Self::Here(bays) => bays.remove(name),
