@@ -259,10 +259,22 @@ environment web    dockerd ── containerd ──┤
   and for downloads. It has a socket for each environment, at which that sees only its own images.
 - A layer is known by its content and that of the layers below it, a download by its hash. An environment
   that wants what another has gets it without a download. What the last one removes is deleted.
-- Built images share the layers that they start from. A build cache belongs to one environment.
+- A build cache belongs to one environment. Built images share the layers that they start from, and also those that the build cache has:
+  Docker unpacks each image that it has built, and the store compares the files with those that the build left. So a build is on the disk
+  once, not twice: an image with a Next.js project and its tools took 1 GB rather than 2.
 
 Docker, buildx and compose are the official builds, of versions that Hangar pins by hash. A bay downloads
-them when its first environment is made (about 170 MB).
+them when its first environment is made (about 170 MB), and deletes a version once no environment runs with it.
+
+**Disk space** is what the first version of Hangar wasted most, so:
+
+- **The build cache of an environment has a limit of 20 GB.** Docker's own is three quarters of the disk, and a VM's looks as if it had 1 TB.
+  Who sets `builder.gc` in the bay's `/etc/docker/daemon.json` has that instead. The file is for all environments, from their next start on.
+- **`hangar bay clean`** deletes the build caches of all environments, and images without a name that no container uses. With `--images`, those
+  with a name go too. Containers and volumes stay. It starts environments that are stopped and stops them again, but leaves out those that are
+  frozen or have containers that would start with them.
+- **What a VM deletes is free on the computer** at once, unless a snapshot has it too.
+- **On the computer,** templates and programs for VMs that nobody used for 30 days are deleted.
 
 ## The agent
 
@@ -399,7 +411,7 @@ Each step ends with something usable:
 10. **Windows.**
 
 Left out for now: builds to install, passing on the SSH agent, the GPU, a Linux desktop, saving a bay as a template, keeping unused
-image layers for a while, removing old versions of Docker.
+image layers for a while, one build cache for all environments.
 
 ## To try early
 

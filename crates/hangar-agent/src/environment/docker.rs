@@ -1,9 +1,10 @@
 //! An environment's Docker: `containerd` and `dockerd`, with their images in the store that all share.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
 use std::time::Duration;
@@ -11,10 +12,32 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::unistd::Pid;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use super::tools::programs;
 use super::{OWN, kept, running, spawn};
 use crate::images;
+
+/// Where people set up Docker, for all environments of the bay.
+const SETTINGS: &str = "/etc/docker/daemon.json";
+
+/// Docker's settings, of which only one matters here.
+#[derive(Default, Deserialize, Serialize)]
+struct Settings {
+    #[serde(default)]
+    builder: Builder,
+    #[serde(flatten)]
+    others: Map<String, Value>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Builder {
+    /// How much of the build cache to keep.
+    gc: Option<Value>,
+    #[serde(flatten)]
+    others: Map<String, Value>,
+}
 
 /// Whether there are any, running or not.
 pub fn has_containers(environment: &str) -> bool {
@@ -48,6 +71,7 @@ pub fn serve(environment: &str) -> Result<()> {
     // systemd names the process that the socket is for by an ID that `dockerd` only has once it is started.
     let mut command = Command::new("/bin/sh");
     command.args(["-c", r#"LISTEN_PID=$$ exec "$0" "$@""#]).arg(programs().join("dockerd")).env("PATH", &path);
+    command.arg("--config-file").arg(settings(&running)?);
     command.args(["--host", "fd://", "--containerd", &format!("{OWN}/containerd.sock"), "--storage-driver", "hangar"]);
     command.arg("--data-root").arg(kept.join("docker")).args(["--exec-root", &format!("{OWN}/docker")]);
     command.args(["--pidfile", &format!("{OWN}/docker.pid"), "--exec-opt", "native.cgroupdriver=cgroupfs"]);
@@ -75,6 +99,24 @@ pub fn serve(environment: &str) -> Result<()> {
             bail!("containerd ended: {status}");
         }
     }
+}
+
+/// A file with the person's settings and a limit for the build cache, unless they have one.
+///
+/// Docker's own limit is most of the disk, and that of a bay looks far larger than it is.
+fn settings(running: &Path) -> Result<PathBuf> {
+    let mut settings = match fs::read(SETTINGS) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Settings::default(),
+        text => match serde_json::from_slice(&text?) {
+            Ok(settings) => settings,
+            // Docker says what is wrong with them.
+            Err(_) => return Ok(SETTINGS.into()),
+        },
+    };
+    settings.builder.gc.get_or_insert_with(|| json!({ "enabled": true, "defaultReservedSpace": "10GB", "defaultMaxUsedSpace": "20GB" }));
+    let file = running.join("docker.json");
+    fs::write(&file, serde_json::to_vec_pretty(&settings)?)?;
+    Ok(file)
 }
 
 fn end(child: &mut Child) -> Result<()> {

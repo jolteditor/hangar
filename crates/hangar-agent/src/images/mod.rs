@@ -8,6 +8,7 @@
 
 mod downloads;
 mod layers;
+mod same;
 mod service;
 
 use std::collections::HashMap;
@@ -78,6 +79,11 @@ fn ask(request: &str) -> Result<()> {
         "ok" => Ok(()),
         error => bail!("The store of Docker's images: {error}"),
     }
+}
+
+/// Waits until layers that were removed no longer take space.
+pub fn wait_for_deletion() -> Result<()> {
+    layers::wait_for_deletion(&Path::new(FOLDER).join("unpacked"))
 }
 
 /// The files and folders that only one environment uses, by the environment's name.

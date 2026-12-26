@@ -1203,6 +1203,9 @@ mod bays {
         let stats = ana.json(&["stats", "--json"]);
         assert!(stats[0]["usage"]["memory"].as_u64().unwrap() > 0 && stats[0]["environments"][0]["name"] == "api", "{stats}");
         assert!(ana.fail(&["bay", "share", "work", "/usr/share"]).contains("can't share folders of this computer"));
+        ana.succeed(&["run", "api", "--", "docker", "pull", "-q", "busybox:1.37"]);
+        assert!(ana.succeed(&["bay", "clean", "--images"]).starts_with("Freed "));
+        assert_eq!(ana.succeed(&["run", "api", "--", "docker", "images", "-q"]), "");
 
         // A stopped bay is started when it is needed.
         ana.succeed(&["bay", "resize", "work", "--cpus", "1"]);

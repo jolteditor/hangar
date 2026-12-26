@@ -52,6 +52,8 @@ for_both_types! {
     environments_keep_apart
     environments_have_limits_terminals_and_reachable_ports
     environments_have_dockers_that_store_images_once
+    what_docker_can_do_without_is_deleted
+    programs_that_no_vm_runs_on_are_deleted
     changes_are_told_as_they_happen
     people_can_use_the_same_names
     a_vm_can_have_another_size
@@ -713,9 +715,13 @@ fn environments_have_dockers_that_store_images_once(bay_type: &'static str) {
     let once = stored();
     assert!(once > 1000);
     made.read_in("two", &format!("docker pull -q {image}"));
-    made.read_in("two", &format!("mkdir -p build; printf 'FROM {image}\\nRUN echo made > /made' > build/Dockerfile"));
-    made.read_in("two", "docker build -q -t made build");
     assert!(stored() <= once + 200, "{} KB rather than {once}", stored());
+    // What is built is in the build cache and in the image, but only once on the disk.
+    let steps = "RUN echo made > /made && rm /bin/yes\\nRUN head -c 20000000 /dev/zero > /large";
+    made.read_in("two", &format!("mkdir -p build; printf \"FROM {image}\\n{steps}\" > build/Dockerfile"));
+    made.read_in("two", "docker build -q -t made build");
+    assert!((once + 19_000..once + 25_000).contains(&stored()), "{} KB rather than {once}", stored());
+    assert_eq!(made.read_in("two", "docker run --rm made sh -c 'wc -c < /large; ls /bin/yes 2> /dev/null || echo gone'"), "20000000\ngone");
     assert_eq!(made.read_in("one", "docker images -q | wc -l"), "1");
 
     // The same name and port in both, with a folder of the environment's own.
@@ -744,6 +750,89 @@ fn environments_have_dockers_that_store_images_once(bay_type: &'static str) {
 
     made.change(&["remove", "two", "--yes"]);
     assert_eq!(made.read("sudo find /var/lib/hangar/images -type f | wc -l"), "0");
+}
+
+fn what_docker_can_do_without_is_deleted(bay_type: &'static str) {
+    let made = TestBay::create(bay_type, "ubuntu");
+    let configure = |settings: &str| made.read(&format!("sudo mkdir -p /etc/docker; echo '{settings}' | sudo tee /etc/docker/daemon.json"));
+    let limits =
+        |name: &str| made.read_in(name, "docker buildx inspect | grep 'Max Used Space' | sort -u | tail -1 | tr -s ' '").trim().to_owned();
+    for name in ["runs", "stopped", "restarts", "frozen"] {
+        made.change(&["create", name]);
+    }
+    // The build cache has a limit, unless the person has another.
+    configure(r#"{"labels": ["is=kept"]}"#);
+    assert_eq!(limits("runs"), "Max Used Space: 20GiB");
+    assert_eq!(made.read_in("runs", "docker info --format '{{.Labels}}'"), "[is=kept]");
+    configure(r#"{"builder": {"gc": {"enabled": true, "defaultMaxUsedSpace": "7GB"}}}"#);
+    assert_eq!(limits("stopped"), "Max Used Space: 7GiB");
+
+    let build = "mkdir -p build; printf 'FROM busybox:1.37\\nRUN head -c 20000000 /dev/zero > /large' > build/Dockerfile;
+        docker build -q -t made build; docker build -q -t other --build-arg A=1 build";
+    for name in ["runs", "stopped", "restarts"] {
+        made.read_in(name, build);
+    }
+    made.read_in("stopped", "docker run --name ended -v kept:/kept made touch /kept/file");
+    made.read_in("restarts", "docker run -d --init --restart always --name goes-on made sleep 1000");
+    made.change(&["stop", "stopped"]);
+    made.change(&["stop", "restarts"]);
+    made.read_in("frozen", "docker images");
+    made.change(&["freeze", "frozen"]);
+
+    // Of Docker's versions, those stay that an environment uses.
+    let versions = "/var/lib/hangar/docker";
+    let current = made.read(&format!("ls {versions}"));
+    made.read(&format!("cd {versions}; sudo cp -al {current} used; sudo cp -al {current} unused"));
+    made.read("echo -n used | sudo tee /run/hangar/environments/runs/docker-version");
+
+    let clean = |options: &[&str]| {
+        let output = made.hangar(&[&["clean", &made.name], options].concat()).output().unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(text(&output.stdout).starts_with("Freed "), "{}", text(&output.stdout));
+        let said = text(&output.stderr);
+        said.lines().last().unwrap().rsplit_once(": ").unwrap().1.to_owned()
+    };
+    let cached = |name: &str| made.read_in(name, "docker system df --format '{{.Type}} {{.TotalCount}}' | grep Build");
+    assert_ne!(cached("runs"), "Build Cache 0");
+    assert_eq!(clean(&[]), "frozen, restarts");
+    assert_eq!(made.list(), ["frozen frozen", "restarts stopped", "runs running", "stopped stopped"]);
+    assert_eq!(made.read(&format!("ls {versions}")), format!("{current}\nused"));
+    assert_eq!(cached("runs"), "Build Cache 0");
+    assert_eq!(made.read_in("runs", "docker run --rm made wc -c /large"), "20000000 /large");
+    assert_eq!(cached("stopped"), "Build Cache 0");
+    let kept = "docker ps -aq --filter name=ended | wc -l; docker run --rm -v kept:/kept --pull never made ls /kept";
+    assert_eq!(made.read_in("stopped", kept), "1\nfile");
+    assert_ne!(cached("restarts"), "Build Cache 0");
+
+    // Images only if told to, and none that a container uses.
+    made.change(&["stop", "restarts"]);
+    made.read_in("runs", "docker pull -q busybox:1.37");
+    assert_eq!(clean(&["--images"]), "frozen, restarts");
+    assert_eq!(made.read_in("runs", "docker images -q | wc -l"), "0");
+    assert_eq!(made.read_in("stopped", kept), "1\nfile");
+}
+
+fn programs_that_no_vm_runs_on_are_deleted(bay_type: &'static str) {
+    if bay_type == "container" {
+        return;
+    }
+    let made = TestBay::create(bay_type, "ubuntu");
+    // Other tests use the same folder.
+    let program = |age: u64| {
+        let path = made.home.path().join("programs").join(format!("{}-{age}", made.name));
+        File::create(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age * 24 * 3600)).unwrap();
+        path
+    };
+    let (old, recent) = (program(40), program(20));
+    made.succeed(&["stop", &made.name]);
+    made.read("true");
+    let is_there = [old.exists(), recent.exists()];
+    fs::remove_file(recent).unwrap();
+    assert_eq!(is_there, [false, true]);
+    if cfg!(target_os = "macos") {
+        // It has its own, whatever happens to that which all share.
+        assert!(of_machine(&made, "hangar-krun").metadata().unwrap().nlink() > 1);
+    }
 }
 
 #[test]

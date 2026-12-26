@@ -5,13 +5,14 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, bail};
 use sha2::{Digest, Sha256};
 
 use super::Machines;
 use crate::registry;
-use crate::templates::Templates;
+use crate::templates::{TIME_TO_KEEP, Templates};
 use crate::{agent, short_hash};
 
 const GVPROXY_VERSION: &str = "0.9.1";
@@ -44,6 +45,7 @@ impl Machines {
         let program = fs::read(&built)?;
         let signed = self.programs.join(format!("hangar-krun-{}", short_hash(&program)));
         if signed.exists() {
+            touch(&signed);
             return Ok(signed);
         }
         fs::create_dir_all(&self.programs)?;
@@ -60,12 +62,26 @@ impl Machines {
         Ok(signed)
     }
 
+    /// Deletes the programs of earlier versions of Hangar that no machine was started with for long.
+    pub(super) fn delete_unused_programs(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.programs)? {
+            let entry = entry?;
+            let data = entry.metadata()?;
+            // The time of a file may be ahead.
+            if data.is_file() && data.modified()?.elapsed().is_ok_and(|unused| unused > TIME_TO_KEEP) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Where `gvproxy` is, once it has been downloaded. It may also be beside this program.
     pub(super) fn gvproxy(&self) -> Result<PathBuf> {
         let name = format!("gvproxy-{GVPROXY_VERSION}");
         let beside = agent::program()?.with_file_name(&name);
         let path = self.programs.join(&name);
         if let Some(path) = [beside, path.clone()].into_iter().find(|path| path.exists()) {
+            touch(&path);
             return Ok(path);
         }
         let (system, architecture) = (std::env::consts::OS, std::env::consts::ARCH);
@@ -87,6 +103,11 @@ impl Machines {
         new.persist(&path)?;
         Ok(path)
     }
+}
+
+/// Has the file count as used now. It may be someone else's, who then sees to it.
+fn touch(path: &Path) {
+    let _ = File::open(path).and_then(|file| file.set_modified(SystemTime::now()));
 }
 
 /// Downloads what isn't built with Hangar into this folder, for who puts it beside this program.

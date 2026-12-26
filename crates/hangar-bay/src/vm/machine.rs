@@ -51,7 +51,8 @@ pub const SUSPENDED: &str = "suspended";
 pub const SUSPENDING: &str = "suspended.new";
 const SET_ASIDE: &str = "suspended.old";
 
-/// The program that suspended the machine, and so knows how to go on with it. Another version may not.
+/// The program that the machine runs on where that has to be signed, and the one that suspended it, which so knows how to go on with it.
+/// Another version may not.
 pub const PROGRAM: &str = "hangar-krun";
 
 /// The disks of a template: a system, and what is kept when a bay gets another system.
@@ -99,7 +100,16 @@ impl Machines {
             delete(&folder.join(memory))?;
         }
 
-        process::start(Command::new(self.krun()?).arg(folder), folder)
+        let mut program = self.krun()?;
+        if cfg!(target_os = "macos") {
+            // So that it is there to suspend the machine, however long that runs.
+            let own = folder.join(PROGRAM);
+            fs::hard_link(&program, &own).or_else(|_| fs::copy(&program, &own).map(drop))?;
+            program = own;
+        }
+        // It isn't worth it to fail for this.
+        let _ = self.delete_unused_programs();
+        process::start(Command::new(program).arg(folder), folder)
     }
 
     /// Has a machine that is suspended go on. It is as it was made, whatever has changed since.

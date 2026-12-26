@@ -10,6 +10,7 @@
 //! What is kept of it is in [`KEPT`], and what is gone when it stops in [`RUNNING`]. In the environment,
 //! its folder in the latter is also at [`OWN`].
 
+mod clean;
 mod docker;
 mod hold;
 mod tools;
@@ -33,9 +34,12 @@ use nix::sched::{CloneFlags, setns};
 use nix::unistd::User;
 use serde::{Deserialize, Serialize};
 
+pub use clean::clean;
 pub use docker::serve as serve_docker;
 pub use hold::hold;
 pub use watch::watch;
+
+use tools::folder as docker_folder;
 
 use crate::boot::USER_FILE;
 use crate::images;
@@ -51,6 +55,9 @@ const OWN: &str = "/run/hangar/environment";
 
 /// The name of the file with an environment's [`Settings`].
 const SETTINGS: &str = "settings.json";
+
+/// The name of the file with the version of Docker that a running environment uses.
+const DOCKER_VERSION: &str = "docker-version";
 
 /// How long programs have to end by themselves when an environment stops.
 const TIME_TO_END: Duration = Duration::from_secs(5);
@@ -165,6 +172,7 @@ pub fn start(name: &str, progress: Progress) -> Result<()> {
     let running = running(name);
     let _ = fs::remove_dir_all(&running);
     fs::create_dir_all(&running)?;
+    fs::write(running.join(DOCKER_VERSION), tools::VERSION)?;
     let holder = holder(name);
     unit(
         &holder,
@@ -201,7 +209,25 @@ pub fn start(name: &str, progress: Progress) -> Result<()> {
     if docker::has_containers(name) {
         systemctl(&["start", "--no-block", &format!("{docker}.service")])?;
     }
-    Ok(())
+    remove_unused_dockers()
+}
+
+/// The version of Docker that a running environment uses. One that an earlier Hangar started doesn't tell.
+fn told_docker_version(name: &str) -> Option<String> {
+    fs::read_to_string(running(name).join(DOCKER_VERSION)).ok()
+}
+
+fn docker_version(name: &str) -> String {
+    told_docker_version(name).unwrap_or_else(|| tools::VERSION.to_owned())
+}
+
+/// Deletes the versions of Docker's programs that no running environment uses. All others start with this agent's.
+fn remove_unused_dockers() -> Result<()> {
+    let running = all()?.into_iter().map(|settings| settings.name).filter(|name| status(name) != EnvironmentStatus::Stopped);
+    match running.map(|name| told_docker_version(&name)).collect::<Option<Vec<_>>>() {
+        Some(used) => tools::remove_unused(&used).context("Couldn't delete an earlier version of Docker"),
+        None => Ok(()),
+    }
 }
 
 /// What is frozen can't end by itself, and would hold up the bay when that stops. So there is a unit that

@@ -1,6 +1,7 @@
 //! Docker's programs, which a bay downloads once.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,7 +14,7 @@ use super::{Progress, complete};
 const FOLDER: &str = "/var/lib/hangar/docker";
 
 /// Changes with any of the versions below.
-const VERSION: &str = "29.10.2-0.39.1-5.8.1";
+pub const VERSION: &str = "29.10.2-0.39.1-5.8.1";
 
 struct Download {
     address: &'static str,
@@ -55,10 +56,31 @@ const COMPOSE: Download = Download {
 
 /// The folder with `docker`, `dockerd` and what they need.
 pub fn programs() -> PathBuf {
-    Path::new(FOLDER).join(VERSION).join("docker")
+    folder(VERSION)
 }
 
-/// Puts them into the bay unless they are there. Other versions stay, as environments may be using them.
+/// The same for any version.
+pub fn folder(version: &str) -> PathBuf {
+    Path::new(FOLDER).join(version).join("docker")
+}
+
+/// Deletes all versions but these and [`VERSION`].
+pub fn remove_unused(used: &[String]) -> Result<()> {
+    let versions = match fs::read_dir(FOLDER) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        versions => versions?,
+    };
+    for version in versions {
+        let version = version?;
+        let name = version.file_name();
+        if name != VERSION && !used.iter().any(|used| name == used.as_str()) {
+            fs::remove_dir_all(version.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts them into the bay unless they are there.
 pub fn install(progress: Progress) -> Result<()> {
     let folder = Path::new(FOLDER).join(VERSION);
     if !folder.exists() {

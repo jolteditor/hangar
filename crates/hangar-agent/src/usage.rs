@@ -157,6 +157,11 @@ fn is_container() -> bool {
     Path::new("/run/systemd/container").exists()
 }
 
+/// How much space what is kept of the bay's data takes, in bytes.
+pub fn of_data() -> u64 {
+    if is_container() { size(vec![environment::DATA.into()], &mounts()) } else { on_disks() }
+}
+
 /// How much is on a VM's disks.
 fn on_disks() -> u64 {
     ["/", environment::DATA].iter().filter_map(|disk| statvfs(*disk).ok()).fold(0, |sum, disk| {

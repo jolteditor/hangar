@@ -159,6 +159,11 @@ pub enum Request {
     WatchUsage,
     /// Answers with [`Reply::Used`].
     Used,
+    /// Deletes what environments' Dockers can build or download again. Answers with [`Reply::Cleaned`].
+    Clean {
+        /// Also images that have a name, unless a container uses them.
+        images: bool,
+    },
     /// Has what programs wrote be on the bay's disks, for a copy of them.
     Sync,
     /// The same, and gives back what memory can be spared, before a VM is suspended.
@@ -257,6 +262,12 @@ pub enum Reply {
         memory: u64,
         /// How many bytes are on the bay's disks. None for a container, which has none of its own.
         disk: Option<u64>,
+    },
+    Cleaned {
+        /// How many bytes less are on the bay's disks.
+        freed: u64,
+        /// The environments that weren't cleaned: they are frozen, or are stopped and have containers that would start.
+        left_out: Vec<String>,
     },
     /// Not the answer yet: what is being done, for the person who waits.
     Progress(String),

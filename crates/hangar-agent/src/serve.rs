@@ -59,6 +59,11 @@ pub fn serve() -> Result<()> {
             environment::watch(input.into_inner(), |environments| reply(&output, Reply::Environments(environments)))
         }
         Request::Used => reply(&output, usage::used()?),
+        Request::Clean { images } => {
+            let before = usage::of_data();
+            let left_out = environment::clean(images, &mut progress(&output))?;
+            reply(&output, Reply::Cleaned { freed: before.saturating_sub(usage::of_data()), left_out })
+        }
         Request::Sync => {
             nix::unistd::sync();
             reply(&output, Reply::Done)

@@ -17,8 +17,8 @@ pub const LAYERS: &str = "layers";
 /// Part of the templates' names. To be raised when they are made in another way.
 const REVISION: u32 = 1;
 
-/// After this long, a template that nobody has used is deleted when there is another.
-const TIME_TO_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+/// After this long, a template that nobody has used is deleted when there is another, and so is a program that machines ran on.
+pub const TIME_TO_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 
 #[derive(Clone)]
 pub struct Templates {

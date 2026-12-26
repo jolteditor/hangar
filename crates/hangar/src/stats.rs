@@ -94,7 +94,7 @@ fn row(name: String, status: &str, usage: Option<Usage>) -> [String; 5] {
     ]
 }
 
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     match bytes as f64 / f64::from(1 << 20) {
         megabytes if megabytes < 1000.0 => format!("{megabytes:.0}M"),
         megabytes => format!("{:.1}G", megabytes / 1024.0),

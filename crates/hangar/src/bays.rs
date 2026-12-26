@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::environments::memory;
 use crate::location::Location;
 use crate::session;
+use crate::stats::size;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -114,6 +115,16 @@ pub enum Command {
         /// All VMs that run, as before the computer is restarted
         #[arg(long, conflicts_with = "name")]
         all: bool,
+    },
+    /// Free disk space: delete build caches of Docker, and images without a name that no container uses
+    ///
+    /// Containers and volumes stay.
+    Clean {
+        /// The bay, which may be left out if there is only one
+        name: Option<String>,
+        /// Also delete images with a name that no container uses, those built here included
+        #[arg(long)]
+        images: bool,
     },
     /// Delete a bay and all files in it, its home included, and its snapshots
     Remove {
@@ -213,6 +224,16 @@ pub fn run(command: Command, location: &Location) -> Result<ExitCode> {
         Command::Stop { name } => location.stop(&name)?,
         Command::Suspend { name: Some(name), .. } => location.suspend(&name)?,
         Command::Suspend { name: None, .. } => suspend_all(location)?,
+        Command::Clean { name, images } => {
+            let connection = location.connect(name.as_deref())?.1;
+            let Reply::Cleaned { freed, left_out } = connection.ask(Request::Clean { images }, &mut progress)? else {
+                bail!("Unexpected answer from the bay");
+            };
+            println!("Freed {}", size(freed));
+            if !left_out.is_empty() {
+                eprintln!("Left out, as they are frozen, or stopped with containers that would start: {}", left_out.join(", "));
+            }
+        }
         Command::Remove { name, yes } => {
             let name = location.find(Some(&name))?;
             if !yes {
